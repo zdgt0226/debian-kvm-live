@@ -118,7 +118,7 @@ def get_appliance_version() -> str:
                 return raw
     except OSError:
         pass
-    return "4.7.5"
+    return "4.7.6"
 
 STATIC_MIME = {
     ".html": "text/html; charset=utf-8",

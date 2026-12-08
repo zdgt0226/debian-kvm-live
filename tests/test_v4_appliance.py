@@ -2602,9 +2602,9 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 vm_mgr.configure_vfio_binding(["0000:00:15.1"])
             self.assertIn("USB or storage controller", str(vctx.exception))
 
-        # 6. appliance-web: unified version 4.7.5, Origin CSRF block, security headers, gzip + ETag 304
+        # 6. appliance-web: unified version 4.7.6, Origin CSRF block, security headers, gzip + ETag 304
         app_mod = _load_appliance_web()
-        self.assertEqual(app_mod.get_appliance_version(), "4.7.5")
+        self.assertEqual(app_mod.get_appliance_version(), "4.7.6")
         handler_cls = app_mod.make_handler(8080)
 
         # Cross-origin POST blocked with 403

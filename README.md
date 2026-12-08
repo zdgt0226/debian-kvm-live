@@ -1,8 +1,8 @@
-# Debian KVM Live Appliance (`v4.7.5`)
+# Debian KVM Live Appliance (`v4.7.6`)
 
 **全内存驻留（RAM-Resident）的 Debian 13 (Trixie) Live KVM 虚拟化宿主机 + 透明网关旁路由固件**
 
-`debian-kvm-live` 将精简无状态 SquashFS（`toram`）、显式三层清单持久化（运行时引导盘零挂载）、统一单包 GPT A/B 双槽在线升级（OTA）、KVM 虚拟化（MikroTik RouterOS CHR 主路由）以及可热切换的高性能透明网关控制面（BIRD 2 eBGP + `sing-box` / `sing-box-ebpf` / `mirage-rs`）整合进单一固件镜像（`debian-kvm-v4.7.5-amd64.img.gz`，约 270 MB）。
+`debian-kvm-live` 将精简无状态 SquashFS（`toram`）、显式三层清单持久化（运行时引导盘零挂载）、统一单包 GPT A/B 双槽在线升级（OTA）、KVM 虚拟化（MikroTik RouterOS CHR 主路由）以及可热切换的高性能透明网关控制面（BIRD 2 eBGP + `sing-box` / `sing-box-ebpf` / `mirage-rs`）整合进单一固件镜像（`debian-kvm-v4.7.6-amd64.img.gz`，约 270 MB）。
 
 ---
 
@@ -21,7 +21,7 @@
 - **安全恢复出厂**：`firstboot` 写入 `/v2/.factory-reset` 标记（默认保留 `/v2/images/`），在下次启动 `initramfs` 阶段安全清理配置与缓存。
 
 ### 3. 统一单包 GPT 固件与 A/B 双槽在线 OTA
-- `tools/build-disk-image.sh` 产出**唯一固件文件** `debian-kvm-v4.7.5-amd64.img.gz`（含 `.sha256`），同时适用于**裸机全新刷盘**与 **Web UI 在线 A/B 系统升级（OTA）**。
+- `tools/build-disk-image.sh` 产出**唯一固件文件** `debian-kvm-v4.7.6-amd64.img.gz`（含 `.sha256`），同时适用于**裸机全新刷盘**与 **Web UI 在线 A/B 系统升级（OTA）**。
 - **GPT 分区布局（UEFI + Legacy BIOS 双引导）**：
   - `P1`（`1 MiB`, `EF02` BIOS Boot）+ `P2`（`2048 MiB`, `EF00` FAT32 `LABEL=APPLIANCE`，承载 GRUB2、`/slots/a`、`/slots/b` 与 `grubenv`）+ `P3`（初始 `64 MiB`, `8300` ext4 `LABEL=persistence`，首启由 `appliance-grow-persistence.service` 幂等自动扩满剩余磁盘空间）。
 - **流式零暂存 OTA 与防变砖回滚**：支持上传 `.img` / `.img.gz` / `.img.xz` / `.img.zst` 或通过 URL 拉取（内置 SSRF 地址拦截与分块解压上限保护），以 `< 8 MiB` 峰值内存直接流式解析 GPT + FAT32 提取 `/slots/a/*` 写入备用槽；强制校验 `layout_version` 门禁、`manifest.sha256` 完整性及**可选 Ed25519 分离签名**（`/etc/appliance/ota-pubkey.pem` + `manifest.sha256.sig`）；结合 GRUB `grubenv` Try-Once 试启动、`appliance-ota-confirm.service` 健康转正与硬件看门狗（`RuntimeWatchdogSec=30s`）实现启动失败自动回滚黄金槽位。
@@ -87,17 +87,17 @@ flowchart TB
 
 ### 1. 固件刷写（全新安装）
 
-> **高危操作提示**：`dd` 会直接覆盖目标磁盘全部数据！执行写盘前**必须**先通过只读命令确认目标磁盘设备号（例如 `/dev/sdX` 或 `/dev/nvme0n1`），切勿误写宿主机系统盘。Windows / macOS 用户也可直接使用 Rufus 或 BalenaEtcher 刷入 `debian-kvm-v4.7.5-amd64.img.gz`。
+> **高危操作提示**：`dd` 会直接覆盖目标磁盘全部数据！执行写盘前**必须**先通过只读命令确认目标磁盘设备号（例如 `/dev/sdX` 或 `/dev/nvme0n1`），切勿误写宿主机系统盘。Windows / macOS 用户也可直接使用 Rufus 或 BalenaEtcher 刷入 `debian-kvm-v4.7.6-amd64.img.gz`。
 
 ```bash
 # 1. 校验固件 SHA-256 完整性
-sha256sum -c debian-kvm-v4.7.5-amd64.img.gz.sha256
+sha256sum -c debian-kvm-v4.7.6-amd64.img.gz.sha256
 
 # 2. 只读探测：插入目标 U 盘/磁盘前后对比型号、容量与挂载点，确认真实设备号
 lsblk -d -o NAME,MODEL,SIZE,TRAN,RM,RO
 
 # 3. 确认目标设备无误且所有分区已卸载后，将 /dev/sdX 替换为实际目标整盘设备号再执行刷写：
-# sudo gzip -dc debian-kvm-v4.7.5-amd64.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
+# sudo gzip -dc debian-kvm-v4.7.6-amd64.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
 ```
 
 刷写完成后接入目标主机，在 BIOS 中**关闭 Secure Boot** 并从该介质启动（引导菜单默认 **3 秒**自动进入系统，首次启动会自动将 `P3` `persistence` 分区无损扩展至整盘剩余容量）。

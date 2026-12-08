@@ -406,7 +406,7 @@ def _http_request(
     if parsed.query:
         path_q += "?" + parsed.query
 
-    req_headers = {"User-Agent": "Debian-KVM-Appliance-v4.7.5"}
+    req_headers = {"User-Agent": "Debian-KVM-Appliance-v4.7.6"}
     if headers:
         req_headers.update(headers)
     if body and "Content-Length" not in req_headers:

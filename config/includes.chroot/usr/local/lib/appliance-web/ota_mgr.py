@@ -1032,7 +1032,7 @@ def install_ota_from_url_async(url: str) -> dict:
 
     def _worker():
         try:
-            req = urllib.request.Request(clean_url, headers={"User-Agent": "Debian-KVM-Appliance-v4.7.5"})
+            req = urllib.request.Request(clean_url, headers={"User-Agent": "Debian-KVM-Appliance-v4.7.6"})
             opener = urllib.request.build_opener(_SafeRedirectHandler)
             with opener.open(req, timeout=300) as resp:
                 cl = int(resp.headers.get("Content-Length") or 0)

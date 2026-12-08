@@ -1,7 +1,7 @@
 window.I18N = {
   en: {
     brand_title: "Debian KVM",
-    brand_sub: "Appliance Host v4.7.5",
+    brand_sub: "Appliance Host v4.7.6",
     nav_overview: "Overview",
     nav_netsec: "Network & Security",
     nav_gateway: "Transparent Gateway",
@@ -566,7 +566,7 @@ window.I18N = {
   },
   zh: {
     brand_title: "Debian KVM",
-    brand_sub: "虚拟化宿主机 v4.7.5",
+    brand_sub: "虚拟化宿主机 v4.7.6",
     nav_overview: "系统概览",
     nav_netsec: "网络与安全",
     nav_gateway: "透明网关",
