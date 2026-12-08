@@ -1,0 +1,7 @@
+[Unit]
+Description=Appliance Tier 2 Cache Sync to USB (Weekly Validated Write-Back)
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -c "import sys; sys.path.insert(0, '/usr/local/lib/appliance-web'); import persistence_mgr; print(persistence_mgr.sync_cache())"

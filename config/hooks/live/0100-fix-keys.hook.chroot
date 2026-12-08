@@ -1,0 +1,67 @@
+#!/bin/bash
+set -euo pipefail
+
+# Keep immutable SquashFS stateless: remove build-time SSH keys and machine-id
+# (generated uniquely on first clean boot and persisted in /v2/state.tar.gz)
+rm -f /etc/ssh/ssh_host_*_key /etc/ssh/ssh_host_*_key.pub
+: > /etc/machine-id
+rm -f /var/lib/dbus/machine-id
+
+# Prepare appliance directories (zero secrets baked into SquashFS)
+mkdir -p \
+    /etc/appliance \
+    /etc/appliance/proxy/sing-box \
+    /etc/appliance/proxy/mirage-rs \
+    /etc/appliance/proxy/dynamic \
+    /etc/bird \
+    /etc/wireguard \
+    /etc/systemd/resolved.conf.d \
+    /etc/systemd/system/systemd-networkd-wait-online.service.d \
+    /etc/systemd/system/network-online.target.wants \
+    /etc/systemd/system/sockets.target.wants
+chmod 0700 /etc/wireguard
+
+# Ensure a valid non-localhost default hostname so systemd-resolved publishes mDNS (<hostname>.local)
+# immediately on blank-USB first boot (Tier 1 state.tar.gz overrides /etc/hostname once initialized)
+echo "debian-kvm" > /etc/hostname
+if [ -f /etc/hosts ]; then
+    sed -i '/^[[:space:]]*127\.0\.1\.1[[:space:]]/d' /etc/hosts
+    echo -e "127.0.1.1\tdebian-kvm" >> /etc/hosts
+fi
+
+# Configure systemd-resolved: direct upstream DNS (/run/systemd/resolve/resolv.conf) +
+# native mDNS (<hostname>.local) & LLMNR (<hostname>) responder without port-53 stub conflict
+cat > /etc/systemd/resolved.conf.d/10-appliance.conf <<'EOF'
+[Resolve]
+DNSStubListener=no
+LLMNR=yes
+MulticastDNS=yes
+EOF
+ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+systemctl enable systemd-resolved.service 2>/dev/null || true
+
+# Ensure systemd-networkd.socket and bounded wait-online (--any --timeout=10) are enabled
+# so DHCP finishes before appliance-web/tty1 print IPs without stalling unplugged boots
+cat > /etc/systemd/system/systemd-networkd-wait-online.service.d/10-appliance.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=/usr/lib/systemd/systemd-networkd-wait-online --any --timeout=10
+EOF
+ln -sf /usr/lib/systemd/system/systemd-networkd.socket /etc/systemd/system/sockets.target.wants/systemd-networkd.socket
+ln -sf /usr/lib/systemd/system/systemd-networkd-wait-online.service /etc/systemd/system/network-online.target.wants/systemd-networkd-wait-online.service
+
+# Create dedicated unprivileged system user for transparent proxy loop bypass
+if ! id -u proxy >/dev/null 2>&1; then
+    useradd --system --no-create-home --shell /usr/sbin/nologin proxy || true
+fi
+
+# Remove unneeded 32-bit x86 QEMU emulator shipped inside qemu-system-x86
+rm -f /usr/bin/qemu-system-i386
+
+# Disable legacy ifupdown networking so systemd-networkd is the sole network manager
+systemctl disable networking.service 2>/dev/null || true
+rm -f /etc/systemd/system/multi-user.target.wants/networking.service \
+      /etc/systemd/system/network-online.target.wants/networking.service
+
+# Remove unused libvirt default NAT network (avoids startup errors without dnsmasq-base)
+rm -f /etc/libvirt/qemu/networks/autostart/default.xml

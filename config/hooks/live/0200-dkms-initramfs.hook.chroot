@@ -1,0 +1,88 @@
+#!/bin/bash
+set -euo pipefail
+
+echo "[hook] Building wired Realtek DKMS modules (r8168, r8125), stripping toolchain, and rebuilding initramfs..."
+
+STAGE_DIR="/tmp/nic-ko-stage"
+rm -rf "${STAGE_DIR}"
+mkdir -p "${STAGE_DIR}"
+
+found_kernel=0
+KDIRS=()
+for kdir in /lib/modules/*; do
+    [ -d "${kdir}" ] || continue
+    kver="$(basename "${kdir}")"
+    found_kernel=1
+    KDIRS+=("${kver}")
+    echo "[hook] Target kernel: ${kver}"
+
+    dkms autoinstall -k "${kver}"
+    depmod -a "${kver}"
+
+    mkdir -p "${STAGE_DIR}/${kver}"
+    for mod in r8168 r8125; do
+        modpath="$(modinfo -k "${kver}" -n "${mod}" 2>/dev/null || true)"
+        if [ -z "${modpath}" ] || [ ! -f "${modpath}" ]; then
+            echo "[hook][ERROR] ${mod} kernel module not found after dkms autoinstall for ${kver}!" >&2
+            dkms status >&2 || true
+            exit 1
+        fi
+        cp -a "${modpath}" "${STAGE_DIR}/${kver}/"
+        echo "[hook] Staged ${mod} for ${kver}: ${modpath}"
+    done
+done
+
+if [ "${found_kernel}" -eq 0 ]; then
+    echo "[hook][ERROR] No kernel found under /lib/modules/" >&2
+    exit 1
+fi
+
+# Purge ONLY explicit compiler/header/DKMS/legacy-net packages (NEVER gcc* which matches gcc-14-base!)
+export DEBIAN_FRONTEND=noninteractive
+apt-get purge -y \
+    build-essential \
+    dkms \
+    r8168-dkms \
+    r8125-dkms \
+    linux-headers-amd64 \
+    'linux-headers-*' \
+    'linux-kbuild-*' \
+    gcc \
+    g++ \
+    cpp \
+    gcc-14 \
+    g++-14 \
+    cpp-14 \
+    binutils \
+    binutils-x86-64-linux-gnu \
+    libc6-dev \
+    ifupdown \
+    dhcpcd-base || true
+apt-get autoremove --purge -y || true
+apt-get clean
+
+# Restore staged wired NIC modules into /lib/modules/<kver>/extra/ and hard-gate modinfo
+for kver in "${KDIRS[@]}"; do
+    mkdir -p "/lib/modules/${kver}/extra"
+    cp -a "${STAGE_DIR}/${kver}/"* "/lib/modules/${kver}/extra/"
+    depmod -a "${kver}"
+
+    for mod in r8168 r8125; do
+        if ! modinfo -k "${kver}" "${mod}" >/dev/null 2>&1; then
+            echo "[hook][ERROR] Hard gate failed: ${mod} missing after toolchain purge for ${kver}!" >&2
+            exit 1
+        fi
+        echo "[hook] Verified ${mod} for ${kver}: $(modinfo -k "${kver}" -n "${mod}")"
+    done
+done
+rm -rf "${STAGE_DIR}"
+
+# Prune wireless/Bluetooth blobs from firmware-realtek (keep wired /lib/firmware/rtl_nic)
+rm -rf /lib/firmware/rtlwifi /lib/firmware/rtw88 /lib/firmware/rtw89 /lib/firmware/rtl_bt
+
+# Prune docs, manpages, info pages, and non-English locales to reclaim toram RAM
+rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/*
+find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' ! -name 'C*' -exec rm -rf {} + 2>/dev/null || true
+
+# Rebuild initramfs with r8168/r8125, blacklist-r8169, appliance-hydrate, and zstd compression
+update-initramfs -u -k all

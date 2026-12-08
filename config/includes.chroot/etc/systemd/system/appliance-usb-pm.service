@@ -1,0 +1,10 @@
+[Unit]
+Description=Apply Verified USB Boot Drive Idle Autosuspend (U3)
+After=local-fs.target vm-ram-preload.service appliance-reconcile-autostart.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/appliance-usb-pm
+
+[Install]
+WantedBy=multi-user.target

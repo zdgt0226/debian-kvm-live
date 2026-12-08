@@ -1,0 +1,10 @@
+[Unit]
+Description=Appliance Scheduled BIRD 2 Non-China Route Sync Timer
+
+[Timer]
+OnCalendar=Mon *-*-* 04:00:00
+RandomizedDelaySec=15m
+Persistent=false
+
+[Install]
+WantedBy=timers.target

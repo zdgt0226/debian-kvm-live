@@ -1,0 +1,164 @@
+#!/bin/sh
+# Must run BEFORE init-bottom/udev moves /dev to ${rootmnt}/dev
+# IMPORTANT: initramfs uses BusyBox tar/awk/grep/sha256sum — never use GNU-only tar flags (-p, --exclude).
+PREREQ=""
+prereqs() {
+    echo "${PREREQ}"
+}
+
+case "$1" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+. /scripts/functions
+
+# Load USB, NVMe, SATA/AHCI, eMMC/SDHCI, and ext4 kernel modules across Intel/AMD platforms
+for mod in xhci_pci ehci_pci ohci_pci uhci_hcd xhci_hcd ehci_hcd sd_mod usb-storage uas ahci nvme mmc_core mmc_block sdhci sdhci_pci sdhci_acpi sdhci_pltfm ext4; do
+    modprobe -q "${mod}" 2>/dev/null || true
+done
+
+if command -v udevadm >/dev/null 2>&1; then
+    udevadm trigger --action=add 2>/dev/null || true
+    udevadm settle --timeout=5 2>/dev/null || true
+fi
+
+DEV=""
+i=0
+while [ "${i}" -lt 20 ]; do
+    if command -v blkid >/dev/null 2>&1; then
+        DEV="$(blkid -L persistence 2>/dev/null || true)"
+    fi
+    if [ -z "${DEV}" ] && [ -e /dev/disk/by-label/persistence ]; then
+        DEV="/dev/disk/by-label/persistence"
+    fi
+    [ -n "${DEV}" ] && break
+    i=$((i + 1))
+    if [ $((i % 5)) -eq 0 ] && command -v udevadm >/dev/null 2>&1; then
+        udevadm trigger --action=add 2>/dev/null || true
+    fi
+    sleep 1
+done
+
+STATUS_DIR="${rootmnt}/etc/appliance"
+mkdir -p "${STATUS_DIR}"
+STATUS_FILE="${STATUS_DIR}/.boot-status.json"
+
+klog() {
+    echo "[appliance-hydrate] $*" > /dev/kmsg 2>/dev/null || true
+}
+
+SHA_VERIFIED="false"
+
+# Strip characters that would break JSON (BusyBox tr compatible)
+json_clean() {
+    printf '%s' "$1" | tr -d '"\r\n\\'
+}
+
+write_status() {
+    printf '{"status":"%s","tier1_source":"%s","device":"%s","message":"%s","sha_verified":%s}\n' \
+        "$(json_clean "$1")" "$(json_clean "$2")" "$(json_clean "$3")" "$(json_clean "$4")" \
+        "${SHA_VERIFIED}" > "${STATUS_FILE}"
+}
+
+if [ -z "${DEV}" ]; then
+    klog "LABEL=persistence not detected"
+    write_status "blank" "none" "" "LABEL=persistence not detected"
+    exit 0
+fi
+
+# Recover dirty ext4 journal after unexpected power loss before RO mount
+if command -v e2fsck >/dev/null 2>&1; then
+    e2fsck -p "${DEV}" >/dev/null 2>&1 || true
+fi
+
+MNT="/tmp/appliance-hydrate-mnt"
+mkdir -p "${MNT}"
+
+extract_verified_tar() {
+    tar_path="$1"
+    sha_path="$2"
+    alt_tar="$3"
+    alt_sha="$4"
+    SHA_VERIFIED="false"
+    [ -f "${tar_path}" ] || return 1
+
+    if [ ! -f "${sha_path}" ]; then
+        klog "Missing .sha256 sidecar for ${tar_path}"
+        # Prefer a verifiable fallback over an unverifiable primary
+        if [ -n "${alt_tar}" ] && [ -f "${alt_tar}" ] && [ -f "${alt_sha}" ]; then
+            klog "Rejecting unverified ${tar_path}; verified fallback ${alt_tar} available"
+            return 1
+        fi
+    fi
+
+    if [ -f "${sha_path}" ] && command -v sha256sum >/dev/null 2>&1; then
+        expected="$(awk '{print $1}' "${sha_path}" 2>/dev/null || true)"
+        actual="$(sha256sum "${tar_path}" 2>/dev/null | awk '{print $1}' || true)"
+        if [ -z "${expected}" ] || [ "${expected}" != "${actual}" ]; then
+            klog "SHA-256 mismatch for ${tar_path} (expected=${expected}, actual=${actual})"
+            return 1
+        fi
+        SHA_VERIFIED="true"
+    fi
+
+    # Reject absolute paths or parent traversal (BusyBox-compatible tar -tzf)
+    if tar -tzf "${tar_path}" 2>/dev/null | grep -qE '^/|^\.\.$|^\.\./|/\.\./|/\.\.$'; then
+        klog "Unsafe path detected in ${tar_path}"
+        return 1
+    fi
+
+    # Reject symlinks, hardlinks, FIFOs, and special device nodes (allow only regular files & dirs)
+    if tar -tvzf "${tar_path}" 2>/dev/null | grep -qE '^[^-d]'; then
+        klog "Unsafe entry type detected in ${tar_path}"
+        return 1
+    fi
+
+    # BusyBox tar preserves permissions by default and does NOT support -p or --exclude
+    if ! tar -xzf "${tar_path}" -C "${rootmnt}"; then
+        klog "tar -xzf failed for ${tar_path}"
+        return 1
+    fi
+    rm -f "${rootmnt}/manifest.json"
+    return 0
+}
+
+if mount -n -t ext4 -o ro "${DEV}" "${MNT}" 2>/dev/null; then
+    V2="${MNT}/v2"
+    if [ -f "${V2}/.factory-reset" ]; then
+        log_begin_msg "Factory reset marker detected on ${DEV}; clearing /v2 state and cache"
+        if mount -n -o remount,rw "${MNT}" 2>/dev/null; then
+            rm -f "${V2}"/state.tar.gz "${V2}"/state.tar.gz.prev "${V2}"/state.tar.gz.sha256 "${V2}"/state.tar.gz.prev.sha256
+            rm -f "${V2}"/cache.tar.gz "${V2}"/cache.tar.gz.prev "${V2}"/cache.tar.gz.sha256 "${V2}"/cache.tar.gz.prev.sha256
+            rm -f "${V2}/.factory-reset"
+            sync
+            mount -n -o remount,ro "${MNT}" 2>/dev/null || true
+        fi
+        write_status "blank" "factory-reset" "${DEV}" "Factory reset completed"
+        log_end_msg
+    elif [ -f "${V2}/state.tar.gz" ] || [ -f "${V2}/state.tar.gz.prev" ]; then
+        log_begin_msg "Hydrating appliance Tier 1 state from ${DEV}"
+        if extract_verified_tar "${V2}/state.tar.gz" "${V2}/state.tar.gz.sha256" "${V2}/state.tar.gz.prev" "${V2}/state.tar.gz.prev.sha256"; then
+            klog "Hydrated primary state.tar.gz from ${DEV}"
+            write_status "ok" "state.tar.gz" "${DEV}" "Hydrated primary state.tar.gz"
+        elif extract_verified_tar "${V2}/state.tar.gz.prev" "${V2}/state.tar.gz.prev.sha256"; then
+            klog "Hydrated fallback state.tar.gz.prev from ${DEV}"
+            write_status "fallback" "state.tar.gz.prev" "${DEV}" "Primary invalid; hydrated fallback state.tar.gz.prev"
+        else
+            klog "Both state.tar.gz and .prev failed validation on ${DEV}"
+            write_status "error" "none" "${DEV}" "Both primary and fallback state archives failed validation"
+        fi
+        log_end_msg
+    else
+        write_status "blank" "none" "${DEV}" "No /v2/state.tar.gz found; booting blank recovery profile"
+    fi
+    umount "${MNT}" 2>/dev/null || true
+else
+    klog "Failed to mount ${DEV} read-only"
+    write_status "error" "none" "${DEV}" "Failed to mount persistence partition read-only"
+fi
+
+rmdir "${MNT}" 2>/dev/null || true
+exit 0

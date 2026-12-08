@@ -1,0 +1,496 @@
+#!/usr/bin/env python3
+"""Debian KVM Live Appliance v4 — sing-box Native Kernel eBPF Controller.
+
+Loads `/usr/local/lib/appliance-ebpf/sb_tproxy.bpf.o` via `bpftool` + `tc` ingress,
+steers proxied TCP/UDP packets directly into sing-box's native IP_TRANSPARENT socket
+using `bpf_sk_assign()`, and dynamically programs the BPF LPM Trie so custom user
+FakeIP CIDRs (even inside RFC1918/CGNAT) take longest-prefix priority over bypass CIDRs
+while always keeping host /32 IPs and management ports safe.
+"""
+import ipaddress
+import json
+import os
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+BPF_OBJ = Path(os.environ.get("SB_EBPF_OBJ", "/usr/local/lib/appliance-ebpf/sb_tproxy.bpf.o"))
+PIN_DIR = Path(os.environ.get("SB_EBPF_PIN_DIR", "/sys/fs/bpf/appliance_sb_ebpf"))
+MAPS_DIR = PIN_DIR / "maps"
+STATE_FILE = Path(os.environ.get("SB_EBPF_STATE", "/run/appliance-sb-ebpf.json"))
+PROFILE_JSON = Path(os.environ.get("PROFILE_JSON", "/etc/appliance/proxy/profile.json"))
+SINGBOX_JSON = Path(os.environ.get("SINGBOX_JSON", "/etc/appliance/proxy/sing-box/config.json"))
+EBPF_FW_HELPER = Path(os.environ.get("EBPF_FW_HELPER", "/usr/local/sbin/appliance-ebpf-fw"))
+
+TC_PRIO = "10"
+TPROXY_MARK = 1
+TPROXY_TABLE = 200
+WG_BYPASS_MARK = 0xCA6C
+
+ACTION_BYPASS = 1
+ACTION_FORCE_PROXY = 2
+
+DEFAULT_BYPASS_CIDRS = (
+    "0.0.0.0/8",
+    "10.0.0.0/8",
+    "100.64.0.0/10",
+    "127.0.0.0/8",
+    "169.254.0.0/16",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+)
+
+
+def _run(cmd: list, timeout: int = 12) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+
+
+def _hex_bytes(b: bytes) -> list:
+    return [f"0x{x:02x}" for x in b]
+
+
+def parse_ipv4_cidr(raw: str) -> str:
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    try:
+        net = ipaddress.IPv4Network(txt, strict=False)
+        return f"{net.network_address}/{net.prefixlen}"
+    except ValueError:
+        return ""
+
+
+def read_runtime_settings() -> dict:
+    cfg = {
+        "engine": "sing-box-ebpf",
+        "tproxy_port": 7893,
+        "lan_iface": "br-lan",
+        "default_bypass_mark": 0,
+        "fakeip_enabled": False,
+        "fakeip_range": "198.18.0.0/15",
+    }
+    if PROFILE_JSON.is_file():
+        try:
+            p = json.loads(PROFILE_JSON.read_text(encoding="utf-8"))
+            cfg["engine"] = str(p.get("engine") or "sing-box-ebpf").strip()
+            tr = p.get("transparent") or {}
+            cfg["lan_iface"] = str(tr.get("lan_iface") or "br-lan").strip() or "br-lan"
+            dns = p.get("dns") or {}
+            cfg["fakeip_enabled"] = bool(dns.get("fakeip_enabled", False))
+            fk = parse_ipv4_cidr(dns.get("fakeip_range") or "198.18.0.0/15")
+            if fk:
+                cfg["fakeip_range"] = fk
+            dm = str((p.get("route") or {}).get("default_mark") or "").strip()
+            if re.match(r"^(?:0x[0-9a-fA-F]+|[0-9]+)$", dm):
+                cfg["default_bypass_mark"] = int(dm, 0)
+        except Exception:
+            pass
+
+    if SINGBOX_JSON.is_file():
+        try:
+            sb = json.loads(SINGBOX_JSON.read_text(encoding="utf-8"))
+            for ib in (sb.get("inbounds") or []):
+                if isinstance(ib, dict) and str(ib.get("type") or "").lower() == "tproxy":
+                    lp = int(ib.get("listen_port") or 7893)
+                    if 1 <= lp <= 65535:
+                        cfg["tproxy_port"] = lp
+                    break
+            dm2 = (sb.get("route") or {}).get("default_mark")
+            if dm2 is not None and str(dm2).strip():
+                dm2s = str(dm2).strip()
+                if re.match(r"^(?:0x[0-9a-fA-F]+|[0-9]+)$", dm2s):
+                    cfg["default_bypass_mark"] = int(dm2s, 0)
+            for ds in ((sb.get("dns") or {}).get("servers") or []):
+                if isinstance(ds, dict) and str(ds.get("type") or "").lower() == "fakeip":
+                    fk2 = parse_ipv4_cidr(ds.get("inet4_range") or "")
+                    if fk2:
+                        cfg["fakeip_enabled"] = True
+                        cfg["fakeip_range"] = fk2
+                    break
+        except Exception:
+            pass
+    return cfg
+
+
+def discover_host_ipv4s() -> list:
+    res = _run(["ip", "-4", "-j", "addr", "show"], timeout=6)
+    ips = []
+    if res.returncode != 0 or not res.stdout.strip():
+        return ips
+    try:
+        items = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return ips
+    for iface in items:
+        for ai in (iface.get("addr_info") or []):
+            loc = str(ai.get("local") or "").strip()
+            if loc:
+                try:
+                    ipaddress.IPv4Address(loc)
+                    if loc not in ips:
+                        ips.append(loc)
+                except ValueError:
+                    pass
+    return ips
+
+
+def build_lpm_entries(fakeip_enabled: bool, fakeip_range: str, host_ips: list) -> dict:
+    """Build deterministic (prefixlen, ipv4_str) -> action map for BPF LPM Trie.
+
+    Order of precedence:
+      1. Standard RFC1918/loopback/CGNAT/link-local/multicast/broadcast -> ACTION_BYPASS (1)
+      2. Custom user FakeIP CIDR (when enabled) -> ACTION_FORCE_PROXY (2)
+         (LPM longest-prefix beats broader bypass CIDRs, e.g. 10.128.0.0/16 beats 10.0.0.0/8,
+         and exact-match overwrites e.g. 100.64.0.0/10!)
+      3. Host's own /32 IPv4 addresses -> ACTION_BYPASS (1)
+         (Always protects host management & sing-box WAN return traffic even if FakeIP overlaps.)
+    """
+    entries = {}
+    for c in DEFAULT_BYPASS_CIDRS:
+        net = ipaddress.IPv4Network(c, strict=False)
+        entries[(net.prefixlen, str(net.network_address))] = ACTION_BYPASS
+
+    if fakeip_enabled:
+        fk = parse_ipv4_cidr(fakeip_range)
+        if fk:
+            fnet = ipaddress.IPv4Network(fk, strict=False)
+            entries[(fnet.prefixlen, str(fnet.network_address))] = ACTION_FORCE_PROXY
+
+    for hip in (host_ips or []):
+        try:
+            addr = str(ipaddress.IPv4Address(hip))
+            entries[(32, addr)] = ACTION_BYPASS
+        except ValueError:
+            pass
+    return entries
+
+
+def resolve_attach_ifaces(lan_iface_spec: str) -> list:
+    """Choose existing non-loopback interfaces to attach TC ingress (strictly configured lan_iface only; never auto-bind br-transit)."""
+    candidates = []
+    for part in str(lan_iface_spec or "br-lan").replace(";", ",").split(","):
+        p = part.strip()
+        if p and p != "lo" and p not in candidates:
+            candidates.append(p)
+
+    existing = [dev for dev in candidates if Path(f"/sys/class/net/{dev}").exists()]
+    if existing:
+        return existing
+
+    # Fallback: interface of default route
+    r = _run(["ip", "-4", "route", "show", "default"], timeout=5)
+    m = re.search(r"\bdev\s+(\S+)", r.stdout or "")
+    if m and m.group(1) != "lo" and Path(f"/sys/class/net/{m.group(1)}").exists():
+        return [m.group(1)]
+    return []
+
+
+def _pack_cfg_value(cfg: dict) -> bytes:
+    """Pack `struct sb_ebpf_cfg` matching sb_tproxy.bpf.c layout (little-endian x86_64)."""
+    listen_ip = socket.inet_aton("127.0.0.1")
+    port_be = socket.htons(int(cfg["tproxy_port"]))
+    return struct.pack(
+        "<III4sHH",
+        TPROXY_MARK,
+        WG_BYPASS_MARK,
+        int(cfg.get("default_bypass_mark") or 0),
+        listen_ip,
+        port_be,
+        0,
+    )
+
+
+def _pack_lpm_key(prefixlen: int, ip_str: str) -> bytes:
+    return struct.pack("<I4s", int(prefixlen), socket.inet_aton(ip_str))
+
+
+def _decode_dumped_lpm_key(entry: dict):
+    """Extract raw 8-byte LPM key from `bpftool map dump -j` output (raw or BTF-formatted)."""
+    if "key" in entry and isinstance(entry["key"], list):
+        try:
+            return bytes(int(x, 16) for x in entry["key"])
+        except Exception:
+            return None
+    fmt = entry.get("formatted")
+    if isinstance(fmt, dict) and isinstance(fmt.get("key"), dict):
+        k = fmt["key"]
+        if "prefixlen" in k and "addr" in k:
+            try:
+                return struct.pack("<II", int(k["prefixlen"]), int(k["addr"]) & 0xFFFFFFFF)
+            except Exception:
+                return None
+    return None
+
+
+def sync_maps(cfg: dict) -> dict:
+    cfg_map = MAPS_DIR / "cfg_map"
+    lpm_map = MAPS_DIR / "cidr_lpm"
+    if not cfg_map.exists() or not lpm_map.exists():
+        raise RuntimeError(f"eBPF maps not pinned under {MAPS_DIR}")
+
+    # 1. Update cfg_map[0]
+    key0 = _hex_bytes(struct.pack("<I", 0))
+    val0 = _hex_bytes(_pack_cfg_value(cfg))
+    r = _run(["bpftool", "map", "update", "pinned", str(cfg_map), "key", *key0, "value", *val0], timeout=8)
+    if r.returncode != 0:
+        raise RuntimeError(f"Failed to update cfg_map: {(r.stderr or r.stdout).strip()}")
+
+    # 2. Compute desired LPM entries
+    host_ips = discover_host_ipv4s()
+    desired = build_lpm_entries(cfg["fakeip_enabled"], cfg["fakeip_range"], host_ips)
+    desired_raw = {_pack_lpm_key(plen, ip_s): act for (plen, ip_s), act in desired.items()}
+
+    # Delete stale keys first (critical when user modifies custom FakeIP CIDR!)
+    dump = _run(["bpftool", "-j", "map", "dump", "pinned", str(lpm_map)], timeout=8)
+    if dump.returncode == 0 and dump.stdout.strip():
+        try:
+            existing_items = json.loads(dump.stdout)
+        except json.JSONDecodeError:
+            existing_items = []
+        for item in existing_items:
+            raw_k = _decode_dumped_lpm_key(item)
+            if raw_k and raw_k not in desired_raw:
+                _run(["bpftool", "map", "delete", "pinned", str(lpm_map), "key", *_hex_bytes(raw_k)], timeout=5)
+
+    # Upsert all desired LPM entries
+    for raw_k, act in desired_raw.items():
+        r = _run(
+            ["bpftool", "map", "update", "pinned", str(lpm_map), "key", *_hex_bytes(raw_k), "value", f"0x{act:02x}"],
+            timeout=5,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"Failed to update cidr_lpm: {(r.stderr or r.stdout).strip()}")
+
+    return {
+        "lpm_entries": len(desired_raw),
+        "fakeip_enabled": cfg["fakeip_enabled"],
+        "fakeip_range": cfg["fakeip_range"] if cfg["fakeip_enabled"] else "",
+        "host_ips": host_ips,
+    }
+
+
+def _ensure_policy_route():
+    rules = _run(["ip", "rule", "show"], timeout=5).stdout or ""
+    if not re.search(rf"\bfwmark 0x{TPROXY_MARK:x}\b.*\blookup {TPROXY_TABLE}\b", rules):
+        _run(["ip", "rule", "add", "fwmark", str(TPROXY_MARK), "table", str(TPROXY_TABLE), "pref", "100"], timeout=5)
+    _run(["ip", "route", "replace", "local", "0.0.0.0/0", "dev", "lo", "table", str(TPROXY_TABLE)], timeout=5)
+
+
+def _flush_policy_route():
+    pat = re.compile(rf"\bfwmark 0x{TPROXY_MARK:x}\b.*\blookup {TPROXY_TABLE}\b")
+    for _ in range(8):
+        rules = _run(["ip", "rule", "show"], timeout=5).stdout or ""
+        if not any(pat.search(ln) for ln in rules.splitlines()):
+            break
+        r = _run(["ip", "rule", "del", "fwmark", str(TPROXY_MARK), "table", str(TPROXY_TABLE)], timeout=5)
+        if r.returncode != 0:
+            break
+    _run(["ip", "route", "del", "local", "0.0.0.0/0", "dev", "lo", "table", str(TPROXY_TABLE)], timeout=5)
+
+
+def _detach_ifaces(ifaces: list):
+    for dev in ifaces:
+        if Path(f"/sys/class/net/{dev}").exists():
+            _run(["tc", "filter", "del", "dev", dev, "ingress", "prio", TC_PRIO], timeout=5)
+
+
+def do_down(restore_fw: bool = True) -> dict:
+    ifaces = []
+    if STATE_FILE.is_file():
+        try:
+            st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            ifaces = list(st.get("ifaces") or [])
+        except Exception:
+            pass
+    cfg = read_runtime_settings()
+    for dev in resolve_attach_ifaces(cfg["lan_iface"]):
+        if dev not in ifaces:
+            ifaces.append(dev)
+
+    _detach_ifaces(ifaces)
+    if PIN_DIR.exists():
+        shutil.rmtree(PIN_DIR, ignore_errors=True)
+    _flush_policy_route()
+    if STATE_FILE.is_file():
+        try:
+            STATE_FILE.unlink()
+        except OSError:
+            pass
+    if restore_fw and EBPF_FW_HELPER.is_file():
+        _run([str(EBPF_FW_HELPER), "restore"], timeout=10)
+    return {"ok": True, "detached": ifaces}
+
+
+def do_up() -> dict:
+    if not BPF_OBJ.is_file():
+        raise RuntimeError(f"eBPF bytecode object missing: {BPF_OBJ}")
+
+    cfg = read_runtime_settings()
+
+    # 1. Auto-disable redundant firewall rules (and remove table inet appliance_proxy)
+    if EBPF_FW_HELPER.is_file():
+        _run([str(EBPF_FW_HELPER), "apply"], timeout=10)
+    else:
+        _run(["nft", "delete", "table", "inet", "appliance_proxy"], timeout=5)
+
+    # 2. Clean any previous pinned instance before fresh load
+    do_down(restore_fw=False)
+
+    # 3. Load and pin BPF program + maps into bpffs
+    PIN_DIR.mkdir(parents=True, exist_ok=True)
+    MAPS_DIR.mkdir(parents=True, exist_ok=True)
+    ld = _run(
+        ["bpftool", "prog", "loadall", str(BPF_OBJ), str(PIN_DIR), "type", "classifier", "pinmaps", str(MAPS_DIR)],
+        timeout=15,
+    )
+    if ld.returncode != 0:
+        shutil.rmtree(PIN_DIR, ignore_errors=True)
+        raise RuntimeError(f"bpftool prog loadall failed: {(ld.stderr or ld.stdout).strip()}")
+
+    prog_pin = PIN_DIR / "tc_tproxy_ingress"
+    if not prog_pin.exists():
+        shutil.rmtree(PIN_DIR, ignore_errors=True)
+        raise RuntimeError(f"Expected pinned BPF program missing: {prog_pin}")
+
+    # 4. Populate cfg_map + dynamic LPM Trie (bypass + custom FakeIP + host /32)
+    map_info = sync_maps(cfg)
+
+    # 5. Install minimal local policy route for bpf_sk_assign delivery
+    _ensure_policy_route()
+
+    # 6. Attach TC ingress filter on target LAN / transit interfaces
+    ifaces = resolve_attach_ifaces(cfg["lan_iface"])
+    if not ifaces:
+        do_down(restore_fw=True)
+        raise RuntimeError(f"No valid network interface found for eBPF attach (lan_iface={cfg['lan_iface']!r})")
+
+    attached = []
+    for dev in ifaces:
+        _run(["tc", "qdisc", "replace", "dev", dev, "clsact"], timeout=5)
+        r = _run(
+            ["tc", "filter", "replace", "dev", dev, "ingress", "prio", TC_PRIO, "bpf", "da", "object-pinned", str(prog_pin)],
+            timeout=8,
+        )
+        if r.returncode != 0:
+            do_down(restore_fw=True)
+            raise RuntimeError(f"tc filter attach failed on {dev}: {(r.stderr or r.stdout).strip()}")
+        attached.append(dev)
+
+    state = {
+        "active": True,
+        "ifaces": attached,
+        "tproxy_port": cfg["tproxy_port"],
+        "fakeip_enabled": cfg["fakeip_enabled"],
+        "fakeip_range": cfg["fakeip_range"] if cfg["fakeip_enabled"] else "",
+        "lpm_entries": map_info["lpm_entries"],
+        "updated_at": int(time.time()),
+    }
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    STATE_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    return state
+
+
+def do_reload_maps() -> dict:
+    if not (PIN_DIR / "tc_tproxy_ingress").exists():
+        return {"ok": False, "active": False, "message": "eBPF not active"}
+    cfg = read_runtime_settings()
+    info = sync_maps(cfg)
+    st = {}
+    if STATE_FILE.is_file():
+        try:
+            st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            st = {}
+    st.update({
+        "active": True,
+        "tproxy_port": cfg["tproxy_port"],
+        "fakeip_enabled": cfg["fakeip_enabled"],
+        "fakeip_range": cfg["fakeip_range"] if cfg["fakeip_enabled"] else "",
+        "lpm_entries": info["lpm_entries"],
+        "updated_at": int(time.time()),
+    })
+    STATE_FILE.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+    return {"ok": True, **st}
+
+
+def do_stats() -> dict:
+    stats_pin = MAPS_DIR / "stats_map"
+    if not stats_pin.exists():
+        return {"active": False, "packets": 0, "bytes": 0}
+    r = _run(["bpftool", "-j", "map", "dump", "pinned", str(stats_pin)], timeout=5)
+    if r.returncode != 0 or not r.stdout.strip():
+        return {"active": True, "packets": 0, "bytes": 0}
+    total_pkts = 0
+    total_bytes = 0
+    try:
+        arr = json.loads(r.stdout)
+        for entry in arr:
+            # Handle both BTF-formatted percpu (`formatted.values`) and raw `values`
+            fmt = entry.get("formatted")
+            if isinstance(fmt, dict) and isinstance(fmt.get("values"), list):
+                for cpu_v in fmt["values"]:
+                    val = cpu_v.get("value") if isinstance(cpu_v, dict) else None
+                    if isinstance(val, dict):
+                        total_pkts += int(val.get("packets") or 0)
+                        total_bytes += int(val.get("bytes") or 0)
+            elif isinstance(entry.get("values"), list):
+                for cpu_v in entry["values"]:
+                    raw = cpu_v.get("value") if isinstance(cpu_v, dict) else None
+                    if isinstance(raw, list) and len(raw) >= 16:
+                        b = bytes(int(x, 16) for x in raw[:16])
+                        p0, b0 = struct.unpack("<QQ", b)
+                        total_pkts += p0
+                        total_bytes += b0
+    except Exception:
+        pass
+    return {"active": True, "packets": total_pkts, "bytes": total_bytes}
+
+
+def do_status() -> dict:
+    active = (PIN_DIR / "tc_tproxy_ingress").exists()
+    st = {"active": active, "ifaces": [], "tproxy_port": 7893, "fakeip_enabled": False, "fakeip_range": ""}
+    if STATE_FILE.is_file():
+        try:
+            st.update(json.loads(STATE_FILE.read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    st["active"] = active
+    st["stats"] = do_stats() if active else {"active": False, "packets": 0, "bytes": 0}
+    return st
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    try:
+        if cmd == "up":
+            out = do_up()
+        elif cmd == "down":
+            out = do_down(restore_fw=True)
+        elif cmd == "reload-maps":
+            out = do_reload_maps()
+        elif cmd == "stats":
+            out = do_stats()
+        elif cmd == "status":
+            out = do_status()
+        else:
+            print("Usage: appliance-sb-ebpf {up|down|reload-maps|stats|status}", file=sys.stderr)
+            return 2
+        print(json.dumps(out, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

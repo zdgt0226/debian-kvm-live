@@ -1,0 +1,38 @@
+#!/bin/sh
+set -e
+
+# Default to Tsinghua TUNA Debian mirrors for China build & runtime environments.
+# Override via env vars if needed, e.g.:
+#   DEBIAN_MIRROR_HOST=mirrors.ustc.edu.cn lb config
+DEBIAN_MIRROR_HOST="${DEBIAN_MIRROR_HOST:-mirrors.tuna.tsinghua.edu.cn}"
+DEBIAN_MIRROR_BOOTSTRAP="${DEBIAN_MIRROR_BOOTSTRAP:-http://${DEBIAN_MIRROR_HOST}/debian/}"
+DEBIAN_MIRROR_CHROOT="${DEBIAN_MIRROR_CHROOT:-http://${DEBIAN_MIRROR_HOST}/debian/}"
+DEBIAN_MIRROR_CHROOT_SECURITY="${DEBIAN_MIRROR_CHROOT_SECURITY:-http://${DEBIAN_MIRROR_HOST}/debian-security/}"
+DEBIAN_MIRROR_BINARY="${DEBIAN_MIRROR_BINARY:-https://${DEBIAN_MIRROR_HOST}/debian/}"
+DEBIAN_MIRROR_BINARY_SECURITY="${DEBIAN_MIRROR_BINARY_SECURITY:-https://${DEBIAN_MIRROR_HOST}/debian-security/}"
+
+lb config noauto \
+	--architecture amd64 \
+	--distribution trixie \
+	--archive-areas "main contrib non-free non-free-firmware" \
+	--parent-mirror-bootstrap "${DEBIAN_MIRROR_BOOTSTRAP}" \
+	--parent-mirror-chroot "${DEBIAN_MIRROR_CHROOT}" \
+	--parent-mirror-chroot-security "${DEBIAN_MIRROR_CHROOT_SECURITY}" \
+	--parent-mirror-binary "${DEBIAN_MIRROR_BINARY}" \
+	--parent-mirror-binary-security "${DEBIAN_MIRROR_BINARY_SECURITY}" \
+	--mirror-bootstrap "${DEBIAN_MIRROR_BOOTSTRAP}" \
+	--mirror-chroot "${DEBIAN_MIRROR_CHROOT}" \
+	--mirror-chroot-security "${DEBIAN_MIRROR_CHROOT_SECURITY}" \
+	--mirror-binary "${DEBIAN_MIRROR_BINARY}" \
+	--mirror-binary-security "${DEBIAN_MIRROR_BINARY_SECURITY}" \
+	--binary-images iso-hybrid \
+	--debian-installer none \
+	--memtest none \
+	--apt-recommends false \
+	--apt-indices false \
+	--apt-source-archives false \
+	--firmware-chroot false \
+	--firmware-binary false \
+	--chroot-squashfs-compression-type xz \
+	--bootappend-live "boot=live components toram rootdelay=5 intel_iommu=on amd_iommu=on iommu=pt live-config.nocomponents=hostname,openssh-server quiet" \
+	"${@}"

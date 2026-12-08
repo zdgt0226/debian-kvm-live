@@ -1,0 +1,10 @@
+[Unit]
+Description=Appliance Scheduled Proxy Subscription Sync (sing-box / mirage-rs)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/local/sbin/appliance-sub-sync

@@ -1,0 +1,36 @@
+#!/bin/bash
+set -euo pipefail
+
+if [ "${EUID}" -ne 0 ]; then
+    exec sudo /usr/local/sbin/firstboot "$@"
+fi
+
+YES=0
+NO_REBOOT=0
+for arg in "$@"; do
+    case "${arg}" in
+        -y|--yes) YES=1 ;;
+        --no-reboot) NO_REBOOT=1 ;;
+        -h|--help)
+            echo "Usage: firstboot [-y|--yes] [--no-reboot]"
+            echo "  Marks LABEL=persistence /v2/.factory-reset so initramfs clears Tier 1/2 state on next boot."
+            exit 0
+            ;;
+    esac
+done
+
+if [ "${YES}" -ne 1 ]; then
+    echo "WARNING: This will wipe persisted /v2/state.tar.gz and /v2/cache.tar.gz on LABEL=persistence on next boot."
+    read -r -p "Continue with factory reset? [y/N]: " ans
+    if [[ ! "${ans:-N}" =~ ^[Yy]$ ]]; then
+        echo "[firstboot] Aborted."
+        exit 0
+    fi
+fi
+
+PYTHONPATH=/usr/local/lib/appliance-web python3 -c "import persistence_mgr; r = persistence_mgr.mark_factory_reset(); print('[firstboot]', r['message'])"
+
+if [ "${NO_REBOOT}" -eq 0 ]; then
+    echo "[firstboot] Rebooting now..."
+    systemctl reboot || reboot
+fi

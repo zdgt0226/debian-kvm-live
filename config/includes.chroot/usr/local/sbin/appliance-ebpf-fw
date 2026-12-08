@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Debian KVM Live Appliance v4 — eBPF Mode Redundant Firewall Manager.
+
+When running eBPF mode (`sing-box-ebpf` or `mirage-rs`), kernel eBPF intercepts
+traffic directly at TC ingress / sk_lookup without nftables TPROXY or conntrack hooks:
+  - Always removes `table inet appliance_proxy` + TPROXY policy routing table 100.
+  - When `transparent.ebpf_clean_fw` is enabled (default True):
+      1. Removes any live custom nftables tables containing `tproxy` rules (e.g. `inet mangle`)
+         so they cannot conflict with eBPF packet diversion.
+      2. Strips redundant conntrack/NAT overhead from live `table inet appliance_fw`:
+         - Empty `nat` chains (`prerouting` / `postrouting` with 0 rules)
+         - Redundant `forward` chain when policy is `accept` and only contains
+           `ct state established,related accept` (or empty)
+         - `ct state invalid drop` in `input` (prevents asymmetric eBPF packet drops)
+         while preserving host management protection (ports 22/8080 RFC1918-only & BGP 179).
+  - Records live modifications in `/run/appliance-ebpf-fw.json` (RAM-only) and restores
+    `/etc/nftables.conf` cleanly on `restore` (e.g., when stopping eBPF or switching back).
+"""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+PROFILE_JSON = Path(os.environ.get("PROFILE_JSON", "/etc/appliance/proxy/profile.json"))
+MIRAGE_PROFILE_JSON = Path(os.environ.get("MIRAGE_PROFILE_JSON", "/etc/appliance/proxy/mirage-rs/profile.json"))
+STATE_FILE = Path(os.environ.get("EBPF_FW_STATE", "/run/appliance-ebpf-fw.json"))
+NFT_CONF = Path(os.environ.get("NFT_CONF", "/etc/nftables.conf"))
+TPROXY_HELPER = Path(os.environ.get("TPROXY_HELPER", "/usr/local/sbin/appliance-proxy-tproxy"))
+
+
+def _run(cmd: list, timeout: int = 10) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        return subprocess.CompletedProcess(cmd, 127, "", str(exc))
+
+
+def _expr_has_key(obj, target_key: str) -> bool:
+    if isinstance(obj, dict):
+        if target_key in obj:
+            return True
+        return any(_expr_has_key(v, target_key) for v in obj.values())
+    if isinstance(obj, list):
+        return any(_expr_has_key(v, target_key) for v in obj)
+    return False
+
+
+def _is_ct_state_rule(expr: list, want_states: set, want_verdict: str) -> bool:
+    """Return True if rule expr is purely a `ct state <want_states> <want_verdict>` rule."""
+    if not isinstance(expr, list) or not expr:
+        return False
+    saw_ct = False
+    saw_verdict = False
+    for item in expr:
+        if not isinstance(item, dict):
+            return False
+        if "match" in item:
+            m = item["match"]
+            left = m.get("left") if isinstance(m, dict) else None
+            right = m.get("right") if isinstance(m, dict) else None
+            if isinstance(left, dict) and isinstance(left.get("ct"), dict) and left["ct"].get("key") == "state":
+                if isinstance(right, str):
+                    states = {right}
+                elif isinstance(right, list):
+                    states = {str(s) for s in right}
+                elif isinstance(right, dict) and isinstance(right.get("set"), list):
+                    states = {str(s) for s in right["set"]}
+                else:
+                    return False
+                if states == want_states:
+                    saw_ct = True
+                    continue
+            return False
+        if want_verdict in item:
+            saw_verdict = True
+            continue
+        if "counter" in item:
+            continue
+        return False
+    return saw_ct and saw_verdict
+
+
+def analyze_nft_ruleset(ruleset: dict) -> dict:
+    """Inspect `nft -j list ruleset` JSON and compute safe eBPF-mode cleanup actions."""
+    items = ruleset.get("nftables") or []
+    tproxy_tables = set()
+    fw_chains = {}
+    fw_chain_rules = {}
+
+    for entry in items:
+        if not isinstance(entry, dict):
+            continue
+        if "chain" in entry:
+            ch = entry["chain"]
+            if ch.get("family") == "inet" and ch.get("table") == "appliance_fw":
+                cname = str(ch.get("name") or "")
+                fw_chains[cname] = ch
+                fw_chain_rules.setdefault(cname, [])
+        elif "rule" in entry:
+            rl = entry["rule"]
+            fam = str(rl.get("family") or "")
+            tbl = str(rl.get("table") or "")
+            cname = str(rl.get("chain") or "")
+            expr = rl.get("expr") or []
+            if (fam, tbl) not in {("inet", "appliance_fw"), ("inet", "appliance_proxy"), ("inet", "appliance_ss_guard")}:
+                if _expr_has_key(expr, "tproxy"):
+                    tproxy_tables.add((fam, tbl))
+            elif (fam, tbl) == ("inet", "appliance_fw"):
+                fw_chain_rules.setdefault(cname, []).append(rl)
+
+    remove_chains = []
+    remove_rules = []
+
+    for cname, ch in fw_chains.items():
+        rules = fw_chain_rules.get(cname, [])
+        ctype = str(ch.get("type") or "")
+        hook = str(ch.get("hook") or "")
+        policy = str(ch.get("policy") or "")
+
+        # 1. Empty NAT chains force nf_conntrack on every packet with zero rules.
+        if ctype == "nat" and hook in ("prerouting", "postrouting") and len(rules) == 0:
+            remove_chains.append(cname)
+            continue
+
+        # 2. Redundant forward chain (policy accept + only `ct state established,related accept` or empty).
+        if hook == "forward" and policy == "accept":
+            if len(rules) == 0 or all(
+                _is_ct_state_rule(r.get("expr") or [], {"established", "related"}, "accept")
+                for r in rules
+            ):
+                remove_chains.append(cname)
+                continue
+
+        # 3. `ct state invalid drop` in input drops asymmetric eBPF tc_divert/sk_lookup packets.
+        if hook == "input":
+            for r in rules:
+                if _is_ct_state_rule(r.get("expr") or [], {"invalid"}, "drop"):
+                    handle = r.get("handle")
+                    if handle is not None:
+                        remove_rules.append({
+                            "chain": cname,
+                            "handle": int(handle),
+                            "desc": "ct state invalid drop",
+                        })
+
+    return {
+        "remove_tables": sorted(tproxy_tables),
+        "remove_chains": sorted(remove_chains),
+        "remove_rules": remove_rules,
+    }
+
+
+def _resolve_profile_path(engine: str = "", profile_path: str = "") -> Path:
+    if profile_path:
+        return Path(profile_path)
+    if str(engine or "").strip() == "mirage-rs":
+        return MIRAGE_PROFILE_JSON
+    return PROFILE_JSON
+
+
+def _read_ebpf_clean_enabled(engine: str = "", profile_path: str = "") -> bool:
+    pfile = _resolve_profile_path(engine=engine, profile_path=profile_path)
+    if not pfile.is_file():
+        return True
+    try:
+        prof = json.loads(pfile.read_text(encoding="utf-8"))
+        tr = prof.get("transparent") or {}
+        return bool(tr.get("ebpf_clean_fw", True))
+    except Exception:
+        return True
+
+
+def do_apply(force: bool = False, engine: str = "", profile_path: str = "") -> dict:
+    # Always remove auto-managed TPROXY table + policy routing table 200 in eBPF mode.
+    if TPROXY_HELPER.is_file():
+        _run([str(TPROXY_HELPER), "clean"], timeout=10)
+    else:
+        _run(["nft", "delete", "table", "inet", "appliance_proxy"], timeout=5)
+
+    if not force and not _read_ebpf_clean_enabled(engine=engine, profile_path=profile_path):
+        do_restore()
+        return {
+            "active": False,
+            "skipped": True,
+            "removed_tables": [],
+            "removed_chains": [],
+            "removed_rules": [],
+        }
+
+    res = _run(["nft", "-j", "list", "ruleset"], timeout=10)
+    if res.returncode != 0 or not res.stdout.strip():
+        return {
+            "active": False,
+            "removed_tables": [],
+            "removed_chains": [],
+            "removed_rules": [],
+        }
+
+    try:
+        parsed = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return {"active": False, "removed_tables": [], "removed_chains": [], "removed_rules": []}
+
+    plan = analyze_nft_ruleset(parsed)
+    removed_tables = []
+    removed_chains = []
+    removed_rules = []
+
+    for fam, tbl in plan["remove_tables"]:
+        r = _run(["nft", "delete", "table", fam, tbl], timeout=8)
+        if r.returncode == 0:
+            removed_tables.append(f"{fam} {tbl}")
+
+    for cname in plan["remove_chains"]:
+        r = _run(["nft", "delete", "chain", "inet", "appliance_fw", cname], timeout=8)
+        if r.returncode == 0:
+            removed_chains.append(f"inet appliance_fw {cname}")
+
+    for rl in plan["remove_rules"]:
+        r = _run(
+            ["nft", "delete", "rule", "inet", "appliance_fw", rl["chain"], "handle", str(rl["handle"])],
+            timeout=8,
+        )
+        if r.returncode == 0:
+            removed_rules.append(f"inet appliance_fw {rl['chain']}: {rl['desc']}")
+
+    # Merge with previous state if already trimmed (so repeated `apply` keeps restore awareness)
+    prev = {}
+    if STATE_FILE.is_file():
+        try:
+            prev = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            prev = {}
+
+    merged_tables = sorted(set(prev.get("removed_tables") or []) | set(removed_tables))
+    merged_chains = sorted(set(prev.get("removed_chains") or []) | set(removed_chains))
+    merged_rules = sorted(set(prev.get("removed_rules") or []) | set(removed_rules))
+    trimmed = bool(merged_tables or merged_chains or merged_rules)
+
+    state = {
+        "active": trimmed,
+        "removed_tables": merged_tables,
+        "removed_chains": merged_chains,
+        "removed_rules": merged_rules,
+        "updated_at": int(time.time()),
+    }
+    if trimmed:
+        STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        STATE_FILE.write_text(json.dumps(state, indent=2) + "\n", encoding="utf-8")
+    return state
+
+
+def do_restore() -> dict:
+    restored = False
+    if STATE_FILE.is_file():
+        try:
+            st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            st = {}
+        if st.get("active") and NFT_CONF.is_file():
+            r = _run(["nft", "-f", str(NFT_CONF)], timeout=10)
+            restored = r.returncode == 0
+        try:
+            STATE_FILE.unlink()
+        except OSError:
+            pass
+    return {"ok": True, "restored": restored}
+
+
+def do_status() -> dict:
+    st = {"active": False, "removed_tables": [], "removed_chains": [], "removed_rules": []}
+    if STATE_FILE.is_file():
+        try:
+            st = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    tproxy_up = _run(["nft", "list", "table", "inet", "appliance_proxy"], timeout=5).returncode == 0
+    st["tproxy_table_active"] = tproxy_up
+    return st
+
+
+def main() -> int:
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "status"
+    args = sys.argv[2:]
+    force = "--force" in args
+    engine = ""
+    profile_path = ""
+    idx = 0
+    while idx < len(args):
+        if args[idx] == "--engine" and idx + 1 < len(args):
+            engine = args[idx + 1].strip()
+            idx += 2
+        elif args[idx].startswith("--engine="):
+            engine = args[idx].split("=", 1)[1].strip()
+            idx += 1
+        elif args[idx] == "--profile" and idx + 1 < len(args):
+            profile_path = args[idx + 1].strip()
+            idx += 2
+        elif args[idx].startswith("--profile="):
+            profile_path = args[idx].split("=", 1)[1].strip()
+            idx += 1
+        else:
+            idx += 1
+    if cmd == "apply":
+        out = do_apply(force=force, engine=engine, profile_path=profile_path)
+    elif cmd == "restore":
+        out = do_restore()
+    elif cmd == "status":
+        out = do_status()
+    else:
+        print("Usage: appliance-ebpf-fw {apply [--engine <sing-box-ebpf|mirage-rs>] [--profile <path>] [--force]|restore|status}", file=sys.stderr)
+        return 2
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

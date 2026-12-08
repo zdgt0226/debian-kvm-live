@@ -1,0 +1,26 @@
+[Unit]
+Description=mirage-rs eBPF Transparent Proxy Gateway (v4)
+After=bird.service network-online.target vm-ram-preload.service sing-box.service time-sync.target
+Wants=bird.service network-online.target time-sync.target
+ConditionPathExists=/usr/local/bin/mirage-rs
+ConditionPathExists=/etc/appliance/proxy/mirage-rs/config.json
+StartLimitBurst=3
+StartLimitIntervalSec=60s
+
+[Service]
+Type=simple
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_BPF CAP_PERFMON
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW CAP_BPF CAP_PERFMON
+LimitMEMLOCK=infinity
+MemoryHigh=128M
+MemoryMax=192M
+ExecStartPre=/usr/local/bin/mirage-rs check -c /etc/appliance/proxy/mirage-rs/config.json
+ExecStartPre=+/usr/local/sbin/appliance-ebpf-fw apply --engine mirage-rs
+ExecStart=/usr/local/bin/mirage-rs client -c /etc/appliance/proxy/mirage-rs/config.json
+ExecStartPost=+/bin/sh -c 'command -v birdc >/dev/null 2>&1 && birdc enable ros_chr || true'
+ExecStopPost=-+/bin/sh -c 'command -v birdc >/dev/null 2>&1 && birdc disable ros_chr || true; /usr/local/sbin/appliance-ebpf-fw restore >/dev/null 2>&1 || true'
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

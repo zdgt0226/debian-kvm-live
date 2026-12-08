@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Scheduled proxy subscription updater (invoked by appliance-sub-sync.service)."""
+
+import json
+import sys
+
+sys.path.insert(0, "/usr/local/lib/appliance-web")
+import gateway_mgr
+
+
+def main() -> int:
+    try:
+        res = gateway_mgr.run_scheduled_subscription_sync()
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(f"appliance-sub-sync failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

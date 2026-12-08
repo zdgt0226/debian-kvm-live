@@ -1,0 +1,50 @@
+# Headless KVM / QEMU virtualization (installed with LB_APT_RECOMMENDS="false")
+qemu-system-x86
+qemu-utils
+libvirt-daemon-system
+libvirt-daemon-driver-qemu
+libvirt-clients
+virtinst
+
+# Networking, DNS resolution, firewall, WireGuard client, BIRD 2 eBGP & diagnostics
+iproute2
+systemd-resolved
+nftables
+conntrack
+wireguard-tools
+bird2
+tcpdump
+ethtool
+bpftool
+traceroute
+bind9-dnsutils
+iftop
+wget
+
+# Wired Realtek NIC drivers (build-time DKMS stripped by 0200 hook) & firmware
+linux-headers-amd64
+build-essential
+dkms
+r8168-dkms
+r8125-dkms
+firmware-realtek
+
+# Storage, hardware monitoring, CLI admin tools & base management
+e2fsprogs
+dosfstools
+zstd
+pciutils
+usbutils
+lm-sensors
+htop
+vim
+zip
+unzip
+systemd-timesyncd
+user-setup
+sudo
+openssh-server
+python3
+libjs-xterm
+curl
+ca-certificates

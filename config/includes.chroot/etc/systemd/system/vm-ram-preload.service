@@ -1,0 +1,12 @@
+[Unit]
+Description=Hydrate Tier 2 Cache, User Binaries & Tier 3 VM Disks into RAM
+After=local-fs.target run-vm.mount appliance-apply-credentials.service appliance-grow-persistence.service
+Before=libvirtd.service bird.service sing-box.service mirage-rs.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/preload-ram-vms.sh
+
+[Install]
+WantedBy=multi-user.target

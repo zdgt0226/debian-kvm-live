@@ -1,0 +1,29 @@
+[Unit]
+Description=sing-box Transparent Proxy Gateway (v4)
+After=bird.service network-online.target vm-ram-preload.service time-sync.target
+Wants=bird.service network-online.target time-sync.target
+ConditionPathExists=/usr/local/bin/sing-box
+ConditionPathExists=/etc/appliance/proxy/sing-box/config.json
+StartLimitBurst=3
+StartLimitIntervalSec=60s
+
+[Service]
+Type=simple
+User=proxy
+Group=proxy
+Environment=GOMEMLIMIT=200MiB
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
+MemoryHigh=256M
+MemoryMax=320M
+ExecStartPre=+/bin/sh -c 'mkdir -p /etc/appliance/proxy/dynamic 2>/dev/null || true; chown -R root:proxy /etc/appliance/proxy/sing-box /etc/appliance/proxy/dynamic 2>/dev/null || true; chmod 750 /etc/appliance/proxy/sing-box 2>/dev/null || true; chmod 640 /etc/appliance/proxy/sing-box/config.json 2>/dev/null || true; chmod 770 /etc/appliance/proxy/dynamic 2>/dev/null || true; chmod -R g+rwX /etc/appliance/proxy/dynamic 2>/dev/null || true'
+ExecStartPre=/usr/local/bin/sing-box check -c /etc/appliance/proxy/sing-box/config.json
+ExecStartPre=+/usr/local/sbin/appliance-proxy-tproxy up
+ExecStart=/usr/local/bin/sing-box run -c /etc/appliance/proxy/sing-box/config.json
+ExecStartPost=+/bin/sh -c 'command -v birdc >/dev/null 2>&1 && birdc enable ros_chr || true'
+ExecStopPost=-+/usr/local/sbin/appliance-proxy-tproxy down
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

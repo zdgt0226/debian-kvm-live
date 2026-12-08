@@ -1,0 +1,14 @@
+[Unit]
+Description=Apply PCIe VFIO Passthrough Bindings Before Networkd and Libvirt
+DefaultDependencies=no
+After=systemd-udevd.service appliance-apply-credentials.service
+Wants=systemd-udevd.service network-pre.target
+Before=network-pre.target systemd-networkd.service libvirtd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/apply-vfio-bindings.sh
+
+[Install]
+WantedBy=sysinit.target

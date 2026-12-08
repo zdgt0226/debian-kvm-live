@@ -1,0 +1,12 @@
+[Unit]
+Description=Auto-Expand GPT persistence Partition on First Boot (USB/SATA/NVMe/eMMC)
+After=local-fs.target systemd-udevd.service appliance-apply-credentials.service
+Before=vm-ram-preload.service appliance-reconcile-autostart.service appliance-web.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/appliance-grow-persistence.sh
+
+[Install]
+WantedBy=multi-user.target

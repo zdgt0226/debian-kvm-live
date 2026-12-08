@@ -1,0 +1,2757 @@
+#!/usr/bin/env python3
+"""
+Debian KVM Live Appliance (v4) - Single-Process Web Management, Auth PTY Terminal & LAN Discovery.
+Routes:
+  - Static UI (/usr/local/share/appliance-web) & Debian libjs-xterm assets
+  - Auth & First-Boot Setup (/etc/shadow via libcrypt.so.1 + /etc/appliance/credentials.shadow)
+  - On-Demand Pipeline Status & Journald Logs (zero continuous background metrics thread)
+  - Built-in RFC 6455 WebSocket + PTY Terminal (/ws/terminal/host, /ws/terminal/vm/<name>)
+    strictly blocked with HTTP 403 prior to first-boot initialization
+  - Network v2 (PCI-BDF exclusive NIC roles, br-lan/br-transit, 802.1Q VLANs, 90s safe-mode rollback)
+  - KVM VMs (/run/vm tmpfs writeback, macvtap WAN, XML editor, session-aware VFIO, async Commit to USB)
+  - WireGuard Client/Tunnel & nftables Firewall
+  - Three-Tier Manifest Persistence: Tier 1 state.tar.gz export/import, Tier 3 streaming image upload/download
+  - Rate-limited UDP LAN Discovery Responder (--mode discovery/both, UDP 18899)
+"""
+
+import argparse
+import base64
+import copy
+import ctypes
+import glob
+import gzip
+import hashlib
+import hmac
+import http.client
+import http.cookies
+import http.server
+import json
+import os
+import re
+import secrets
+import shutil
+import signal
+import socket
+import socketserver
+import ssl
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+LIB_DIR = "/usr/local/lib/appliance-web"
+if LIB_DIR not in sys.path:
+    sys.path.insert(0, LIB_DIR)
+
+import gateway_mgr
+import metrics_logs_mgr
+import net_diag_mgr
+import network_mgr
+import ota_mgr
+import persistence_mgr
+import pty_ws
+import remote_backup_mgr
+import vm_mgr
+import wg_fw_mgr
+
+STATIC_DIR = Path("/usr/local/share/appliance-web")
+XTERM_DIR = Path("/usr/share/javascript/xterm")
+INIT_MARKER = Path("/etc/appliance/initialized")
+VERSION_FILE = Path("/etc/appliance/version")
+SSHD_CONF = Path("/etc/ssh/sshd_config.d/10-appliance-init.conf")
+SSH_AUTH_KEYS = Path("/root/.ssh/authorized_keys")
+ALLOWED_SSH_KEY_TYPES = {
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+}
+NOAUTOLOGIN_CONF = Path("/etc/live/config.conf.d/99-appliance-noautologin.conf")
+RUN_VM_DIR = Path("/run/vm")
+DISCOVER_MAGIC = b"DEBIAN-KVM-DISCOVER"
+
+MAX_STATE_UPLOAD_BYTES = 16 * 1024 * 1024  # 16 MiB cap for Tier 1 state.tar.gz in RAM
+MAX_BACKUP_BUNDLE_UPLOAD_BYTES = persistence_mgr.MAX_BACKUP_BUNDLE_UPLOAD_BYTES
+MAX_CONCURRENT_CONNS = 32
+REQUEST_SOCKET_TIMEOUT = 30.0
+SESSION_TTL_SEC = 4 * 3600
+SESSION_ABS_TTL_SEC = 24 * 3600
+MAX_SESSIONS = 64
+SESSION_STORE = Path("/run/appliance-web/sessions.json")
+SESSION_LOCK = threading.Lock()
+SESSIONS = {}
+_LAST_SESSION_FLUSH = 0.0
+
+AUTH_LOCK = threading.Lock()
+FAILED_ATTEMPTS = {}
+MAX_FAILED_ATTEMPT_IPS = 1024
+LOGIN_BACKOFF_STEPS = (15.0, 30.0, 60.0, 120.0, 300.0)
+WS_CONN_SEM = threading.BoundedSemaphore(8)
+_PREINIT_REBOOT_ARMED = False
+http.client._MAXHEADERS = 100
+
+
+def _arm_preinit_reboot():
+    global _PREINIT_REBOOT_ARMED
+    with AUTH_LOCK:
+        _PREINIT_REBOOT_ARMED = True
+
+
+def _preinit_reboot_armed() -> bool:
+    with AUTH_LOCK:
+        return _PREINIT_REBOOT_ARMED
+
+
+def get_appliance_version() -> str:
+    try:
+        if VERSION_FILE.is_file():
+            raw = VERSION_FILE.read_text(encoding="utf-8").strip().lstrip("vV")
+            if raw:
+                return raw
+    except OSError:
+        pass
+    return "4.7.5"
+
+STATIC_MIME = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".svg": "image/svg+xml",
+    ".json": "application/json; charset=utf-8",
+}
+
+try:
+    _LIBCRYPT = ctypes.CDLL("libcrypt.so.1")
+    _LIBCRYPT.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    _LIBCRYPT.crypt.restype = ctypes.c_char_p
+except OSError:
+    _LIBCRYPT = None
+
+
+def run_cmd(cmd, *, input_text=None, timeout=60):
+    return subprocess.run(cmd, input=input_text, text=True, capture_output=True, timeout=timeout)
+
+
+def verify_root_password(password: str) -> bool:
+    if not password or _LIBCRYPT is None:
+        return False
+    shadow_hash = ""
+    try:
+        for line in Path("/etc/shadow").read_text(encoding="utf-8").splitlines():
+            parts = line.split(":")
+            if parts and parts[0] == "root" and len(parts) > 1:
+                shadow_hash = parts[1]
+                break
+    except OSError:
+        return False
+    if not shadow_hash or shadow_hash in ("*", "!", "!*", "!!"):
+        return False
+    with AUTH_LOCK:
+        computed = _LIBCRYPT.crypt(password.encode("utf-8"), shadow_hash.encode("utf-8"))
+    if not computed:
+        return False
+    return hmac.compare_digest(computed.decode("utf-8", errors="ignore"), shadow_hash)
+
+
+def _load_sessions_unlocked():
+    if SESSIONS or not SESSION_STORE.is_file():
+        return
+    try:
+        data = json.loads(SESSION_STORE.read_text(encoding="utf-8"))
+        now = time.time()
+        if isinstance(data, dict):
+            for tok, exp in data.items():
+                if not isinstance(tok, str):
+                    continue
+                if isinstance(exp, (int, float)) and not isinstance(exp, bool):
+                    # legacy format: single idle expiry; absolute cap derived from now
+                    idle = float(exp)
+                    absolute = min(idle, now + SESSION_ABS_TTL_SEC)
+                elif isinstance(exp, dict):
+                    try:
+                        idle = float(exp.get("idle"))
+                        absolute = float(exp.get("abs"))
+                    except (TypeError, ValueError):
+                        continue
+                else:
+                    continue
+                if idle > now and absolute > now:
+                    SESSIONS[tok] = {"idle": idle, "abs": absolute}
+    except Exception:
+        pass
+
+
+def _save_sessions_unlocked(force: bool = True):
+    global _LAST_SESSION_FLUSH
+    now = time.time()
+    if not force and (now - _LAST_SESSION_FLUSH) < 30.0:
+        return
+    try:
+        SESSION_STORE.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(SESSION_STORE.parent, 0o700)
+        tmp = SESSION_STORE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(SESSIONS), encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, SESSION_STORE)
+        _LAST_SESSION_FLUSH = now
+    except OSError:
+        pass
+
+
+def create_session() -> str:
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with SESSION_LOCK:
+        _load_sessions_unlocked()
+        for k in [k for k, e in SESSIONS.items() if e["idle"] <= now or e["abs"] <= now]:
+            SESSIONS.pop(k, None)
+        while len(SESSIONS) >= MAX_SESSIONS:
+            oldest = min(SESSIONS, key=lambda k: SESSIONS[k]["idle"])
+            SESSIONS.pop(oldest, None)
+        SESSIONS[token] = {"idle": now + SESSION_TTL_SEC, "abs": now + SESSION_ABS_TTL_SEC}
+        _save_sessions_unlocked(force=True)
+    return token
+
+
+def check_session(token: str) -> bool:
+    if not token:
+        return False
+    now = time.time()
+    with SESSION_LOCK:
+        _load_sessions_unlocked()
+        ent = SESSIONS.get(token)
+        if ent is None:
+            return False
+        if now >= ent["abs"] or now >= ent["idle"]:
+            SESSIONS.pop(token, None)
+            _save_sessions_unlocked(force=True)
+            return False
+        ent["idle"] = min(now + SESSION_TTL_SEC, ent["abs"])
+        _save_sessions_unlocked(force=False)
+        return True
+
+
+def revoke_session(token: str):
+    if token:
+        with SESSION_LOCK:
+            _load_sessions_unlocked()
+            SESSIONS.pop(token, None)
+            _save_sessions_unlocked(force=True)
+
+
+def revoke_all_sessions():
+    with SESSION_LOCK:
+        _load_sessions_unlocked()
+        SESSIONS.clear()
+        _save_sessions_unlocked(force=True)
+
+
+def get_host_ips():
+    global_ips = []
+    link_local_ips = []
+    try:
+        res = run_cmd(["ip", "-j", "-4", "addr", "show"])
+        if res.returncode == 0 and res.stdout.strip():
+            for entry in json.loads(res.stdout):
+                if entry.get("ifname") == "lo":
+                    continue
+                for a in entry.get("addr_info", []):
+                    if a.get("family") != "inet":
+                        continue
+                    ip = a.get("local", "")
+                    if not ip:
+                        continue
+                    if ip.startswith("169.254."):
+                        link_local_ips.append(ip)
+                    else:
+                        global_ips.append(ip)
+    except Exception:
+        pass
+    return global_ips or link_local_ips
+
+
+def parse_ssh_pubkey_line(line: str) -> dict:
+    """Strictly validate a single OpenSSH public key line (rejects authorized_keys options/injection)."""
+    s = str(line or "").strip()
+    if not s or s.startswith("#"):
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        raise ValueError("SSH public key contains disallowed control characters.")
+    if len(s) > 16384:
+        raise ValueError("SSH public key line is too long.")
+    parts = s.split(None, 2)
+    if len(parts) < 2:
+        raise ValueError("Invalid SSH public key format (expected '<type> <base64> [comment]').")
+    ktype, kb64 = parts[0], parts[1]
+    comment = re.sub(r"\s+", " ", parts[2].strip())[:128] if len(parts) > 2 else ""
+    if ktype not in ALLOWED_SSH_KEY_TYPES:
+        raise ValueError(
+            f"Unsupported or unsafe SSH key type/prefix '{ktype}'. "
+            "Paste the raw public key starting with ssh-ed25519 / ssh-rsa / ecdsa-sha2-*."
+        )
+    try:
+        blob = base64.b64decode(kb64.encode("ascii"), validate=True)
+    except Exception:
+        raise ValueError("SSH public key contains invalid base64 payload.")
+    if len(blob) < 16:
+        raise ValueError("SSH public key blob is too short.")
+    # RFC 4253 wire-format header: uint32be length + ASCII key type matching ktype
+    try:
+        (tlen,) = struct.unpack(">I", blob[:4])
+        wire_type = blob[4 : 4 + tlen].decode("ascii")
+    except Exception:
+        raise ValueError("Malformed SSH public key binary header.")
+    if wire_type != ktype:
+        raise ValueError(f"SSH key header type mismatch ('{wire_type}' != '{ktype}').")
+    if ktype == "ssh-ed25519" and len(blob) != (4 + len(ktype) + 4 + 32):
+        raise ValueError("Invalid ssh-ed25519 key payload length.")
+
+    canonical = f"{ktype} {kb64}" + (f" {comment}" if comment else "")
+    fp_b64 = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
+    fp = f"SHA256:{fp_b64}"
+
+    # Additional verification via ssh-keygen when available on host
+    if shutil.which("ssh-keygen"):
+        fd, tmp_pub = tempfile.mkstemp(prefix="appliance-sshkey-", suffix=".pub")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(canonical + "\n")
+            chk = run_cmd(["ssh-keygen", "-lf", tmp_pub], timeout=10)
+            if chk.returncode != 0:
+                raise ValueError(f"ssh-keygen rejected public key: {chk.stderr.strip() or 'invalid key'}")
+        finally:
+            try:
+                os.unlink(tmp_pub)
+            except OSError:
+                pass
+
+    return {
+        "type": ktype,
+        "b64": kb64,
+        "fingerprint": fp,
+        "comment": comment,
+        "preview": (kb64[:14] + "…" + kb64[-10:]) if len(kb64) > 28 else kb64,
+        "line": canonical,
+    }
+
+
+def parse_ssh_pubkeys_text(raw_text: str) -> list:
+    if len(str(raw_text or "")) > 64 * 1024:
+        raise ValueError("SSH public key payload exceeds 64 KiB limit.")
+    parsed = []
+    seen = set()
+    for idx, ln in enumerate(str(raw_text or "").splitlines(), start=1):
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        try:
+            item = parse_ssh_pubkey_line(s)
+        except ValueError as exc:
+            raise ValueError(f"Line {idx}: {exc}")
+        if item and item["fingerprint"] not in seen:
+            seen.add(item["fingerprint"])
+            parsed.append(item)
+    if not parsed:
+        raise ValueError("No valid SSH public keys found in input.")
+    return parsed
+
+
+def _write_authorized_keys_atomic(lines: list):
+    SSH_AUTH_KEYS.parent.mkdir(parents=True, exist_ok=True)
+    os.chmod(SSH_AUTH_KEYS.parent, 0o700)
+    tmp = SSH_AUTH_KEYS.with_name(f".{SSH_AUTH_KEYS.name}.tmp")
+    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            if lines:
+                f.write("\n".join(lines) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, SSH_AUTH_KEYS)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def list_ssh_keys() -> list:
+    items = []
+    if not SSH_AUTH_KEYS.is_file():
+        return items
+    seen = set()
+    for ln in SSH_AUTH_KEYS.read_text(encoding="utf-8", errors="ignore").splitlines():
+        s = ln.strip()
+        if not s or s.startswith("#"):
+            continue
+        try:
+            p = parse_ssh_pubkey_line(s)
+        except ValueError:
+            # Surface legacy/unparsed line safely so admin can inspect/remove it
+            fp = "RAW:" + hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()[:16]
+            p = {"type": "custom", "fingerprint": fp, "comment": s[:64], "preview": s[:24], "line": s}
+        if p and p["fingerprint"] not in seen:
+            seen.add(p["fingerprint"])
+            items.append({
+                "type": p["type"],
+                "fingerprint": p["fingerprint"],
+                "comment": p["comment"],
+                "preview": p["preview"],
+            })
+    return items
+
+
+def add_ssh_keys(raw_text: str) -> dict:
+    incoming = parse_ssh_pubkeys_text(raw_text)
+    with persistence_mgr.config_lock():
+        existing_lines = []
+        existing_fps = set()
+        if SSH_AUTH_KEYS.is_file():
+            for ln in SSH_AUTH_KEYS.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = ln.strip()
+                if not s or s.startswith("#"):
+                    continue
+                existing_lines.append(s)
+                try:
+                    p = parse_ssh_pubkey_line(s)
+                    if p:
+                        existing_fps.add(p["fingerprint"])
+                except ValueError:
+                    pass
+        added = 0
+        skipped = 0
+        for item in incoming:
+            if item["fingerprint"] in existing_fps:
+                skipped += 1
+                continue
+            existing_lines.append(item["line"])
+            existing_fps.add(item["fingerprint"])
+            added += 1
+        if added > 0 or not SSH_AUTH_KEYS.is_file():
+            _write_authorized_keys_atomic(existing_lines)
+    return {
+        "ok": True,
+        "added": added,
+        "skipped": skipped,
+        "keys": list_ssh_keys(),
+        "message": (
+            f"Added {added} SSH public key(s)"
+            + (f" ({skipped} duplicate skipped)" if skipped else "")
+            + ". Click Save to USB to persist."
+        ),
+    }
+
+
+def delete_ssh_key(fingerprint: str) -> dict:
+    target = str(fingerprint or "").strip()
+    if not target:
+        raise ValueError("Missing SSH key fingerprint.")
+    with persistence_mgr.config_lock():
+        if not SSH_AUTH_KEYS.is_file():
+            raise ValueError("No authorized_keys file found.")
+        kept = []
+        removed = 0
+        for ln in SSH_AUTH_KEYS.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = ln.strip()
+            if not s or s.startswith("#"):
+                continue
+            try:
+                p = parse_ssh_pubkey_line(s)
+                fp = p["fingerprint"] if p else ""
+            except ValueError:
+                fp = "RAW:" + hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()[:16]
+            if fp == target:
+                removed += 1
+            else:
+                kept.append(s)
+        if removed == 0:
+            raise ValueError("SSH public key not found.")
+        st = get_ssh_status()
+        if st.get("password_authentication") == "no" and len(kept) == 0:
+            raise ValueError("Cannot delete the last SSH public key while SSH password authentication is disabled.")
+        _write_authorized_keys_atomic(kept)
+    return {
+        "ok": True,
+        "removed": removed,
+        "keys": list_ssh_keys(),
+        "message": "SSH public key removed. Click Save to USB to persist.",
+    }
+
+
+def get_ssh_status():
+    permit_root = "unknown"
+    pw_auth = "unknown"
+    if SSHD_CONF.exists():
+        for line in SSHD_CONF.read_text(encoding="utf-8", errors="ignore").splitlines():
+            s = line.strip()
+            if s.startswith("PermitRootLogin "):
+                permit_root = s.split(None, 1)[1].strip()
+            elif s.startswith("PasswordAuthentication "):
+                pw_auth = s.split(None, 1)[1].strip()
+    key_count = 0
+    if SSH_AUTH_KEYS.exists():
+        key_count = sum(
+            1
+            for ln in SSH_AUTH_KEYS.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        )
+    return {
+        "permit_root_login": permit_root,
+        "password_authentication": pw_auth,
+        "authorized_key_count": key_count,
+    }
+
+
+def _read_loadavg():
+    try:
+        parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()
+        return f"{parts[0]} / {parts[1]} / {parts[2]}"
+    except Exception:
+        return "-"
+
+
+_STATUS_CACHE = {}
+_STATUS_CACHE_LOCK = threading.Lock()
+STATUS_CACHE_TTL_SEC = 3.0
+
+
+def invalidate_status_cache():
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE.clear()
+
+
+def get_system_status(web_port=8080, force_refresh: bool = False):
+    """Return system status; cached for STATUS_CACHE_TTL_SEC to avoid redundant virsh/blkid/nft forks."""
+    now = time.monotonic()
+    if not force_refresh:
+        with _STATUS_CACHE_LOCK:
+            ent = _STATUS_CACHE.get(web_port)
+            if ent is not None and (now - ent[0]) < STATUS_CACHE_TTL_SEC:
+                return copy.deepcopy(ent[1])
+    fresh = _compute_system_status(web_port=web_port)
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE[web_port] = (time.monotonic(), fresh)
+    return copy.deepcopy(fresh)
+
+
+def _compute_system_status(web_port=8080):
+    hostname = socket.gethostname()
+    kernel = os.uname().release
+    cpu_count = os.cpu_count() or 1
+    cpu_model = ""
+    try:
+        for ln in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
+            if ln.lower().startswith("model name"):
+                cpu_model = ln.split(":", 1)[1].strip()
+                break
+    except Exception:
+        pass
+    mem_total_mb = 0
+    mem_avail_mb = 0
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if line.startswith("MemTotal:"):
+                mem_total_mb = int(line.split()[1]) // 1024
+            elif line.startswith("MemAvailable:"):
+                mem_avail_mb = int(line.split()[1]) // 1024
+    except Exception:
+        pass
+
+    nics = network_mgr.list_interfaces()
+    ips = get_host_ips()
+    initialized = INIT_MARKER.exists()
+    vm_data = vm_mgr.list_vms()
+    vms_list = vm_data.get("vms", [])
+    wg_data = wg_fw_mgr.get_wg_overview()
+    wg_list = wg_data.get("interfaces", [])
+    pipeline = metrics_logs_mgr.get_pipeline_status()
+    persist_dev = persistence_mgr.find_persistence_device()
+
+    return {
+        "magic": "DEBIAN-KVM-APPLIANCE",
+        "version": get_appliance_version(),
+        "hostname": hostname,
+        "mdns_host": f"{hostname}.local",
+        "kernel": kernel,
+        "cpu_model": cpu_model or "x86_64 CPU",
+        "cpu_count": cpu_count,
+        "load_avg": _read_loadavg(),
+        "cpu_temp_c": pipeline["cpu_temp_c"],
+        "uptime_sec": pipeline["uptime_sec"],
+        "mem_total_mb": mem_total_mb,
+        "mem_avail_mb": mem_avail_mb,
+        "mem_used_mb": max(0, mem_total_mb - mem_avail_mb),
+        "mem_used_pct": round((max(0, mem_total_mb - mem_avail_mb) / mem_total_mb) * 100.0, 1) if mem_total_mb > 0 else 0.0,
+        "storage": pipeline["storage"],
+        "pipeline": pipeline,
+        "nics": nics,
+        "vms": [
+            {
+                "name": v["name"],
+                "state": v["state"],
+                "nics": v.get("nics", []),
+                "pci_devices": v.get("pci_devices", []),
+            }
+            for v in vms_list
+        ],
+        "vms_running": sum(1 for v in vms_list if v.get("state") == "running"),
+        "vms_total": len(vms_list),
+        "wg_up": sum(1 for w in wg_list if w.get("up")),
+        "wg_total": len(wg_list),
+        "ips": ips,
+        "macs": [n["mac"] for n in nics if n["kind"] == "physical" and n["mac"]],
+        "persistence_dev": persist_dev,
+        "initialized": initialized,
+        "ssh": get_ssh_status(),
+        "network_config": network_mgr.load_network_config(),
+        "network_rollback": network_mgr.get_rollback_status(),
+        "firewall_rollback": wg_fw_mgr.get_firewall_rollback_status(),
+        "preload_status": persistence_mgr.get_preload_status(),
+        "ssh_port": 22,
+        "web_port": web_port,
+        "web_url": f"http://{ips[0]}:{web_port}" if ips else f"http://10.254.1.2:{web_port}",
+    }
+
+
+def apply_hostname(new_hostname: str):
+    old_hostname = socket.gethostname()
+    if not new_hostname or new_hostname == old_hostname:
+        return
+    run_cmd(["hostnamectl", "set-hostname", new_hostname])
+    Path("/etc/hostname").write_text(new_hostname + "\n", encoding="utf-8")
+    hosts_path = Path("/etc/hosts")
+    if hosts_path.exists():
+        lines = hosts_path.read_text(encoding="utf-8").splitlines()
+        updated = False
+        new_lines = []
+        for ln in lines:
+            if re.match(r"^\s*127\.0\.1\.1\s+", ln):
+                new_lines.append(f"127.0.1.1\t{new_hostname}")
+                updated = True
+            else:
+                new_lines.append(ln)
+        if not updated:
+            new_lines.append(f"127.0.1.1\t{new_hostname}")
+        hosts_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+
+
+def write_sshd_policy(permit_root: str, pw_auth: str, reason: str):
+    old_sshd = SSHD_CONF.read_text(encoding="utf-8") if SSHD_CONF.exists() else None
+    SSHD_CONF.parent.mkdir(parents=True, exist_ok=True)
+    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    SSHD_CONF.write_text(
+        f"# Managed by appliance-web ({reason} at {now_utc})\n"
+        f"PermitRootLogin {permit_root}\n"
+        f"PasswordAuthentication {pw_auth}\n"
+        "PubkeyAuthentication yes\n"
+        "AllowUsers root\n",
+        encoding="utf-8",
+    )
+    chk = run_cmd(["sshd", "-t"])
+    if chk.returncode != 0:
+        if old_sshd is not None:
+            SSHD_CONF.write_text(old_sshd, encoding="utf-8")
+        raise RuntimeError(f"sshd -t failed: {chk.stderr.strip()}")
+    if run_cmd(["systemctl", "reload", "ssh"]).returncode != 0:
+        run_cmd(["systemctl", "restart", "ssh"])
+
+
+def update_console_issue(web_port=8080):
+    try:
+        issue_dir = Path("/run/issue.d")
+        issue_dir.mkdir(parents=True, exist_ok=True)
+        ips = get_host_ips()
+        hostname = socket.gethostname()
+        ver = get_appliance_version()
+        lines = [
+            "",
+            "==============================================================",
+            f"  Debian KVM Live Appliance v{ver} ({hostname})",
+        ]
+        if ips:
+            for ip in ips:
+                tag = " (Fallback)" if ip == "10.254.1.2" else ""
+                lines.append(f"  Web Management : http://{ip}:{web_port}{tag}")
+                lines.append(f"  SSH Login      : ssh root@{ip}")
+        else:
+            lines.append(f"  Fallback URL   : http://10.254.1.2:{web_port}")
+        lines.append(f"  mDNS URL       : http://{hostname}.local:{web_port}")
+        lines.append("==============================================================")
+        lines.append("")
+        issue_file = issue_dir / "50-appliance.issue"
+        content = "\n".join(lines)
+        prev = issue_file.read_text(encoding="utf-8") if issue_file.is_file() else ""
+        if content != prev:
+            issue_file.write_text(content, encoding="utf-8")
+            run_cmd(["agetty", "--reload"], timeout=5)
+    except Exception:
+        pass
+
+
+def _start_boot_issue_refresher(web_port, stop_event):
+    """Refresh /run/issue.d/50-appliance.issue during the first 45s after boot as DHCP leases arrive."""
+    def _watch():
+        last_ips = None
+        for _ in range(15):
+            if stop_event.is_set():
+                return
+            ips = tuple(get_host_ips())
+            if ips != last_ips:
+                update_console_issue(web_port=web_port)
+                last_ips = ips
+            stop_event.wait(3.0)
+    threading.Thread(target=_watch, daemon=True).start()
+
+
+def parse_ws_terminal_route(path: str):
+    """
+    Map authenticated WebSocket terminal routes:
+      /ws/terminal/host       -> ('host', '')
+      /ws/terminal/vm/<name>  -> ('vm', '<name>')
+    """
+    if path == "/ws/terminal/host":
+        return ("host", "")
+    m = re.match(r"^/ws/terminal/vm/([^/]+)$", path)
+    if m:
+        vm_name = m.group(1)
+        if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$", vm_name):
+            raise ValueError("Invalid VM name")
+        return ("vm", vm_name)
+    return None
+
+
+def find_xterm_asset(filename: str):
+    """Locate xterm.js, xterm.css, or xterm-addon-fit.js inside Debian's libjs-xterm package."""
+    if filename not in ("xterm.js", "xterm.css", "xterm-addon-fit.js"):
+        return None
+    candidates = [
+        XTERM_DIR / filename,
+        XTERM_DIR / "addons" / "fit" / filename,
+        XTERM_DIR / "lib" / filename,
+        XTERM_DIR / "css" / filename,
+        Path("/usr/share/nodejs/xterm/lib") / filename,
+        Path("/usr/share/nodejs/xterm/css") / filename,
+    ]
+    for p in candidates:
+        if p.is_file():
+            return p
+    return None
+
+
+def ensure_self_signed_tls_cert(cert_dir: Path, hostname: str = ""):
+    """Create (if missing) a self-signed EC P-256 server.crt/server.key pair via openssl."""
+    cert_dir = Path(cert_dir)
+    crt = cert_dir / "server.crt"
+    key = cert_dir / "server.key"
+    if crt.is_file() and key.is_file():
+        return crt, key
+    host = re.sub(r"[^A-Za-z0-9.-]", "", hostname or socket.gethostname()) or "localhost"
+    cert_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(cert_dir, 0o700)
+    tmp_crt = cert_dir / ".server.crt.tmp"
+    tmp_key = cert_dir / ".server.key.tmp"
+    try:
+        old_umask = os.umask(0o077)
+        try:
+            r = subprocess.run(
+                [
+                    "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-nodes", "-days", "3650", "-subj", f"/CN={host}",
+                    "-addext", f"subjectAltName=DNS:{host},DNS:{host}.local,DNS:localhost,IP:127.0.0.1",
+                    "-keyout", str(tmp_key), "-out", str(tmp_crt),
+                ],
+                capture_output=True, text=True, timeout=30,
+            )
+        finally:
+            os.umask(old_umask)
+        if r.returncode != 0:
+            raise RuntimeError(f"openssl failed: {(r.stderr or r.stdout).strip()}")
+        os.chmod(tmp_key, 0o600)
+        os.chmod(tmp_crt, 0o644)
+        os.replace(tmp_key, key)
+        os.replace(tmp_crt, crt)
+    finally:
+        tmp_key.unlink(missing_ok=True)
+        tmp_crt.unlink(missing_ok=True)
+    return crt, key
+
+
+class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 32
+
+    def __init__(self, server_address, RequestHandlerClass, bind_and_activate=True):
+        self._conn_sem = threading.BoundedSemaphore(MAX_CONCURRENT_CONNS)
+        super().__init__(server_address, RequestHandlerClass, bind_and_activate=bind_and_activate)
+
+    def process_request(self, request, client_address):
+        if not self._conn_sem.acquire(blocking=False):
+            try:
+                request.sendall(
+                    b"HTTP/1.1 503 Service Unavailable\r\n"
+                    b"Content-Type: application/json\r\n"
+                    b"Content-Length: 43\r\n"
+                    b"Connection: close\r\n\r\n"
+                    b'{"error":"Server busy, retry shortly."}\n'
+                )
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        try:
+            request.settimeout(REQUEST_SOCKET_TIMEOUT)
+        except OSError:
+            pass
+        try:
+            super().process_request(request, client_address)
+        except Exception:
+            self._conn_sem.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._conn_sem.release()
+
+
+def make_handler(web_port):
+    class WebHandler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def _send_security_headers(self):
+            self.send_header("X-Frame-Options", "DENY")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "same-origin")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+            )
+
+        def _cookie_header(self, sid, max_age=None):
+            """Build Set-Cookie value; adds Secure only when served over TLS."""
+            val = f"appliance_sid={sid or ''}; Path=/"
+            if max_age is not None:
+                val += f"; Max-Age={int(max_age)}"
+            val += "; HttpOnly; SameSite=Strict"
+            if getattr(self.server, "is_tls", False):
+                val += "; Secure"
+            return val
+
+        def _check_origin(self) -> bool:
+            """Block cross-origin browser CSRF on mutating POST/PUT requests when Origin header is present."""
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin.lower() == "null":
+                self.close_connection = True
+                self._send_json(403, {"error": "Cross-origin request blocked (opaque Origin 'null')."})
+                return False
+            if not origin:
+                return True
+            host = (self.headers.get("Host") or "").strip().lower()
+            if not host:
+                return True
+            try:
+                orig_host = urlparse(origin).netloc.lower()
+            except Exception:
+                orig_host = ""
+            if orig_host and orig_host != host:
+                self.close_connection = True
+                self._send_json(403, {"error": f"Cross-origin request blocked (Origin '{orig_host}' != Host '{host}')."})
+                return False
+            return True
+
+        def _get_session_token(self):
+            raw = self.headers.get("Cookie", "")
+            if not raw:
+                return ""
+            c = http.cookies.SimpleCookie()
+            try:
+                c.load(raw)
+            except Exception:
+                return ""
+            m = c.get("appliance_sid")
+            return m.value if m else ""
+
+        def _is_authenticated(self):
+            return check_session(self._get_session_token())
+
+        def _require_auth(self):
+            if not INIT_MARKER.exists():
+                self._send_json(403, {"error": "Complete first-boot setup first."})
+                return False
+            if not self._is_authenticated():
+                self._send_json(401, {"error": "Session expired or unauthorized."})
+                return False
+            return True
+
+        def _require_preinit_or_auth(self, qs=None):
+            if INIT_MARKER.exists():
+                if not self._is_authenticated():
+                    self._send_json(401, {"error": "Authentication required."})
+                    return False
+                return True
+            return True
+
+        def _active_host_ip(self) -> str:
+            try:
+                return self.connection.getsockname()[0]
+            except OSError:
+                return ""
+
+        def _send_json(self, code, payload, extra_headers=None):
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            if self.close_connection and not (extra_headers and any(k.lower() == "connection" for k in extra_headers)):
+                self.send_header("Connection", "close")
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_bytes_download(self, body: bytes, download_name: str, mime="application/gzip"):
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _stream_file_download(self, file_path: Path, download_name: str):
+            size = file_path.stat().st_size
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Disposition", f'attachment; filename="{download_name}"')
+            self.send_header("Content-Length", str(size))
+            self.send_header("Cache-Control", "no-store")
+            self._send_security_headers()
+            self.end_headers()
+            with open(file_path, "rb") as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+
+        def _send_file_asset(self, target: Path, cache_control: str = "no-cache"):
+            st = target.stat()
+            etag = f'W/"{st.st_mtime_ns:x}-{st.st_size:x}"'
+            inm = (self.headers.get("If-None-Match") or "").strip()
+            if inm and (inm == etag or inm == "*"):
+                self.send_response(304)
+                self.send_header("ETag", etag)
+                self.send_header("Cache-Control", cache_control)
+                self._send_security_headers()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            mime = STATIC_MIME.get(target.suffix.lower(), "application/octet-stream")
+            body = target.read_bytes()
+            accept_enc = (self.headers.get("Accept-Encoding") or "").lower()
+            use_gzip = (
+                "gzip" in accept_enc
+                and len(body) >= 512
+                and target.suffix.lower() in (".html", ".css", ".js", ".svg", ".json")
+            )
+            if use_gzip:
+                body = gzip.compress(body, compresslevel=5)
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("Vary", "Accept-Encoding")
+            if use_gzip:
+                self.send_header("Content-Encoding", "gzip")
+            self._send_security_headers()
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_static(self, rel_name: str):
+            base = STATIC_DIR.resolve()
+            target = (STATIC_DIR / rel_name).resolve()
+            if not target.is_relative_to(base) or not target.is_file():
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_file_asset(target, cache_control="no-cache")
+
+        def _parse_content_length(self, required: bool = False):
+            raw = self.headers.get("Content-Length")
+            if raw is None:
+                if required:
+                    raise LookupError("Missing Content-Length header.")
+                return 0
+            try:
+                val = int(str(raw).strip())
+            except ValueError as exc:
+                raise ValueError("Invalid Content-Length header.") from exc
+            if val < 0:
+                raise ValueError("Negative Content-Length header.")
+            return val
+
+        def _read_json(self):
+            length = self._parse_content_length(required=False)
+            if length <= 0:
+                return {}
+            if length > 1048576:
+                raise OverflowError("JSON body exceeds 1 MiB limit.")
+            parsed = json.loads(self.rfile.read(length).decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON body must be an object.")
+            return parsed
+
+        def _handle_state_restore(self, qs=None):
+            if not self._require_preinit_or_auth(qs=qs):
+                return
+            was_preinit = not INIT_MARKER.exists()
+            try:
+                length = self._parse_content_length(required=True)
+            except LookupError as exc:
+                self.close_connection = True
+                self._send_json(411, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self.close_connection = True
+                self._send_json(400, {"error": str(exc)})
+                return
+            if length <= 0 or length > MAX_BACKUP_BUNDLE_UPLOAD_BYTES:
+                self.close_connection = True
+                self._send_json(
+                    413,
+                    {"error": f"Backup archive must be between 1 B and {MAX_BACKUP_BUNDLE_UPLOAD_BYTES // (1024 * 1024)} MiB."},
+                )
+                return
+            try:
+                self.connection.settimeout(300.0)
+            except OSError:
+                pass
+            try:
+                res = persistence_mgr.import_backup_stream(self.rfile, length)
+                if was_preinit:
+                    _arm_preinit_reboot()
+                self._send_json(200, res)
+            except Exception as exc:
+                self.close_connection = True
+                self._send_json(400, {"error": str(exc)})
+
+        def _handle_image_upload(self, qs):
+            if not self._require_auth():
+                return
+            raw_name = (qs.get("name") or [""])[0].strip()
+            try:
+                length = self._parse_content_length(required=True)
+            except LookupError as exc:
+                self.close_connection = True
+                self._send_json(411, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self.close_connection = True
+                self._send_json(400, {"error": str(exc)})
+                return
+            try:
+                res = persistence_mgr.stream_image_upload(raw_name, self.rfile, length)
+                self._send_json(200, res)
+            except ValueError as exc:
+                self.close_connection = True
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self.close_connection = True
+                self._send_json(500, {"error": str(exc)})
+
+        def _handle_ota_upload(self, qs):
+            if not self._require_preinit_or_auth(qs=qs):
+                return
+            was_preinit = not INIT_MARKER.exists()
+            try:
+                length = self._parse_content_length(required=True)
+            except LookupError as exc:
+                self.close_connection = True
+                self._send_json(411, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self.close_connection = True
+                self._send_json(400, {"error": str(exc)})
+                return
+            if length <= 0 or length > ota_mgr.MAX_OTA_STREAM_BYTES:
+                self.close_connection = True
+                self._send_json(413, {"error": "Firmware upload exceeds 2 GiB limit."})
+                return
+            fname = (qs.get("filename") or ["firmware.img.gz"])[0].strip() or "firmware.img.gz"
+            self.close_connection = True
+            try:
+                self.connection.settimeout(300.0)
+            except OSError:
+                pass
+            bounded = persistence_mgr._BoundedReader(self.rfile, length)
+            try:
+                res = ota_mgr.install_ota_from_stream(bounded, total_bytes=length, source_label=fname)
+                # Drain exact remaining trailing bytes from HTTP body so browser XHR never receives TCP RST
+                while bounded.remaining > 0:
+                    ck = bounded.read(min(65536, bounded.remaining))
+                    if not ck:
+                        break
+                try:
+                    res["status"] = ota_mgr.get_ota_status()
+                except Exception:
+                    pass
+                if was_preinit:
+                    _arm_preinit_reboot()
+                self._send_json(200, res)
+            except ValueError as exc:
+                self.close_connection = True
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self.close_connection = True
+                self._send_json(500, {"error": str(exc)})
+
+        def do_GET(self):
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            # Native authenticated PTY WebSocket routes (403 pre-init, 401 unauthenticated)
+            try:
+                ws_route = parse_ws_terminal_route(path)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if ws_route is not None:
+                if not self._require_auth():
+                    return
+                if not self._check_origin():
+                    return
+                if (self.headers.get("Upgrade") or "").lower() != "websocket":
+                    self._send_json(426, {"error": "WebSocket upgrade required."})
+                    return
+                if not WS_CONN_SEM.acquire(blocking=False):
+                    self.close_connection = True
+                    self._send_json(503, {"error": "Too many active terminal sessions."})
+                    return
+                try:
+                    try:
+                        self.connection.settimeout(None)
+                    except OSError:
+                        pass
+                    pty_ws.handle_pty_websocket(
+                        self,
+                        ws_route[0],
+                        ws_route[1],
+                        session_token=self._get_session_token(),
+                        check_session_fn=check_session,
+                        idle_timeout_sec=1800,
+                    )
+                finally:
+                    WS_CONN_SEM.release()
+                return
+
+            if path in ("/", "/index.html"):
+                self._send_static("index.html")
+                return
+            if path.startswith("/static/xterm/"):
+                fname = path[len("/static/xterm/"):]
+                asset = find_xterm_asset(fname)
+                if not asset:
+                    self.send_response(404)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self._send_file_asset(asset, cache_control="public, max-age=86400")
+                return
+            if path.startswith("/static/"):
+                self._send_static(path[len("/static/"):])
+                return
+
+            if path == "/api/auth/state":
+                initialized = INIT_MARKER.exists()
+                authed = self._is_authenticated() if initialized else False
+                if initialized and not authed:
+                    status = {
+                        "hostname": socket.gethostname(),
+                        "initialized": True,
+                    }
+                else:
+                    status = get_system_status(web_port=web_port)
+                self._send_json(200, {"initialized": initialized, "authenticated": authed, "status": status})
+                return
+
+            if path == "/api/status":
+                if not self._require_auth():
+                    return
+                self._send_json(200, get_system_status(web_port=web_port))
+                return
+
+            if path == "/api/pipeline/status":
+                if not self._require_auth():
+                    return
+                self._send_json(200, metrics_logs_mgr.get_pipeline_status())
+                return
+
+            if path == "/api/persistence/diff":
+                if not self._require_auth():
+                    return
+                self._send_json(200, persistence_mgr.unsaved_diff())
+                return
+
+            if path == "/api/logs":
+                if not self._require_auth():
+                    return
+                try:
+                    res = metrics_logs_mgr.query_logs(
+                        unit=(qs.get("unit") or ["all"])[0],
+                        priority=(qs.get("priority") or ["all"])[0],
+                        lines=(qs.get("lines") or ["200"])[0],
+                        query=(qs.get("q") or [""])[0],
+                    )
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/logs/download":
+                if not self._require_auth():
+                    return
+                try:
+                    res = metrics_logs_mgr.query_logs(
+                        unit=(qs.get("unit") or ["all"])[0],
+                        priority=(qs.get("priority") or ["all"])[0],
+                        lines=(qs.get("lines") or ["1000"])[0],
+                        query=(qs.get("q") or [""])[0],
+                    )
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                body = (res["content"] + "\n").encode("utf-8")
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                fname = f"{socket.gethostname()}-{res['unit']}-{stamp}.log"
+                self._send_bytes_download(body, fname, mime="text/plain; charset=utf-8")
+                return
+
+            if path == "/api/network/state":
+                if not self._require_auth():
+                    return
+                self._send_json(
+                    200,
+                    {
+                        "interfaces": network_mgr.list_interfaces(),
+                        "config": network_mgr.load_network_config(),
+                        "rollback": network_mgr.get_rollback_status(),
+                        "wireguard": wg_fw_mgr.get_wg_overview().get("interfaces", []),
+                    },
+                )
+                return
+
+            if path == "/api/network/stats":
+                if not self._require_auth():
+                    return
+                self._send_json(200, network_mgr.get_interface_stats())
+                return
+
+            if path == "/api/vms/list":
+                if not self._require_auth():
+                    return
+                data = vm_mgr.list_vms()
+                data["templates"] = vm_mgr.list_templates()
+                live = network_mgr.list_interfaces()
+                net_cfg = network_mgr.load_network_config()
+                live_bridges = [i["name"] for i in live if i["kind"] == "bridge"]
+                cfg_bridges = [b["name"] for b in (net_cfg.get("bridges") or []) if b.get("name")]
+                all_bridges = list(dict.fromkeys(live_bridges + cfg_bridges))
+                phys_nics = [i["name"] for i in live if i["kind"] == "physical"]
+                live_vlans = [i["name"] for i in live if i["kind"] == "vlan"]
+                cfg_vlans = [
+                    (v.get("name") or f"{v.get('parent')}.{v.get('id')}")
+                    for v in (net_cfg.get("vlans") or [])
+                    if v.get("name") or (v.get("parent") and v.get("id"))
+                ]
+                all_vlans = list(dict.fromkeys(live_vlans + cfg_vlans))
+                pref_macvtap = [
+                    n["iface"]
+                    for n in (net_cfg.get("nics") or [])
+                    if n.get("role") == "macvtap-wan" and n.get("iface")
+                ]
+                data["live_bridges"] = live_bridges
+                data["bridges"] = all_bridges
+                data["vlans"] = all_vlans
+                data["physical_nics"] = phys_nics
+                data["macvtap_nics"] = list(dict.fromkeys(pref_macvtap + phys_nics + all_vlans))
+                self._send_json(200, data)
+                return
+
+            if path == "/api/vms/xml":
+                if not self._require_auth():
+                    return
+                name = (qs.get("name") or [""])[0]
+                try:
+                    self._send_json(200, {"name": name, "xml": vm_mgr.get_vm_xml(name)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/vms/stats":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, vm_mgr.get_vm_stats())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/pci/iommu":
+                if not self._require_auth():
+                    return
+                self._send_json(200, vm_mgr.list_iommu_groups(active_host_ip=self._active_host_ip()))
+                return
+
+            if path == "/api/wg/state":
+                if not self._require_auth():
+                    return
+                self._send_json(200, wg_fw_mgr.get_wg_overview())
+                return
+
+            if path == "/api/firewall/state":
+                if not self._require_auth():
+                    return
+                self._send_json(200, wg_fw_mgr.get_firewall_overview())
+                return
+
+            if path == "/api/firewall/routing":
+                if not self._require_auth():
+                    return
+                self._send_json(200, wg_fw_mgr.get_policy_routing_state())
+                return
+
+            if path == "/api/net/sysctl":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, net_diag_mgr.get_sysctl_state())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/net/conntrack":
+                if not self._require_auth():
+                    return
+                try:
+                    res = net_diag_mgr.get_conntrack_state(
+                        proto=(qs.get("proto") or [""])[0],
+                        ip_filter=(qs.get("ip") or [""])[0],
+                        port=(qs.get("port") or [""])[0],
+                        mark=(qs.get("mark") or [""])[0],
+                        state=(qs.get("state") or [""])[0],
+                        limit=(qs.get("limit") or ["200"])[0],
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/net/diag/sockets":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, net_diag_mgr.get_listening_sockets())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/net/diag/neighbors":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, net_diag_mgr.get_neighbors())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/net/diag/pcap":
+                if not self._require_auth():
+                    return
+                if not net_diag_mgr.PCAP_PATH.is_file():
+                    self._send_json(404, {"error": "No capture file available. Run a tcpdump capture first."})
+                    return
+                stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                fname = f"{socket.gethostname()}-capture-{stamp}.pcap"
+                self._stream_file_download(net_diag_mgr.PCAP_PATH, fname)
+                return
+
+            if path == "/api/net/ethtool":
+                if not self._require_auth():
+                    return
+                iface = (qs.get("iface") or [""])[0].strip()
+                try:
+                    self._send_json(200, net_diag_mgr.get_nic_ethtool(iface))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/bird/status":
+                if not self._require_auth():
+                    return
+                self._send_json(200, gateway_mgr.get_bird_overview())
+                return
+
+            if path == "/api/proxy/config":
+                if not self._require_auth():
+                    return
+                eng = (qs.get("engine") or ["sing-box"])[0]
+                self._send_json(200, gateway_mgr.get_proxy_overview(eng))
+                return
+
+            if path == "/api/proxy/releases":
+                if not self._require_auth():
+                    return
+                eng = (qs.get("engine") or ["sing-box"])[0].strip()
+                mirror = (qs.get("mirror") or [""])[0].strip()
+                pre = (qs.get("prerelease") or ["0"])[0].strip() in ("1", "true", "yes")
+                try:
+                    self._send_json(200, gateway_mgr.list_engine_releases(engine=eng, mirror_prefix=mirror, include_prerelease=pre))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/profile":
+                if not self._require_auth():
+                    return
+                eng = (qs.get("engine") or [""])[0].strip()
+                try:
+                    self._send_json(200, gateway_mgr.get_gateway_profile_overview(engine=eng))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/telemetry":
+                if not self._require_auth():
+                    return
+                eng = (qs.get("engine") or [""])[0].strip()
+                try:
+                    self._send_json(200, gateway_mgr.get_proxy_telemetry(engine=eng))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/ss-share":
+                if not self._require_auth():
+                    return
+                refresh_ip = (qs.get("refresh_ip") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                try:
+                    self._send_json(200, gateway_mgr.get_ss_share_overview(refresh_ip=refresh_ip))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/backup/export-info":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, persistence_mgr.list_exportable_vm_images())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/backup/export":
+                if not self._require_auth():
+                    return
+                include_images = (qs.get("include_images") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                headers_sent = False
+                try:
+                    persistence_mgr.sync_credentials_shadow()
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+                    if not include_images:
+                        raw, _sha, _cnt = persistence_mgr.build_tar_bytes("tier1")
+                        fname = f"{socket.gethostname()}-state-{stamp}.tar.gz"
+                        self._send_bytes_download(raw, fname, mime="application/gzip")
+                    else:
+                        fname = f"{socket.gethostname()}-full-backup-{stamp}.tar.gz"
+                        self.close_connection = True
+                        try:
+                            self.connection.settimeout(600.0)
+                        except OSError:
+                            pass
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/gzip")
+                        self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Connection", "close")
+                        headers_sent = True
+                        self.end_headers()
+                        persistence_mgr.stream_backup_export(self.wfile, include_images=True)
+                        self.wfile.flush()
+                except Exception as exc:
+                    if headers_sent:
+                        print(f"[appliance-web] backup export aborted mid-stream: {exc}", file=sys.stderr, flush=True)
+                        self.close_connection = True
+                    else:
+                        try:
+                            self._send_json(500, {"error": str(exc)})
+                        except OSError:
+                            pass
+                return
+
+            if path == "/api/backup/history":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, persistence_mgr.list_usb_history())
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/ota/progress":
+                if not self._require_preinit_or_auth(qs=qs):
+                    return
+                try:
+                    self._send_json(200, {"ok": True, "progress": ota_mgr.get_ota_progress()})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/ota/status":
+                if not self._require_preinit_or_auth(qs=qs):
+                    return
+                verify = (qs.get("verify") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                try:
+                    self._send_json(200, ota_mgr.get_ota_status(verify_standby_hashes=verify))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/system/usb-pm":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, persistence_mgr.get_usb_pm_status())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/ssh/keys":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, {"ok": True, "keys": list_ssh_keys(), "ssh": get_ssh_status()})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/backup/remote":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, remote_backup_mgr.get_remote_backup_overview())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/backup/remote/list":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, remote_backup_mgr.list_remote_backups())
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/images/download":
+                if not self._require_auth():
+                    return
+                raw_name = (qs.get("name") or [""])[0].strip()
+                try:
+                    name = persistence_mgr._validate_image_name(raw_name)
+                    target = RUN_VM_DIR / name
+                    if not target.is_file():
+                        self._send_json(404, {"error": f"Image '{name}' not found in /run/vm."})
+                        return
+                    self._stream_file_download(target, name)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def do_PUT(self):
+            invalidate_status_cache()
+            try:
+                self._do_PUT_impl()
+            finally:
+                invalidate_status_cache()
+
+        def do_POST(self):
+            invalidate_status_cache()
+            try:
+                self._do_POST_impl()
+            finally:
+                invalidate_status_cache()
+
+        def _do_PUT_impl(self):
+            if not self._check_origin():
+                return
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if path == "/api/backup/restore":
+                self._handle_state_restore(qs=qs)
+                return
+
+            if path == "/api/images/upload":
+                self._handle_image_upload(qs)
+                return
+
+            if path == "/api/ota/upload":
+                self._handle_ota_upload(qs)
+                return
+
+            if path == "/api/bird/nchnroutes":
+                if not self._require_auth():
+                    return
+                try:
+                    length = self._parse_content_length(required=False)
+                except ValueError as exc:
+                    self.close_connection = True
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if length > 8 * 1024 * 1024:
+                    self.close_connection = True
+                    self._send_json(413, {"error": "nchnroutes payload too large (max 8 MiB)."})
+                    return
+                raw = self.rfile.read(length).decode("utf-8", errors="replace") if length > 0 else ""
+                try:
+                    if (self.headers.get("Content-Type") or "").startswith("application/json"):
+                        parsed_body = json.loads(raw or "{}")
+                        if not isinstance(parsed_body, dict):
+                            raise ValueError("JSON body must be an object.")
+                        raw = str(parsed_body.get("content", ""))
+                    self._send_json(200, gateway_mgr.update_nchnroutes(raw))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/config":
+                if not self._require_auth():
+                    return
+                try:
+                    data = self._read_json()
+                    self._send_json(
+                        200,
+                        gateway_mgr.save_proxy_config(
+                            str(data.get("engine", "sing-box")).strip(),
+                            str(data.get("content", "")),
+                        ),
+                    )
+                except OverflowError as exc:
+                    self._send_json(413, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/upload-binary":
+                if not self._require_auth():
+                    return
+                try:
+                    length = self._parse_content_length(required=True)
+                except LookupError as exc:
+                    self.close_connection = True
+                    self._send_json(411, {"error": str(exc)})
+                    return
+                except ValueError as exc:
+                    self.close_connection = True
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if length <= 0 or length > gateway_mgr.MAX_BINARY_UPLOAD_BYTES:
+                    self.close_connection = True
+                    self._send_json(413, {"error": "Binary upload exceeds 120 MiB limit."})
+                    return
+                eng = (qs.get("engine") or ["sing-box"])[0].strip()
+                fname = (qs.get("filename") or [eng])[0].strip()
+                persist = (qs.get("persist") or ["1"])[0].strip() not in ("0", "false", "no")
+                fd, tmp_upload = tempfile.mkstemp(prefix=f"{eng}-upload-", dir="/tmp")
+                tmp_p = Path(tmp_upload)
+                try:
+                    remaining = length
+                    with os.fdopen(fd, "wb") as out_f:
+                        while remaining > 0:
+                            chunk = self.rfile.read(min(65536, remaining))
+                            if not chunk:
+                                break
+                            out_f.write(chunk)
+                            remaining -= len(chunk)
+                    if remaining != 0:
+                        self.close_connection = True
+                        self._send_json(400, {"error": "Incomplete binary upload."})
+                        return
+                    self._send_json(
+                        200,
+                        gateway_mgr.install_engine_binary_file(eng, fname, tmp_p, persist_usb=persist),
+                    )
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                finally:
+                    tmp_p.unlink(missing_ok=True)
+                return
+
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def _do_POST_impl(self):
+            if not self._check_origin():
+                return
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+
+            if path == "/api/backup/restore":
+                self._handle_state_restore(qs=qs)
+                return
+
+            if path == "/api/images/upload":
+                self._handle_image_upload(qs)
+                return
+
+            if path == "/api/ota/upload":
+                self._handle_ota_upload(qs)
+                return
+
+            if path == "/api/auth/logout":
+                revoke_session(self._get_session_token())
+                self._send_json(
+                    200,
+                    {"ok": True},
+                    extra_headers={"Set-Cookie": self._cookie_header("", max_age=0)},
+                )
+                return
+
+            try:
+                data = self._read_json()
+            except OverflowError as exc:
+                self._send_json(413, {"error": str(exc)})
+                return
+            except Exception as exc:
+                self._send_json(400, {"error": f"Invalid JSON body: {exc}"})
+                return
+
+            if path == "/api/first-boot":
+                if INIT_MARKER.exists():
+                    self._send_json(403, {"error": "Already initialized; please log in."})
+                    return
+                if not self._require_preinit_or_auth(qs=qs):
+                    return
+                hostname = str(data.get("hostname") or "").strip() or socket.gethostname()
+                root_pw = str(data.get("root_password") or "")
+                ssh_pubkey = str(data.get("ssh_public_key") or "").strip()
+                persist = bool(data.get("persist", True))
+                if not re.match(r"^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$", hostname):
+                    self._send_json(400, {"error": "Invalid hostname."})
+                    return
+                if len(root_pw) < 6 or any(ch in root_pw for ch in ("\n", "\r", "\x00")):
+                    self._send_json(400, {"error": "Root password must be at least 6 characters and cannot contain newlines."})
+                    return
+                if ssh_pubkey:
+                    try:
+                        parse_ssh_pubkeys_text(ssh_pubkey)
+                    except ValueError as exc:
+                        self._send_json(400, {"error": f"Invalid SSH public key: {exc}"})
+                        return
+                try:
+                    apply_hostname(hostname)
+                    chp = run_cmd(["chpasswd"], input_text=f"root:{root_pw}\n")
+                    if chp.returncode != 0:
+                        raise RuntimeError(chp.stderr.strip() or "chpasswd failed")
+                    persistence_mgr.sync_credentials_shadow()
+                    if ssh_pubkey:
+                        add_ssh_keys(ssh_pubkey)
+
+                    if run_cmd(["id", "-u", "user"]).returncode == 0:
+                        run_cmd(["passwd", "-l", "user"])
+                        run_cmd(["usermod", "-s", "/usr/sbin/nologin", "user"])
+                        run_cmd(["gpasswd", "-d", "user", "sudo"])
+                    Path("/etc/sudoers.d/live").unlink(missing_ok=True)
+
+                    NOAUTOLOGIN_CONF.parent.mkdir(parents=True, exist_ok=True)
+                    NOAUTOLOGIN_CONF.write_text(
+                        "# Disabled automatically after appliance-web initialization\n"
+                        'LIVE_CONFIG_NOAUTOLOGIN="true"\n'
+                        'LIVE_CONFIG_NOTTYAUTOLOGIN="true"\n'
+                        'LIVE_CONFIG_NOROOT="true"\n'
+                        'LIVE_CONFIG_NOCOMPONENTS="hostname,openssh-server,user-setup,sudo"\n',
+                        encoding="utf-8",
+                    )
+
+                    for dropin in glob.glob("/run/systemd/generator/getty@tty*.service.d/live-config_autologin.conf"):
+                        try:
+                            os.unlink(dropin)
+                        except OSError:
+                            pass
+                    run_cmd(["systemctl", "daemon-reload"])
+
+                    write_sshd_policy("yes", "yes", "first-boot")
+
+                    INIT_MARKER.parent.mkdir(parents=True, exist_ok=True)
+                    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    INIT_MARKER.write_text(
+                        f"initialized_at={now_utc}\ninitialized_via=web\nhostname={hostname}\n",
+                        encoding="utf-8",
+                    )
+                    os.chmod(INIT_MARKER, 0o644)
+                    RUN_VM_DIR.mkdir(parents=True, exist_ok=True)
+                    update_console_issue(web_port=web_port)
+
+                    run_cmd(["pkill", "-f", "/usr/local/sbin/appliance-init"])
+                    run_cmd(["systemctl", "restart", "getty@tty1.service"])
+
+                    save_output = ""
+                    if persist:
+                        try:
+                            sr = persistence_mgr.save_state()
+                            save_output = sr.get("message", "Saved to USB.")
+                        except Exception as exc:
+                            save_output = f"Initialized in RAM (USB save warning: {exc})"
+
+                    sid = create_session()
+                    self._send_json(
+                        200,
+                        {"ok": True, "save_output": save_output, "status": get_system_status(web_port=web_port, force_refresh=True)},
+                        extra_headers={"Set-Cookie": self._cookie_header(sid)},
+                    )
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/auth/login":
+                if not INIT_MARKER.exists():
+                    self._send_json(403, {"error": "Complete first-boot setup first."})
+                    return
+                client_ip = self.client_address[0]
+                now = time.monotonic()
+                with AUTH_LOCK:
+                    cnt, until = FAILED_ATTEMPTS.get(client_ip, (0, 0.0))
+                    if until > now:
+                        self._send_json(429, {"error": f"Too many attempts. Retry in {int(until - now) + 1}s."})
+                        return
+                if not verify_root_password(str(data.get("password", ""))):
+                    with AUTH_LOCK:
+                        cnt, _ = FAILED_ATTEMPTS.get(client_ip, (0, 0.0))
+                        cnt += 1
+                        wait_s = LOGIN_BACKOFF_STEPS[min(cnt - 5, len(LOGIN_BACKOFF_STEPS) - 1)] if cnt >= 5 else 0.0
+                        if client_ip not in FAILED_ATTEMPTS and len(FAILED_ATTEMPTS) >= MAX_FAILED_ATTEMPT_IPS:
+                            for k in [k for k, (_c, u) in FAILED_ATTEMPTS.items() if u <= now]:
+                                FAILED_ATTEMPTS.pop(k, None)
+                            while len(FAILED_ATTEMPTS) >= MAX_FAILED_ATTEMPT_IPS:
+                                FAILED_ATTEMPTS.pop(min(FAILED_ATTEMPTS, key=lambda k: FAILED_ATTEMPTS[k][1]), None)
+                        FAILED_ATTEMPTS[client_ip] = (cnt, now + wait_s)
+                    time.sleep(0.5)
+                    self._send_json(401, {"error": "Invalid root password."})
+                    return
+                with AUTH_LOCK:
+                    FAILED_ATTEMPTS.pop(client_ip, None)
+                sid = create_session()
+                self._send_json(
+                    200,
+                    {"ok": True, "status": get_system_status(web_port=web_port, force_refresh=True)},
+                    extra_headers={"Set-Cookie": self._cookie_header(sid)},
+                )
+                return
+
+            if path == "/api/system/reboot":
+                if INIT_MARKER.exists():
+                    if not self._require_auth():
+                        return
+                elif not _preinit_reboot_armed():
+                    self._send_json(403, {"error": "Reboot before initialization is only allowed after backup restore or OTA staging."})
+                    return
+                self._send_json(200, {"ok": True, "message": "Rebooting host in 1 second..."})
+                threading.Thread(
+                    target=lambda: (time.sleep(1.0), run_cmd(["systemctl", "reboot"])),
+                    daemon=True,
+                ).start()
+                return
+
+            if path == "/api/ota/install-url":
+                if not self._require_auth():
+                    return
+                try:
+                    res = ota_mgr.install_ota_from_url_async(str(data.get("url", "")).strip())
+                    self._send_json(202, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if not self._require_auth():
+                return
+
+            if path == "/api/save-config":
+                try:
+                    res = persistence_mgr.save_state(force=bool(data.get("force", False)))
+                    self._send_json(200, {"ok": True, "output": res["message"], **res})
+                except (ValueError, RuntimeError) as exc:
+                    msg = str(exc)
+                    if "Refusing to overwrite" in msg:
+                        self._send_json(409, {"error": msg, "degraded_guard": True})
+                    else:
+                        self._send_json(500, {"error": msg})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/backup/history/rollback":
+                try:
+                    res = persistence_mgr.rollback_usb_history(str(data.get("filename", "")).strip())
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/ota/confirm":
+                try:
+                    self._send_json(200, ota_mgr.confirm_current_slot())
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/ota/switch":
+                try:
+                    res = ota_mgr.switch_to_standby_slot(str(data.get("target_slot", "")).strip())
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/system/firstboot":
+                try:
+                    res = persistence_mgr.mark_factory_reset()
+                    self._send_json(200, {"ok": True, "message": res["message"] + " Rebooting in 1s..."})
+                    threading.Thread(
+                        target=lambda: (time.sleep(1.0), run_cmd(["systemctl", "reboot"])),
+                        daemon=True,
+                    ).start()
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            # --- Network & VLAN (v2) ---
+            if path == "/api/network/apply":
+                try:
+                    safe_mode = bool(data.get("safe_mode", True))
+                    skip_rollback = bool(data.get("skip_rollback", False))
+                    res = network_mgr.apply_network_config_async(
+                        data,
+                        safe_mode=safe_mode,
+                        rollback_sec=90,
+                        active_host_ip=self._active_host_ip(),
+                        skip_rollback=skip_rollback,
+                    )
+                    threading.Timer(2.5, update_console_issue, kwargs={"web_port": web_port}).start()
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/network/confirm":
+                self._send_json(200, network_mgr.confirm_network_changes())
+                return
+
+            if path == "/api/network/bridge-add":
+                try:
+                    res = network_mgr.add_bridge_simple(data, active_host_ip=self._active_host_ip())
+                    threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/network/bridge-delete":
+                try:
+                    res = network_mgr.delete_bridge_simple(
+                        str(data.get("name", "")).strip(),
+                        active_host_ip=self._active_host_ip(),
+                        safe_mode=bool(data.get("safe_mode", True)),
+                    )
+                    threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/network/nic-update":
+                try:
+                    res = network_mgr.update_physical_nic_simple(data, active_host_ip=self._active_host_ip())
+                    threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/network/vlan-upsert":
+                try:
+                    res = network_mgr.upsert_vlan_simple(data, active_host_ip=self._active_host_ip())
+                    threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/network/vlan-delete":
+                try:
+                    res = network_mgr.delete_vlan_simple(
+                        str(data.get("name", "")).strip(),
+                        active_host_ip=self._active_host_ip(),
+                        safe_mode=bool(data.get("safe_mode", True)),
+                    )
+                    threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            # --- Virtual Machines & PCIe Passthrough ---
+            if path == "/api/vms/create":
+                try:
+                    self._send_json(200, vm_mgr.create_or_update_vm(data))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/vms/define-xml":
+                try:
+                    self._send_json(200, vm_mgr.define_vm_xml(str(data.get("xml", ""))))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/vms/action":
+                try:
+                    res = vm_mgr.vm_action(str(data.get("name", "")).strip(), str(data.get("action", "")).strip())
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/vms/commit":
+                try:
+                    name = str(data.get("name", "")).strip()
+                    res = vm_mgr.commit_vm_async(name)
+                    self._send_json(202, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/vms/nic-attach":
+                try:
+                    res = vm_mgr.attach_vm_nic(
+                        str(data.get("name", "")).strip(),
+                        str(data.get("type", "bridge")).strip(),
+                        str(data.get("target", "")).strip(),
+                        model=str(data.get("model", "virtio")).strip(),
+                        mac=str(data.get("mac", "")).strip(),
+                        mode=str(data.get("mode", "passthrough")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/vms/nic-detach":
+                try:
+                    res = vm_mgr.detach_vm_nic(
+                        str(data.get("name", "")).strip(),
+                        str(data.get("type", "bridge")).strip(),
+                        str(data.get("mac", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/pci/vfio":
+                try:
+                    bdfs = data.get("bdfs") if "bdfs" in data else (data.get("pci_ids") or [])
+                    self._send_json(
+                        200,
+                        vm_mgr.configure_vfio_binding(bdfs, active_host_ip=self._active_host_ip()),
+                    )
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            # --- WireGuard & Firewall ---
+            if path == "/api/wg/genkey":
+                try:
+                    self._send_json(200, wg_fw_mgr.generate_wg_keypair())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/wg/upsert":
+                try:
+                    self._send_json(200, wg_fw_mgr.upsert_wg_interface(data))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/wg/action":
+                try:
+                    res = wg_fw_mgr.wg_action(str(data.get("name", "")).strip(), str(data.get("action", "")).strip())
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/wg/client-conf":
+                try:
+                    res = wg_fw_mgr.build_peer_client_conf(
+                        str(data.get("iface", "")).strip(),
+                        int(data.get("peer_index", 0)),
+                        str(data.get("endpoint_host", "")).strip(),
+                        str(data.get("dns", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/firewall/apply":
+                try:
+                    safe_mode = bool(data.get("safe_mode", True))
+                    self._send_json(200, wg_fw_mgr.apply_firewall_config(data, safe_mode=safe_mode, rollback_sec=60))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/firewall/confirm":
+                self._send_json(200, wg_fw_mgr.confirm_firewall_changes())
+                return
+
+            if path == "/api/firewall/preview":
+                try:
+                    self._send_json(200, wg_fw_mgr.preview_firewall_diff(data))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/firewall/set-element":
+                try:
+                    res = wg_fw_mgr.mutate_live_set_element(
+                        set_name=str(data.get("set_name", "")),
+                        element=str(data.get("element", "")),
+                        action=str(data.get("action", "add")),
+                        timeout=str(data.get("timeout", "")),
+                        family=str(data.get("family", "inet")),
+                        table=str(data.get("table", "appliance_fw")),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/firewall/trace":
+                try:
+                    res = wg_fw_mgr.run_bounded_nftrace(
+                        src_ip=str(data.get("src_ip", "")),
+                        dst_ip=str(data.get("dst_ip", "")),
+                        proto=str(data.get("proto", "any")),
+                        dport=str(data.get("dport", "")),
+                        duration=int(data.get("duration", 5)),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/firewall/routing/apply":
+                try:
+                    self._send_json(200, wg_fw_mgr.apply_policy_routing_config(data))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/firewall/table/delete-live":
+                try:
+                    res = wg_fw_mgr.delete_live_nft_table(
+                        family=str(data.get("family", "inet")),
+                        name=str(data.get("name", "")),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            # --- Kernel Sysctl, Conntrack, Diagnostics & Physical NIC ethtool ---
+            if path == "/api/net/sysctl/apply":
+                try:
+                    values = data.get("values") if isinstance(data.get("values"), dict) else data
+                    self._send_json(200, net_diag_mgr.apply_sysctl_config(values))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/net/conntrack/delete":
+                try:
+                    res = net_diag_mgr.delete_conntrack_flows(
+                        proto=str(data.get("proto", "")),
+                        src=str(data.get("src", "")),
+                        dst=str(data.get("dst", "")),
+                        sport=str(data.get("sport", "")),
+                        dport=str(data.get("dport", "")),
+                        mark=str(data.get("mark", "")),
+                        flush_all=bool(data.get("flush_all", False)),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/net/diag/neighbors/delete":
+                try:
+                    res = net_diag_mgr.delete_neighbor(
+                        ip_addr=str(data.get("ip", "")),
+                        dev=str(data.get("dev", "")),
+                        flush_dev=str(data.get("flush_dev", "")),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/net/diag/tcpdump":
+                try:
+                    res = net_diag_mgr.run_bounded_tcpdump(
+                        iface=str(data.get("iface", "any")),
+                        bpf_filter=str(data.get("bpf", "")),
+                        duration=int(data.get("duration", 6)),
+                        max_packets=int(data.get("max_packets", 120)),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/net/ethtool/apply":
+                try:
+                    iface = str(data.get("iface", "")).strip()
+                    opts = data.get("options") if isinstance(data.get("options"), dict) else {}
+                    self._send_json(200, net_diag_mgr.apply_nic_ethtool(iface, opts))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            # --- Phase 2: BIRD eBGP, Proxy Engine & Tier 2 Cache Sync ---
+            if path == "/api/bird/nchnroutes":
+                try:
+                    self._send_json(200, gateway_mgr.update_nchnroutes(str(data.get("content", ""))))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/bird/generate":
+                try:
+                    res = gateway_mgr.generate_and_apply_bird_routes(
+                        source=str(data.get("source", "china-operator-ip")).strip(),
+                        custom_url=str(data.get("custom_url", "")).strip(),
+                        mirror_prefix=str(data.get("mirror", "")).strip(),
+                        include_fakeip=bool(data.get("include_fakeip", True)),
+                        extra_exclude=str(data.get("extra_exclude", "")).strip(),
+                        next_hop=str(data.get("next_hop", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/bird/schedule":
+                try:
+                    self._send_json(200, gateway_mgr.save_and_apply_bird_schedule(data))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/config":
+                try:
+                    self._send_json(
+                        200,
+                        gateway_mgr.save_proxy_config(
+                            str(data.get("engine", "sing-box")).strip(),
+                            str(data.get("content", "")),
+                        ),
+                    )
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/bird/ros-script":
+                try:
+                    res = gateway_mgr.generate_routeros_bgp_script(
+                        mode=str(data.get("mode", "lan-direct")).strip(),
+                        lan_ip=str(data.get("lan_ip", "")).strip(),
+                        transit_ros_cidr=str(data.get("transit_ros_cidr", "10.254.0.1/30")).strip(),
+                        transit_host_ip=str(data.get("transit_host_ip", "10.254.0.2")).strip(),
+                        ros_as=int(data.get("ros_as", 65001)),
+                        host_as=int(data.get("host_as", 65002)),
+                        transit_iface=str(data.get("transit_iface", "ether3")).strip(),
+                        wan_iface=str(data.get("wan_iface", "ether1")).strip(),
+                        wan_gw=str(data.get("wan_gw", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/check":
+                try:
+                    self._send_json(200, gateway_mgr.check_proxy_config(str(data.get("engine", "sing-box")).strip()))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/switch":
+                try:
+                    self._send_json(200, gateway_mgr.switch_proxy_engine(str(data.get("engine", "none")).strip()))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/install":
+                try:
+                    eng = str(data.get("engine", "sing-box")).strip()
+                    res = gateway_mgr.install_engine_from_github(
+                        engine=eng,
+                        version=str(data.get("version", "latest")).strip(),
+                        mirror_prefix=str(data.get("mirror", "")).strip(),
+                        persist_usb=bool(data.get("persist_usb", True)),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/profile/compile":
+                try:
+                    prof = data.get("profile") if isinstance(data.get("profile"), dict) else {}
+                    eng = str(data.get("engine", "")).strip()
+                    self._send_json(200, gateway_mgr.compile_gateway_profile(prof, engine=eng))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/profile/apply":
+                try:
+                    prof = data.get("profile") if isinstance(data.get("profile"), dict) else {}
+                    eng = str(data.get("engine", "")).strip()
+                    activate = bool(data.get("activate", False))
+                    self._send_json(200, gateway_mgr.apply_gateway_profile(prof, engine=eng, activate=activate))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/test-delay":
+                try:
+                    nodes = data.get("nodes") if isinstance(data.get("nodes"), list) else []
+                    res = gateway_mgr.test_nodes_delay(
+                        nodes=nodes,
+                        mode=str(data.get("mode", "http")).strip(),
+                        test_url=str(data.get("url", "https://www.gstatic.com/generate_204")).strip(),
+                        timeout_ms=int(data.get("timeout_ms", 4000)),
+                        group_tag=str(data.get("group_tag", "")).strip(),
+                        engine=str(data.get("engine", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/select":
+                try:
+                    res = gateway_mgr.select_proxy_node(
+                        group_tag=str(data.get("group", "")).strip(),
+                        node_tag=str(data.get("node", "")).strip(),
+                        engine=str(data.get("engine", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/uninstall":
+                try:
+                    res = gateway_mgr.uninstall_engine_binary(
+                        str(data.get("engine", "sing-box")).strip(),
+                        remove_usb=bool(data.get("remove_usb", True)),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/template":
+                try:
+                    res = gateway_mgr.get_singbox_template(str(data.get("version", "")).strip())
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/parse-nodes":
+                try:
+                    res = gateway_mgr.parse_proxy_nodes(
+                        text=str(data.get("text", "")),
+                        url=str(data.get("url", "")),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/subscriptions/sync":
+                try:
+                    res = gateway_mgr.sync_subscription(
+                        sub_id=str(data.get("id", "")).strip(),
+                        name=str(data.get("name", "")).strip(),
+                        url=str(data.get("url", "")).strip(),
+                        engine=str(data.get("engine", "")).strip(),
+                        update_schedule=str(data.get("update_schedule", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/subscriptions/delete":
+                try:
+                    res = gateway_mgr.delete_subscription(
+                        str(data.get("id", "")).strip(),
+                        engine=str(data.get("engine", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/ruleset-repo/index":
+                try:
+                    res = gateway_mgr.fetch_ruleset_repo_index(
+                        repo_url=str(data.get("repo", "")).strip(),
+                        mirror_prefix=str(data.get("mirror", "")).strip(),
+                        force_refresh=bool(data.get("force", False)),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/ss-share":
+                try:
+                    res = gateway_mgr.update_ss_share_config(
+                        data if isinstance(data, dict) else {},
+                        apply_live=bool(data.get("apply_live", True)),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/ss-share/blacklist":
+                try:
+                    res = gateway_mgr.ban_ss_share_client(
+                        ip=str(data.get("ip", "")).strip(),
+                        reason=str(data.get("reason", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/ss-share/unban":
+                try:
+                    res = gateway_mgr.unban_ss_share_client(
+                        ip=str(data.get("ip", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/cache/sync":
+                try:
+                    self._send_json(200, persistence_mgr.sync_cache(force=bool(data.get("force", False))))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/backup/remote/config":
+                try:
+                    self._send_json(200, remote_backup_mgr.save_remote_backup_config(data))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/backup/remote/test":
+                try:
+                    self._send_json(200, remote_backup_mgr.test_remote_backup(data))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/backup/remote/push":
+                try:
+                    self._send_json(200, remote_backup_mgr.push_remote_backup(trigger="manual"))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/backup/remote/restore":
+                try:
+                    self._send_json(200, remote_backup_mgr.restore_remote_backup(str(data.get("filename", "")).strip()))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            # --- SSH & Password ---
+            if path == "/api/ssh/password":
+                old_pw = str(data.get("old_password") or "")
+                new_pw = str(data.get("new_password") or "")
+                if not verify_root_password(old_pw):
+                    self._send_json(400, {"error": "Current root password is incorrect."})
+                    return
+                if len(new_pw) < 6 or any(ch in new_pw for ch in ("\n", "\r", "\x00")):
+                    self._send_json(400, {"error": "New password must be at least 6 characters and cannot contain newlines."})
+                    return
+                chp = run_cmd(["chpasswd"], input_text=f"root:{new_pw}\n")
+                if chp.returncode != 0:
+                    self._send_json(500, {"error": chp.stderr.strip() or "chpasswd failed"})
+                else:
+                    persistence_mgr.sync_credentials_shadow()
+                    revoke_all_sessions()
+                    sid = create_session()
+                    self._send_json(
+                        200,
+                        {"ok": True},
+                        extra_headers={"Set-Cookie": self._cookie_header(sid)},
+                    )
+                return
+
+            if path == "/api/system/usb-pm/test":
+                try:
+                    try:
+                        self.connection.settimeout(60.0)
+                    except OSError:
+                        pass
+                    dly = int(data.get("delay_ms", 5000) or 5000)
+                    res = persistence_mgr.test_usb_pm_suspend_wake(delay_ms=dly)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/system/usb-pm":
+                try:
+                    enabled = bool(data.get("enabled", False))
+                    dly = int(data.get("delay_ms", 5000) or 5000)
+                    res = persistence_mgr.set_usb_pm_config(enabled=enabled, delay_ms=dly)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/ssh/keys":
+                try:
+                    res = add_ssh_keys(str(data.get("public_key") or ""))
+                    res["status"] = get_system_status(web_port=web_port, force_refresh=True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/ssh/keys/delete":
+                try:
+                    res = delete_ssh_key(str(data.get("fingerprint") or ""))
+                    res["status"] = get_system_status(web_port=web_port, force_refresh=True)
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/ssh/policy":
+                allow_pw = bool(data.get("password_auth", True))
+                ssh_st = get_ssh_status()
+                if not allow_pw and ssh_st["authorized_key_count"] == 0:
+                    self._send_json(400, {"error": "No public keys in /root/.ssh/authorized_keys; refusing to disable password SSH."})
+                    return
+                try:
+                    if allow_pw:
+                        write_sshd_policy("yes", "yes", "web-policy")
+                        msg = "Root SSH password + pubkey login enabled."
+                    else:
+                        write_sshd_policy("prohibit-password", "no", "web-policy")
+                        msg = "SSH switched to pubkey-only (password auth disabled)."
+                    self._send_json(200, {"ok": True, "message": msg, "status": get_system_status(web_port=web_port, force_refresh=True)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, fmt, *args):
+            sys.stdout.write(f"[appliance-web] {self.address_string()} - {fmt % args}\n")
+            sys.stdout.flush()
+
+    return WebHandler
+
+
+def run_discovery_responder(udp_port=18899, web_port=8080, stop_event=None):
+    """Lightweight rate-limited UDP LAN discovery responder (no virsh/blkid per packet)."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    sock.bind(("0.0.0.0", udp_port))
+    sock.settimeout(1.0)
+    print(f"[appliance-discovery] Listening on UDP 0.0.0.0:{udp_port}", flush=True)
+    cached_payload = b""
+    cached_at = 0.0
+    rl_window_start = time.monotonic()
+    rl_count = 0
+    while not (stop_event and stop_event.is_set()):
+        try:
+            data, addr = sock.recvfrom(1024)
+        except socket.timeout:
+            continue
+        except OSError:
+            break
+        if not data or not data.startswith(DISCOVER_MAGIC):
+            continue
+        now = time.monotonic()
+        if now - rl_window_start >= 1.0:
+            rl_window_start = now
+            rl_count = 0
+        if rl_count >= 15:
+            continue
+        rl_count += 1
+        if not cached_payload or (now - cached_at) >= 2.0:
+            try:
+                ips = get_host_ips()
+                hostname = socket.gethostname()
+                payload = {
+                    "magic": "DEBIAN-KVM-APPLIANCE",
+                    "version": get_appliance_version(),
+                    "hostname": hostname,
+                    "ips": ips,
+                    "initialized": INIT_MARKER.exists(),
+                    "web_port": web_port,
+                    "web_url": f"http://{ips[0]}:{web_port}" if ips else f"http://10.254.1.2:{web_port}",
+                    "ssh_port": 22,
+                }
+                cached_payload = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                cached_at = now
+            except Exception as exc:
+                print(f"[appliance-discovery] Build error: {exc}", file=sys.stderr, flush=True)
+                continue
+        try:
+            sock.sendto(cached_payload, addr)
+        except Exception as exc:
+            print(f"[appliance-discovery] Reply error to {addr}: {exc}", file=sys.stderr, flush=True)
+    sock.close()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Debian KVM Live Appliance v4 Web & Discovery")
+    parser.add_argument("--mode", choices=["web", "discovery", "both"], default="both")
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--udp-port", type=int, default=18899)
+    parser.add_argument("--tls-port", type=int, default=0, help="Optional HTTPS port (0 = disabled)")
+    parser.add_argument("--tls-cert-dir", default="/etc/appliance/tls")
+    args = parser.parse_args()
+
+    stop_event = threading.Event()
+    httpd = None
+    tls_httpd_ref = []
+
+    def handle_sig(signum, frame):
+        stop_event.set()
+        for _t in tls_httpd_ref:
+            threading.Thread(target=_t.shutdown, daemon=True).start()
+        if httpd is not None:
+            threading.Thread(target=httpd.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, handle_sig)
+    signal.signal(signal.SIGINT, handle_sig)
+
+    try:
+        if args.mode == "discovery":
+            run_discovery_responder(udp_port=args.udp_port, web_port=args.port, stop_event=stop_event)
+            return
+
+        RUN_VM_DIR.mkdir(parents=True, exist_ok=True)
+        try:
+            wg_fw_mgr.restore_policy_routing_from_config()
+        except Exception as exc:
+            print(f"[appliance-web] Policy routing restore warning: {exc}", file=sys.stderr, flush=True)
+        try:
+            net_diag_mgr.restore_ethtool_from_config()
+        except Exception as exc:
+            print(f"[appliance-web] NIC ethtool restore warning: {exc}", file=sys.stderr, flush=True)
+        update_console_issue(web_port=args.port)
+        _start_boot_issue_refresher(args.port, stop_event)
+
+        if args.mode == "both":
+            threading.Thread(
+                target=run_discovery_responder,
+                args=(args.udp_port, args.port, stop_event),
+                daemon=True,
+            ).start()
+
+        httpd = ReusableThreadingHTTPServer(("0.0.0.0", args.port), make_handler(args.port))
+        print(f"[appliance-web] Serving on http://0.0.0.0:{args.port}", flush=True)
+        if args.tls_port > 0:
+            try:
+                crt, key = ensure_self_signed_tls_cert(Path(args.tls_cert_dir), socket.gethostname())
+                ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+                ctx.load_cert_chain(str(crt), str(key))
+                tls_httpd = ReusableThreadingHTTPServer(("0.0.0.0", args.tls_port), make_handler(args.port))
+                tls_httpd.socket = ctx.wrap_socket(tls_httpd.socket, server_side=True)
+                tls_httpd.is_tls = True
+                tls_httpd_ref.append(tls_httpd)
+                threading.Thread(target=tls_httpd.serve_forever, daemon=True).start()
+                print(f"[appliance-web] Serving on https://0.0.0.0:{args.tls_port}", flush=True)
+            except Exception as exc:
+                print(f"[appliance-web] TLS disabled: {exc}", file=sys.stderr, flush=True)
+        httpd.serve_forever()
+    finally:
+        stop_event.set()
+        if httpd is not None:
+            httpd.server_close()
+
+
+if __name__ == "__main__":
+    main()

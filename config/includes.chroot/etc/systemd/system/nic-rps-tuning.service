@@ -1,0 +1,12 @@
+[Unit]
+Description=Enable NIC Software Multi-Queue (RPS/XPS)
+After=systemd-udevd.service appliance-vfio.service systemd-networkd.service
+Wants=systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/enable-nic-rps.sh
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Run a persisted safe-mode rollback (net|fw) from a transient systemd timer."""
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, "/usr/local/lib/appliance-web")
+
+
+def main():
+    if len(sys.argv) != 2 or sys.argv[1] not in ("net", "fw"):
+        print("usage: appliance-safe-rollback net|fw", file=sys.stderr)
+        return 2
+    if sys.argv[1] == "net":
+        import network_mgr
+        network_mgr.run_persisted_rollback()
+    else:
+        import wg_fw_mgr
+        wg_fw_mgr.run_persisted_fw_rollback()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

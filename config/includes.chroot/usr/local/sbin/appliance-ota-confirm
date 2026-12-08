@@ -1,0 +1,19 @@
+#!/bin/bash
+# Auto-confirms a healthy Try-Once OTA slot boot once appliance-web is active and stable.
+# If the new slot crashes, panics, or triggers hardware watchdog before reaching this point,
+# GRUB automatically rolls back to the previous golden active_slot on next boot.
+set -euo pipefail
+
+# Wait briefly after appliance-web starts so critical services settle cleanly
+sleep 15
+
+if ! systemctl is-active --quiet appliance-web.service; then
+    echo "[appliance-ota-confirm] appliance-web.service is not active; leaving Try-Once unconfirmed." >&2
+    exit 1
+fi
+
+PYTHONPATH=/usr/local/lib/appliance-web python3 - <<'PYEOF'
+import ota_mgr
+res = ota_mgr.confirm_current_slot()
+print(f"[appliance-ota-confirm] {res['message']}")
+PYEOF

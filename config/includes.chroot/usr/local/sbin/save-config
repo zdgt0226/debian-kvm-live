@@ -1,0 +1,40 @@
+#!/bin/bash
+set -euo pipefail
+
+if [ "${EUID}" -ne 0 ]; then
+    exec sudo /usr/local/sbin/save-config "$@"
+fi
+
+JSON_OUT=0
+FORCE_SAVE=0
+for arg in "$@"; do
+    case "${arg}" in
+        --json) JSON_OUT=1 ;;
+        --force) FORCE_SAVE=1 ;;
+        -h|--help)
+            echo "Usage: save-config [--json] [--force]"
+            echo "  Atomically saves Tier 1 manifest configuration to LABEL=persistence /v2/state.tar.gz and unmounts USB."
+            echo "  --force  Allow saving after a degraded/blank boot (archives existing state.tar.gz to /v2/history/)."
+            exit 0
+            ;;
+    esac
+done
+
+PYTHONPATH=/usr/local/lib/appliance-web python3 - "${JSON_OUT}" "${FORCE_SAVE}" <<'PYEOF'
+import json, sys, persistence_mgr
+
+as_json = sys.argv[1] == "1"
+force_save = sys.argv[2] == "1"
+try:
+    res = persistence_mgr.save_state(force=force_save)
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        print(f"[save-config] {res['message']}")
+except Exception as exc:
+    if as_json:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
+    else:
+        print(f"[save-config][ERROR] {exc}", file=sys.stderr)
+    sys.exit(1)
+PYEOF

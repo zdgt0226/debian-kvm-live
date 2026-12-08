@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Scheduled BIRD 2 non-China BGP route updater (invoked by appliance-bird-routes.service)."""
+
+import json
+import sys
+
+sys.path.insert(0, "/usr/local/lib/appliance-web")
+import gateway_mgr
+
+
+def main() -> int:
+    try:
+        res = gateway_mgr.run_scheduled_bird_route_sync()
+        print(json.dumps(res, ensure_ascii=False))
+        return 0
+    except Exception as exc:
+        print(f"appliance-bird-routes-sync failed: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,10 @@
+[Unit]
+Description=Appliance Scheduled Remote Tier 1 Backup Timer
+
+[Timer]
+OnCalendar=Sun *-*-* 03:30:00
+RandomizedDelaySec=15m
+Persistent=false
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,16 @@
+#!/bin/sh
+# Libvirt QEMU hook: protect RouterOS CHR main-router VM against 4 GB OOM killer
+# Libvirt launches QEMU in machine-qemu-*.scope (does not inherit libvirtd OOMScoreAdjust)
+GUEST="$1"
+EVENT="$2"
+
+if [ "${EVENT}" = "started" ] && [ "${GUEST}" = "routeros-chr" ]; then
+    PID_FILE="/run/libvirt/qemu/${GUEST}.pid"
+    if [ -r "${PID_FILE}" ]; then
+        PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
+        if [ -n "${PID}" ] && [ -w "/proc/${PID}/oom_score_adj" ]; then
+            echo -900 > "/proc/${PID}/oom_score_adj" 2>/dev/null || true
+        fi
+    fi
+fi
+exit 0

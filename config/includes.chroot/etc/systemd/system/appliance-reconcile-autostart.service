@@ -1,0 +1,12 @@
+[Unit]
+Description=Reconcile Declarative VM, WireGuard & Proxy Autostart Intent
+After=vm-ram-preload.service systemd-networkd.service
+Before=libvirtd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/appliance-reconcile-autostart.sh
+
+[Install]
+WantedBy=multi-user.target

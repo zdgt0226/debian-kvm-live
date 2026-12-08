@@ -1,0 +1,23 @@
+#!/bin/bash
+set -euo pipefail
+
+# Ensure all APT sources inside the built Debian Trixie image use China HTTPS mirrors
+# (handles both legacy sources.list and Debian 13 deb822 *.sources files).
+MIRROR_HOST="${DEBIAN_MIRROR_HOST:-mirrors.tuna.tsinghua.edu.cn}"
+
+rewrite_apt_file() {
+    local f="$1"
+    [ -f "$f" ] || return 0
+    sed -i -E \
+        -e "s|https?://deb\.debian\.org/debian-security|https://${MIRROR_HOST}/debian-security|g" \
+        -e "s|https?://security\.debian\.org/debian-security|https://${MIRROR_HOST}/debian-security|g" \
+        -e "s|https?://security\.debian\.org/?|https://${MIRROR_HOST}/debian-security/|g" \
+        -e "s|https?://deb\.debian\.org/debian|https://${MIRROR_HOST}/debian|g" \
+        -e "s|http://${MIRROR_HOST}/debian|https://${MIRROR_HOST}/debian|g" \
+        "$f"
+}
+
+rewrite_apt_file /etc/apt/sources.list
+for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+    [ -e "$f" ] && rewrite_apt_file "$f"
+done

@@ -1,0 +1,27 @@
+#!/bin/sh
+PREREQ=""
+prereqs() {
+    echo "${PREREQ}"
+}
+
+case "$1" in
+    prereqs)
+        prereqs
+        exit 0
+        ;;
+esac
+
+. /usr/share/initramfs-tools/hook-functions
+
+for mod in ext4 sd_mod usb-storage uas xhci_hcd xhci_pci ehci_hcd ehci_pci uhci_hcd ohci_pci r8168 r8125; do
+    manual_add_modules "${mod}"
+done
+
+for tool in blkid e2fsck tar gzip sha256sum awk grep; do
+    for prefix in /sbin /usr/sbin /bin /usr/bin; do
+        if [ -x "${prefix}/${tool}" ]; then
+            copy_exec "${prefix}/${tool}" "${prefix}"
+            break
+        fi
+    done
+done

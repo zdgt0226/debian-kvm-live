@@ -1,0 +1,173 @@
+#!/bin/bash
+set -euo pipefail
+
+FORCE=0
+for arg in "$@"; do
+    case "${arg}" in
+        --force) FORCE=1 ;;
+        -h|--help)
+            echo "Usage: appliance-init [--force]"
+            echo "  Interactive first-boot setup: root password, SSH policy, lock default user, and save-config."
+            exit 0
+            ;;
+    esac
+done
+
+if [ "${EUID}" -ne 0 ]; then
+    exec sudo /usr/local/sbin/appliance-init "$@"
+fi
+
+INIT_MARKER="/etc/appliance/initialized"
+if [ -f "${INIT_MARKER}" ] && [ "${FORCE}" -ne 1 ]; then
+    echo "[appliance-init] System is already initialized (${INIT_MARKER}). Use --force to re-run."
+    exit 0
+fi
+
+HOST_NAME="$(hostname 2>/dev/null || echo debian-kvm)"
+# Wait briefly (up to 6s) for DHCP lease so console displays both DHCP IP and fallback 10.254.1.2
+for _ in 1 2 3 4 5 6; do
+    DHCP_IPS="$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); if (a[1] != "10.254.1.2") print a[1]}')"
+    [ -n "${DHCP_IPS}" ] && break
+    sleep 1
+done
+PRIMARY_IPS="$(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}')"
+
+clear 2>/dev/null || true
+echo "======================================================================"
+echo "  Debian KVM Live Appliance - First-Boot Setup (appliance-init)"
+echo "======================================================================"
+echo "Hostname : ${HOST_NAME}"
+echo "IPv4 Addr:"
+ip -4 -br addr show scope global 2>/dev/null | sed 's/^/  /' || echo "  (no IPv4 address yet)"
+echo "Web UI   :"
+for ipaddr in ${PRIMARY_IPS}; do
+    echo "  http://${ipaddr}:8080"
+done
+echo "  http://${HOST_NAME}.local:8080 (mDNS)"
+echo "----------------------------------------------------------------------"
+echo "TIP: You can also complete setup or upload a backup via the Web UI."
+echo "     Fallback IP (blank USB, single recovery port): http://10.254.1.2:8080"
+echo ""
+
+echo "[Step 1/4] Set a strong password for root:"
+while true; do
+    if passwd root; then
+        root_hash="$(awk -F: '$1 == "root" { print $2 }' /etc/shadow)"
+        if [ -n "${root_hash}" ] && [ "${root_hash}" != "*" ] && [ "${root_hash}" != "!" ] && [ "${root_hash}" != "!*" ]; then
+            mkdir -p /etc/appliance
+            printf 'root:%s\n' "${root_hash}" > /etc/appliance/credentials.shadow
+            chmod 0600 /etc/appliance/credentials.shadow
+            echo "[OK] root password set and synced to credentials.shadow."
+            break
+        fi
+        echo "[WARN] root password is empty or locked; please try again."
+    else
+        echo "[WARN] Failed to update root password; please try again."
+    fi
+done
+echo ""
+
+PERMIT_ROOT_LOGIN="yes"
+PASSWORD_AUTH="yes"
+SSH_MODE_DESC="root password + pubkey login"
+
+install_pubkey_line() {
+    local key_line="$1"
+    mkdir -p /root/.ssh
+    chmod 0700 /root/.ssh
+    touch /root/.ssh/authorized_keys
+    chmod 0600 /root/.ssh/authorized_keys
+    if ! grep -qxF "${key_line}" /root/.ssh/authorized_keys; then
+        printf '%s\n' "${key_line}" >> /root/.ssh/authorized_keys
+    fi
+}
+
+echo "[Step 2/4] Choose SSH authentication method for root:"
+echo "  [1] Root password + pubkey login"
+echo "  [2] Paste existing SSH public key(s) (optionally disable password SSH)"
+while true; do
+    read -r -p "Select [1/2] (default 1): " ssh_choice
+    ssh_choice="${ssh_choice:-1}"
+    case "${ssh_choice}" in
+        1)
+            break
+            ;;
+        2)
+            echo "Paste one or more SSH public keys (blank line to finish):"
+            added=0
+            while true; do
+                read -r -p "pubkey> " publine
+                [ -z "${publine}" ] && break
+                tmp_pub="$(mktemp /run/pubkey-check.XXXXXX)"
+                printf '%s\n' "${publine}" > "${tmp_pub}"
+                if ssh-keygen -lf "${tmp_pub}" >/dev/null 2>&1; then
+                    install_pubkey_line "${publine}"
+                    added=$((added + 1))
+                    echo "[OK] Imported key: $(ssh-keygen -lf "${tmp_pub}")"
+                else
+                    echo "[WARN] Invalid SSH public key; ignored."
+                fi
+                rm -f "${tmp_pub}"
+            done
+            if [ "${added}" -eq 0 ]; then
+                echo "[WARN] No valid public keys imported; try again."
+                continue
+            fi
+            read -r -p "Disable SSH password auth (pubkey-only)? [Y/n]: " disable_pw
+            if [[ "${disable_pw:-Y}" =~ ^[Yy]$ ]]; then
+                PERMIT_ROOT_LOGIN="prohibit-password"
+                PASSWORD_AUTH="no"
+                SSH_MODE_DESC="SSH pubkey only"
+            fi
+            break
+            ;;
+        *)
+            echo "[WARN] Invalid selection; enter 1 or 2."
+            ;;
+    esac
+done
+echo ""
+
+echo "[Step 3/4] Hardening accounts and SSH service..."
+if id -u user >/dev/null 2>&1; then
+    passwd -l user >/dev/null 2>&1 || true
+    usermod -s /usr/sbin/nologin user 2>/dev/null || true
+    gpasswd -d user sudo >/dev/null 2>&1 || true
+fi
+rm -f /etc/sudoers.d/live
+
+mkdir -p /etc/live/config.conf.d /etc/appliance
+cat > /etc/live/config.conf.d/99-appliance-noautologin.conf <<'EOF'
+LIVE_CONFIG_NOAUTOLOGIN="true"
+LIVE_CONFIG_NOTTYAUTOLOGIN="true"
+LIVE_CONFIG_NOROOT="true"
+LIVE_CONFIG_NOCOMPONENTS="hostname,openssh-server,user-setup,sudo"
+EOF
+rm -f /run/systemd/generator/getty@tty*.service.d/live-config_autologin.conf 2>/dev/null || true
+systemctl daemon-reload 2>/dev/null || true
+
+cat > /etc/ssh/sshd_config.d/10-appliance-init.conf <<EOF
+# Managed by appliance-init ($(date -u +"%Y-%m-%dT%H:%M:%SZ"))
+PermitRootLogin ${PERMIT_ROOT_LOGIN}
+PasswordAuthentication ${PASSWORD_AUTH}
+PubkeyAuthentication yes
+AllowUsers root
+EOF
+
+sshd -t
+systemctl reload ssh 2>/dev/null || systemctl restart ssh 2>/dev/null || true
+
+cat > "${INIT_MARKER}" <<EOF
+initialized_at=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+initialized_via=cli
+ssh_policy=${SSH_MODE_DESC}
+EOF
+chmod 0644 "${INIT_MARKER}"
+
+echo "[Step 4/4] Persist configuration to USB (LABEL=persistence)..."
+read -r -p "Run save-config now? [Y/n]: " do_save
+if [[ "${do_save:-Y}" =~ ^[Yy]$ ]]; then
+    /usr/local/sbin/save-config || echo "[WARN] save-config failed; run sudo save-config later."
+fi
+
+echo "Setup complete. Log in as root via console or SSH."

@@ -1,0 +1,49 @@
+{
+  "schema_version": 2,
+  "tier1_paths": [
+    "etc/appliance/initialized",
+    "etc/appliance/credentials.shadow",
+    "etc/appliance/network.json",
+    "etc/appliance/autostart.json",
+    "etc/appliance/firewall.json",
+    "etc/appliance/wireguard.json",
+    "etc/appliance/ethtool.json",
+    "etc/appliance/bird-routes.json",
+    "etc/appliance/remote-backup.json",
+    "etc/appliance/usb-pm.json",
+    "etc/sysctl.d/99-appliance-forwarding.conf",
+    "etc/sysctl.d/99-appliance-net.conf",
+    "etc/appliance/proxy/profile.json",
+    "etc/appliance/proxy/ss-share.json",
+    "etc/appliance/proxy/sing-box",
+    "etc/appliance/proxy/mirage-rs",
+    "etc/hostname",
+    "etc/hosts",
+    "etc/machine-id",
+    "etc/ssh/ssh_host_ed25519_key",
+    "etc/ssh/ssh_host_ed25519_key.pub",
+    "etc/ssh/ssh_host_rsa_key",
+    "etc/ssh/ssh_host_rsa_key.pub",
+    "etc/ssh/ssh_host_ecdsa_key",
+    "etc/ssh/ssh_host_ecdsa_key.pub",
+    "etc/ssh/sshd_config.d/10-appliance-init.conf",
+    "root/.ssh/authorized_keys",
+    "etc/live/config.conf.d/99-appliance-noautologin.conf",
+    "etc/systemd/network",
+    "etc/wireguard",
+    "etc/nftables.conf",
+    "etc/bird/bird.conf",
+    "etc/libvirt/qemu"
+  ],
+  "tier1_excludes": [
+    "etc/appliance/.boot-status.json",
+    "etc/appliance/proxy/dynamic",
+    "etc/systemd/network/99-appliance-default-dhcp.network",
+    "etc/libvirt/qemu/autostart",
+    "etc/libvirt/qemu/networks"
+  ],
+  "tier2_paths": [
+    "etc/bird/nchnroutes.conf",
+    "etc/appliance/proxy/dynamic"
+  ]
+}

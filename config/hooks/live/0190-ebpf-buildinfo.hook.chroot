@@ -1,0 +1,41 @@
+#!/bin/bash
+set -euo pipefail
+
+# Compile native sing-box TC eBPF program from source during live-build, then strip clang
+# so SquashFS stays slim (<= 320 MB) while guaranteeing sb_tproxy.bpf.o is never stale.
+SRC="/usr/local/share/appliance-ebpf/sb_tproxy.bpf.c"
+OUT="/usr/local/lib/appliance-ebpf/sb_tproxy.bpf.o"
+
+if [ -f "${SRC}" ]; then
+    echo "[0190-ebpf-buildinfo] Compiling ${SRC} -> ${OUT}..."
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq
+    apt-get install -y --no-install-recommends clang libbpf-dev
+    mkdir -p "$(dirname "${OUT}")"
+    clang -O2 -g -target bpf -D__TARGET_ARCH_x86 -I/usr/include/x86_64-linux-gnu \
+        -Wall -Wextra -Werror -c "${SRC}" -o "${OUT}"
+    chmod 0644 "${OUT}"
+    rm -rf /usr/local/share/appliance-ebpf
+    apt-get purge -y clang libbpf-dev 'clang-*' 'llvm-*' 'libclang*' 'libllvm*' || true
+    apt-get autoremove --purge -y || true
+    apt-get clean
+fi
+
+# Emit /etc/appliance/build-info.json for provenance tracking
+VER="$(cat /etc/appliance/version 2>/dev/null | tr -d '[:space:]' || echo 'v4.7')"
+KVER="$(ls -1 /lib/modules 2>/dev/null | head -n 1 || echo 'unknown')"
+EBPF_SHA="$(sha256sum "${OUT}" 2>/dev/null | awk '{print $1}' || echo '')"
+BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+cat > /etc/appliance/build-info.json <<EOF
+{
+  "version": "${VER}",
+  "layout_version": 1,
+  "built_at": "${BUILT_AT}",
+  "kernel": "${KVER}",
+  "ebpf_object": "${OUT}",
+  "ebpf_sha256": "${EBPF_SHA}"
+}
+EOF
+chmod 0644 /etc/appliance/build-info.json
+echo "[0190-ebpf-buildinfo] Wrote /etc/appliance/build-info.json (ver=${VER}, ebpf_sha256=${EBPF_SHA:0:12})"

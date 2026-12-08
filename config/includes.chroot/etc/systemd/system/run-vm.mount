@@ -1,0 +1,13 @@
+[Unit]
+Description=Dedicated RAM tmpfs for KVM VM Disks (/run/vm)
+DefaultDependencies=no
+Before=local-fs.target vm-ram-preload.service
+
+[Mount]
+What=tmpfs
+Where=/run/vm
+Type=tmpfs
+Options=mode=0755,size=512M
+
+[Install]
+WantedBy=local-fs.target

@@ -1,0 +1,258 @@
+#!/bin/sh
+# Debian KVM Live Appliance v4 — TPROXY Routing & Isolated nftables Table Manager
+# Owns ONLY `table inet appliance_proxy` + reserved policy routing table 200 (fwmark 1).
+# Delegates to `/usr/local/sbin/appliance-sb-ebpf` when engine == `sing-box-ebpf`.
+# Never touches `table inet appliance_fw` (owned by wg_fw_mgr.py).
+set -eu
+
+TPROXY_PORT="${TPROXY_PORT:-7893}"
+TPROXY_MARK="${TPROXY_MARK:-1}"
+TPROXY_TABLE="${TPROXY_TABLE:-200}"
+WG_BYPASS_MARK="${WG_BYPASS_MARK:-0xca6c}"
+DEFAULT_BYPASS_MARK=""
+FAKEIP_ENABLED="0"
+FAKEIP_RANGE=""
+PROXY_LOCAL="0"
+PROFILE_JSON="${PROFILE_JSON:-/etc/appliance/proxy/profile.json}"
+SINGBOX_JSON="${SINGBOX_JSON:-/etc/appliance/proxy/sing-box/config.json}"
+SB_EBPF_HELPER="${SB_EBPF_HELPER:-/usr/local/sbin/appliance-sb-ebpf}"
+
+do_clean() {
+    nft delete table inet appliance_proxy 2>/dev/null || true
+    MARK_HEX="$(printf '0x%x' "${TPROXY_MARK}" 2>/dev/null || echo "0x${TPROXY_MARK}")"
+    while ip rule show 2>/dev/null | grep -qE "fwmark (${MARK_HEX}|${TPROXY_MARK})([[:space:]]|/).*lookup ${TPROXY_TABLE}\b"; do
+        ip rule del fwmark "${TPROXY_MARK}" table "${TPROXY_TABLE}" 2>/dev/null || break
+    done
+    ip route del local 0.0.0.0/0 dev lo table "${TPROXY_TABLE}" 2>/dev/null || true
+}
+
+read_profile_settings() {
+    AUTO_TPROXY_NFT="1"
+    PROFILE_ENGINE="sing-box"
+    FAKEIP_ENABLED="0"
+    FAKEIP_RANGE=""
+    PROXY_LOCAL="0"
+    if command -v python3 >/dev/null 2>&1; then
+        _py_out="$(python3 - "${PROFILE_JSON}" "${SINGBOX_JSON}" "${TPROXY_PORT}" <<'PYEOF'
+import ipaddress, json, re, sys
+from pathlib import Path
+
+prof_p, sb_p, def_port = Path(sys.argv[1]), Path(sys.argv[2]), int(sys.argv[3])
+auto_nft = True
+engine = "sing-box"
+port = def_port
+dmark = ""
+fakeip_on = False
+fakeip_cidr = ""
+proxy_local = False
+
+def norm_cidr(raw):
+    txt = str(raw or "").strip()
+    if not txt:
+        return ""
+    try:
+        n = ipaddress.IPv4Network(txt, strict=False)
+        return f"{n.network_address}/{n.prefixlen}"
+    except ValueError:
+        return ""
+
+if prof_p.is_file():
+    try:
+        p = json.loads(prof_p.read_text(encoding="utf-8"))
+        cand_eng = str(p.get("engine") or "sing-box").strip()
+        if cand_eng == "mirage-singbox":
+            cand_eng = "sing-box-ebpf"
+        if cand_eng in ("sing-box", "sing-box-ebpf", "mirage-rs", "none"):
+            engine = cand_eng
+        tr = p.get("transparent") or {}
+        if "auto_tproxy_nft" in tr:
+            auto_nft = bool(tr.get("auto_tproxy_nft"))
+        proxy_local = bool(tr.get("proxy_local", False))
+        dns = p.get("dns") or {}
+        fakeip_on = bool(dns.get("fakeip_enabled", False))
+        fakeip_cidr = norm_cidr(dns.get("fakeip_range") or "198.18.0.0/15")
+        dm = str((p.get("route") or {}).get("default_mark") or "").strip()
+        if re.match(r"^(?:0x[0-9a-fA-F]+|[0-9]+)$", dm):
+            dmark = dm
+    except Exception:
+        pass
+
+if sb_p.is_file():
+    try:
+        sb = json.loads(sb_p.read_text(encoding="utf-8"))
+        for ib in (sb.get("inbounds") or []):
+            if isinstance(ib, dict) and str(ib.get("type") or "").lower() == "tproxy":
+                lp = int(ib.get("listen_port") or def_port)
+                if 1 <= lp <= 65535:
+                    port = lp
+                break
+        dm2 = sb.get("route", {}).get("default_mark")
+        if dm2 is not None and str(dm2).strip():
+            dm2s = str(dm2).strip()
+            if re.match(r"^(?:0x[0-9a-fA-F]+|[0-9]+)$", dm2s):
+                dmark = dm2s
+        for ds in ((sb.get("dns") or {}).get("servers") or []):
+            if isinstance(ds, dict) and str(ds.get("type") or "").lower() == "fakeip":
+                c2 = norm_cidr(ds.get("inet4_range") or "")
+                if c2:
+                    fakeip_on = True
+                    fakeip_cidr = c2
+                break
+    except Exception:
+        pass
+
+print(f"AUTO_TPROXY_NFT={'1' if auto_nft else '0'}")
+print(f"PROFILE_ENGINE={engine}")
+print(f"TPROXY_PORT={port}")
+print(f"DEFAULT_BYPASS_MARK={dmark}")
+print(f"FAKEIP_ENABLED={'1' if (fakeip_on and fakeip_cidr) else '0'}")
+print(f"FAKEIP_RANGE={fakeip_cidr}")
+print(f"PROXY_LOCAL={'1' if proxy_local else '0'}")
+PYEOF
+        )"
+        while IFS='=' read -r _k _v; do
+            case "${_k}" in
+                AUTO_TPROXY_NFT) AUTO_TPROXY_NFT="${_v}" ;;
+                PROFILE_ENGINE) PROFILE_ENGINE="${_v}" ;;
+                TPROXY_PORT) TPROXY_PORT="${_v}" ;;
+                DEFAULT_BYPASS_MARK) DEFAULT_BYPASS_MARK="${_v}" ;;
+                FAKEIP_ENABLED) FAKEIP_ENABLED="${_v}" ;;
+                FAKEIP_RANGE) FAKEIP_RANGE="${_v}" ;;
+                PROXY_LOCAL) PROXY_LOCAL="${_v}" ;;
+            esac
+        done <<EOF_CFG
+${_py_out}
+EOF_CFG
+    fi
+}
+
+do_up() {
+    read_profile_settings
+
+    # Native kernel eBPF mode for sing-box: zero nftables TPROXY rules!
+    if [ "${PROFILE_ENGINE}" = "sing-box-ebpf" ]; then
+        nft delete table inet appliance_proxy 2>/dev/null || true
+        if [ -x "${SB_EBPF_HELPER}" ]; then
+            exec "${SB_EBPF_HELPER}" up
+        fi
+        exit 0
+    fi
+
+    # Ensure any previously pinned sing-box eBPF program is detached when running nftables TPROXY
+    if [ -d /sys/fs/bpf/appliance_sb_ebpf ] && [ -x "${SB_EBPF_HELPER}" ]; then
+        "${SB_EBPF_HELPER}" down >/dev/null 2>&1 || true
+    fi
+
+    # Non-TPROXY config or user disabled automatic TPROXY nftables creation
+    if [ -f "${SINGBOX_JSON}" ] && ! grep -q '"type"[[:space:]]*:[[:space:]]*"tproxy"' "${SINGBOX_JSON}"; then
+        do_clean
+        exit 0
+    fi
+    if [ "${PROFILE_ENGINE}" != "sing-box" ] || [ "${AUTO_TPROXY_NFT}" != "1" ]; then
+        do_clean
+        exit 0
+    fi
+
+    # Ensure policy routing table 200 delivers marked packets to local TPROXY socket
+    MARK_HEX="$(printf '0x%x' "${TPROXY_MARK}" 2>/dev/null || echo "0x${TPROXY_MARK}")"
+    if ! ip rule show | grep -qE "fwmark (${MARK_HEX}|${TPROXY_MARK})([[:space:]]|/).*lookup ${TPROXY_TABLE}\b"; then
+        ip rule add fwmark "${TPROXY_MARK}" table "${TPROXY_TABLE}" pref 100
+    fi
+    ip route replace local 0.0.0.0/0 dev lo table "${TPROXY_TABLE}"
+
+    EXTRA_MARK_LINE=""
+    if [ -n "${DEFAULT_BYPASS_MARK}" ]; then
+        EXTRA_MARK_LINE="        meta mark ${DEFAULT_BYPASS_MARK} return"
+    fi
+
+    # Custom FakeIP CIDR priority rule (captures user FakeIP even if placed inside RFC1918/CGNAT)
+    FAKEIP_PRE_LINE=""
+    FAKEIP_OUT_LINE=""
+    if [ "${FAKEIP_ENABLED}" = "1" ] && [ -n "${FAKEIP_RANGE}" ]; then
+        FAKEIP_PRE_LINE="        ip daddr ${FAKEIP_RANGE} meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:${TPROXY_PORT} meta mark set ${TPROXY_MARK} counter name tproxy_redirected accept"
+        FAKEIP_OUT_LINE="        ip daddr ${FAKEIP_RANGE} meta l4proto { tcp, udp } meta mark set ${TPROXY_MARK} accept"
+    fi
+
+    OUTPUT_CHAIN_BLOCK=""
+    if [ "${PROXY_LOCAL}" = "1" ]; then
+        OUTPUT_CHAIN_BLOCK="
+    chain output {
+        type route hook output priority mangle; policy accept;
+        meta skuid \"proxy\" return
+        meta mark ${WG_BYPASS_MARK} return
+${EXTRA_MARK_LINE}
+        tcp dport { 22, 179, 8080 } return
+        tcp sport { 22, 179, 8080 } return
+${FAKEIP_OUT_LINE}
+        ip daddr @bypass_v4 return
+        meta l4proto { tcp, udp } meta mark set ${TPROXY_MARK}
+    }"
+    fi
+
+    nft -f - <<EOF
+table inet appliance_proxy
+delete table inet appliance_proxy
+
+table inet appliance_proxy {
+    counter tproxy_redirected {}
+
+    set bypass_v4 {
+        type ipv4_addr
+        flags interval
+        elements = {
+            0.0.0.0/8,
+            10.0.0.0/8,
+            100.64.0.0/10,
+            127.0.0.0/8,
+            169.254.0.0/16,
+            172.16.0.0/12,
+            192.168.0.0/16,
+            224.0.0.0/4,
+            240.0.0.0/4
+        }
+    }
+
+    chain prerouting {
+        type filter hook prerouting priority mangle; policy accept;
+        iifname "lo" meta mark != ${TPROXY_MARK} return
+        meta mark ${WG_BYPASS_MARK} return
+${EXTRA_MARK_LINE}
+        meta l4proto { tcp, udp } socket transparent 1 meta mark set ${TPROXY_MARK} accept
+        tcp dport { 22, 179, 8080 } return
+        tcp sport { 22, 179, 8080 } return
+        meta mark != ${TPROXY_MARK} fib daddr type local return
+${FAKEIP_PRE_LINE}
+        ip daddr @bypass_v4 return
+        meta l4proto { tcp, udp } tproxy ip to 127.0.0.1:${TPROXY_PORT} meta mark set ${TPROXY_MARK} counter name tproxy_redirected accept
+    }
+${OUTPUT_CHAIN_BLOCK}
+}
+EOF
+}
+
+do_down() {
+    # Fail-open: immediately withdraw BGP routes before tearing down TPROXY/eBPF rules
+    if command -v birdc >/dev/null 2>&1; then
+        birdc disable ros_chr >/dev/null 2>&1 || true
+    fi
+    if [ -d /sys/fs/bpf/appliance_sb_ebpf ] && [ -x "${SB_EBPF_HELPER}" ]; then
+        "${SB_EBPF_HELPER}" down >/dev/null 2>&1 || true
+    fi
+    do_clean
+}
+
+case "${1:-}" in
+    up)
+        do_up
+        ;;
+    down)
+        do_down
+        ;;
+    clean)
+        do_clean
+        ;;
+    *)
+        echo "Usage: $0 {up|down|clean}" >&2
+        exit 2
+        ;;
+esac

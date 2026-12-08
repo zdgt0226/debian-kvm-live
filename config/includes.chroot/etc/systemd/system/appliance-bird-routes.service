@@ -1,0 +1,10 @@
+[Unit]
+Description=Appliance Scheduled BIRD 2 Non-China BGP Route Sync
+After=network-online.target bird.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/local/sbin/appliance-bird-routes-sync

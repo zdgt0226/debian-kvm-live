@@ -1,0 +1,14 @@
+[Unit]
+Description=Event-Driven Blank-USB Single-Port Recovery IP Watcher (10.254.1.2/24)
+ConditionPathExists=!/etc/appliance/network.json
+After=systemd-networkd.service
+Wants=systemd-networkd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/appliance-fallback-ip.sh
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+[Unit]
+Description=Confirm Healthy A/B OTA Slot Boot in GRUB grubenv
+After=appliance-web.service network-online.target
+Wants=appliance-web.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/appliance-ota-confirm
+
+[Install]
+WantedBy=multi-user.target

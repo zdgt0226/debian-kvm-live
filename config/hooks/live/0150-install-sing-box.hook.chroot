@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+
+# v4.4: sing-box is installed on-demand via Web UI into /usr/local/bin/sing-box
+# and persisted in Tier 3 USB /v2/bin/sing-box (hydrated by vm-ram-preload.service).
+# Keep SquashFS slim and decoupled from frequent upstream sing-box releases.
+echo "[0150-install-sing-box] Preparing on-demand proxy directories (no baked sing-box binary)..."
+install -d -m 0750 -o root -g proxy /etc/appliance/proxy/sing-box
+install -d -m 0770 -o root -g proxy /etc/appliance/proxy/dynamic
+install -d -m 0700 -o root -g root /etc/appliance/proxy/mirage-rs
+
+# Remove unused upstream APT repo files if present so SquashFS stays clean
+rm -f /etc/apt/sources.list.d/sagernet.sources /etc/apt/keyrings/sagernet.asc
+
+systemctl disable sing-box.service 2>/dev/null || true
+rm -f /etc/systemd/system/multi-user.target.wants/sing-box.service
+echo "[0150-install-sing-box] Ready for on-demand sing-box installation via Web UI."

@@ -1,0 +1,10 @@
+[Unit]
+Description=Weekly Tier 2 Cache Sync Timer (sing-box rules & BIRD nchnroutes)
+
+[Timer]
+OnCalendar=weekly
+RandomizedDelaySec=1h
+Persistent=false
+
+[Install]
+WantedBy=timers.target

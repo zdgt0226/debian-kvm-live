@@ -1,0 +1,10 @@
+[Unit]
+Description=Appliance Scheduled Remote Tier 1 Backup (WebDAV / R2-S3 / HTTP)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/local/sbin/appliance-remote-backup

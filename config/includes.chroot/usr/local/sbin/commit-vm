@@ -1,0 +1,44 @@
+#!/bin/bash
+set -euo pipefail
+
+if [ "${EUID}" -ne 0 ]; then
+    exec sudo /usr/local/sbin/commit-vm "$@"
+fi
+
+if [ "$#" -lt 1 ] || [ "$1" = "-h" ] || [ "$1" = "--help" ]; then
+    echo "Usage: commit-vm <vm-name> [--timeout 30]"
+    echo "  Cleanly shuts down <vm-name> via ACPI, atomically commits its /run/vm disk to USB /v2/images/, and restarts it."
+    exit 0
+fi
+
+VM_NAME="$1"
+shift
+TIMEOUT="30"
+UNIT=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --timeout)
+            TIMEOUT="${2:-30}"
+            shift 2
+            ;;
+        --unit)
+            UNIT="${2:-}"
+            shift 2
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+PYTHONPATH=/usr/local/lib/appliance-web python3 - "${VM_NAME}" "${TIMEOUT}" "${UNIT}" <<'PYEOF'
+import sys, vm_mgr
+
+name, timeout, unit = sys.argv[1], int(sys.argv[2]), sys.argv[3]
+try:
+    res = vm_mgr.commit_vm_to_usb(name, acpi_timeout=timeout, unit=unit)
+    print(f"[commit-vm] {res['message']}")
+except Exception as exc:
+    print(f"[commit-vm][ERROR] {exc}", file=sys.stderr)
+    sys.exit(1)
+PYEOF

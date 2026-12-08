@@ -1,0 +1,4 @@
+boot/vmlinuz*
+boot/initrd.img*
+... __pycache__
+... *.pyc
