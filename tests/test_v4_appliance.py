@@ -3521,12 +3521,13 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
              mock.patch.object(pty_ws.os.path, "isdir", return_value=True):
             out = pty_ws.build_spawn_command(cmd)
             self.assertEqual(out[:3], ["systemd-run", "--scope", "--quiet"])
+            self.assertFalse(any("OOMScoreAdjust" in a for a in out))
             self.assertEqual(out[-2:], cmd)
             self.assertIn(pty_ws.PTY_EXEC, out)
             self.assertEqual(pty_ws.build_spawn_command(cmd, use_systemd_scope=False), [pty_ws.PTY_EXEC, *cmd])
         with mock.patch.object(pty_ws.shutil, "which", lambda n: "/usr/bin/setsid" if n == "setsid" else None), \
              mock.patch.object(pty_ws.os.path, "isfile", return_value=False):
-            self.assertEqual(pty_ws.build_spawn_command(cmd), ["setsid", "-c", *cmd])
+            self.assertEqual(pty_ws.build_spawn_command(cmd), ["setsid", "-w", "-c", *cmd])
         with mock.patch.object(pty_ws.shutil, "which", lambda n: None), \
              mock.patch.object(pty_ws.os.path, "isfile", return_value=False):
             self.assertEqual(pty_ws.build_spawn_command(cmd), cmd)

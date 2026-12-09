@@ -146,13 +146,12 @@ def build_spawn_command(cmd: list, use_systemd_scope: bool = True) -> list:
             "systemd-run", "--scope", "--quiet",
             f"--unit=appliance-pty-{secrets.token_hex(4)}",
             "--property=MemoryMax=infinity",
-            "--property=OOMScoreAdjust=500",
             "--", PTY_EXEC, *cmd,
         ]
     if have_exec and have_setsid:
         return [PTY_EXEC, *cmd]
     if have_setsid:
-        return ["setsid", "-c", *cmd]
+        return ["setsid", "-w", "-c", *cmd]
     return list(cmd)
 
 

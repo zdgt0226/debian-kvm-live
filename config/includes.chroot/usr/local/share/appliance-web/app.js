@@ -222,15 +222,27 @@
     }
   }
 
+  const _alertTimers = {};
   function showAlert(id, type, text) {
+    if (_alertTimers[id]) { clearTimeout(_alertTimers[id]); delete _alertTimers[id]; }
     const el = $(id);
     if (el) {
       el.className = "alert show " + type;
       el.textContent = text;
+      if (id === "globalMsg") {
+        el.onclick = () => hideAlert("globalMsg");
+        el.style.cursor = "pointer";
+      }
     }
-    if (id === "globalMsg" && text) showToast(type, text);
+    if (id === "globalMsg" && text) {
+      showToast(type, text);
+      if (type === "ok") {
+        _alertTimers[id] = setTimeout(() => hideAlert(id), 5000);
+      }
+    }
   }
   function hideAlert(id) {
+    if (_alertTimers[id]) { clearTimeout(_alertTimers[id]); delete _alertTimers[id]; }
     const el = $(id);
     if (!el) return;
     el.className = "alert";
@@ -8380,10 +8392,10 @@
     ws.binaryType = "arraybuffer";
     termSocket = ws;
     xtermInst.writeln(`\x1b[36m[Connecting to ${currentTermWs}...]\x1b[0m`);
-    ws.onopen = () => { setTimeout(() => { sendTermResize(); xtermInst.focus(); }, 60); };
-    ws.onmessage = (ev) => { xtermInst.write(ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : String(ev.data)); };
-    ws.onclose = () => { if (xtermInst) xtermInst.writeln("\r\n\x1b[33m[Session closed. Click Connect to reconnect.]\x1b[0m"); };
-    ws.onerror = () => { if (xtermInst) xtermInst.writeln("\r\n\x1b[31m[WebSocket error]\x1b[0m"); };
+    ws.onopen = () => { if (termSocket !== ws) return; setTimeout(() => { if (termSocket === ws) { sendTermResize(); xtermInst.focus(); } }, 60); };
+    ws.onmessage = (ev) => { if (termSocket !== ws) return; xtermInst.write(ev.data instanceof ArrayBuffer ? new Uint8Array(ev.data) : String(ev.data)); };
+    ws.onclose = () => { if (termSocket !== ws) return; termSocket = null; if (xtermInst) xtermInst.writeln("\r\n\x1b[33m[Session closed. Click Connect to reconnect.]\x1b[0m"); };
+    ws.onerror = () => { if (termSocket !== ws) return; if (xtermInst) xtermInst.writeln("\r\n\x1b[31m[WebSocket error]\x1b[0m"); };
   }
   window.addEventListener("resize", () => { if (activeTab === "console" && activeSub.console === "con-term") sendTermResize(); });
 
