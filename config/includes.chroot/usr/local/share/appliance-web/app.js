@@ -2,6 +2,7 @@
   let lang = localStorage.getItem("appliance_lang") || "en";
   let theme = localStorage.getItem("appliance_theme") === "light" ? "light" : "dark";
   let appStatus = null;
+  let appVersion = "";
   let activeTab = "overview";
   let activeSub = { netsec: "net-ifaces", gateway: "gw-proxy", vms: "vm-list", console: "con-term", system: "sys-maint" };
   let activeFwView = "input";
@@ -26,13 +27,6 @@
   let vmState = { vms: [], templates: [], bridges: [], live_bridges: [], vlans: [], physical_nics: [], macvtap_nics: [], host_cpu: {} };
   let pciState = { iommu_enabled: false, configured_vfio_bdfs: [], groups: [] };
   let fwState = { config: { custom_rules: [] }, builtin_rules: [], wg_linked_rules: [], counters: {}, proxy_table: {}, rollback: { pending: false, remaining_sec: 0 }, rendered: "", live_ruleset: "" };
-  let rollbackTimer = null;
-  let fwRollbackTimer = null;
-  let ifaceStatsTimer = null;
-  let vmStatsTimer = null;
-  let vmCommitTimer = null;
-  let gwTelTimer = null;
-  let ssShareTimer = null;
   let birdFormHydrated = false;
   let lastBirdOverview = null;
   let lastSsShareData = null;
@@ -45,8 +39,6 @@
   let vmPciDraft = [];
   let prevStatsSample = null; // { ts, stats }
   let liveRatesMap = {};      // { iface: { rxMbps, txMbps, rxBytes, txBytes, state, speed } }
-  let logTimer = null;
-  let otaPollTimer = null;
   let lastOtaStatus = null;
   let editingPhysIface = "";
   let editingVlanOrigName = "";
@@ -74,7 +66,8 @@
   function applyI18n() {
     document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
     document.querySelectorAll("[data-i18n]").forEach((el) => {
-      const val = t(el.dataset.i18n);
+      let val = t(el.dataset.i18n);
+      if (val && val.includes("{ver}")) val = val.replace(/\{ver\}/g, appVersion ? "v" + appVersion : "");
       if (val) el.textContent = val;
     });
     document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
@@ -90,6 +83,26 @@
       vms: "nav_vms", console: "nav_console", system: "nav_system"
     };
     if ($("topTitle")) $("topTitle").textContent = t(navKeyMap[activeTab] || "nav_overview");
+    renderProtocolBadge();
+  }
+
+  function applyVersionChrome() {
+    if (!appVersion) return;
+    document.title = `Debian KVM Live Appliance v${appVersion}`;
+    const sv = $("sidebarVersion");
+    if (sv) sv.textContent = `v${appVersion}`;
+    const otaUrl = $("otaUrlInput");
+    if (otaUrl) otaUrl.placeholder = `https://.../debian-kvm-v${appVersion}-amd64.img.gz`;
+    applyI18n();
+  }
+
+  function renderProtocolBadge() {
+    const el = $("topProtoBadge");
+    if (!el) return;
+    const isHttps = window.location && window.location.protocol === "https:";
+    el.textContent = isHttps ? "HTTPS" : "HTTP";
+    el.className = isHttps ? "badge ok mono" : "bento-pill mono";
+    el.title = isHttps ? t("proto_https_title") : t("proto_http_title");
   }
 
   const ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
@@ -173,6 +186,9 @@
       }
       if (lastRbOverview && typeof renderRemoteBackupOverview === "function") {
         renderRemoteBackupOverview(lastRbOverview, false);
+      }
+      if (lastOtaStatus && typeof renderOtaStatus === "function") {
+        renderOtaStatus(lastOtaStatus);
       }
       const subDlg = $("modalGwSub");
       if (subDlg && !subDlg.classList.contains("hidden") && $("gwSubModalTitle")) {
@@ -285,6 +301,7 @@
 
   function resetSessionUiState() {
     stopPollers();
+    stopRollbackCountdowns();
     if (typeof window._closeSearchSelect === "function") window._closeSearchSelect();
     birdFormHydrated = false;
     lastBirdOverview = null;
@@ -347,24 +364,131 @@
     return data;
   }
 
+  // ---- Centralized Poller Lifecycle Manager ----
+  // Uses recursive setTimeout (prevents overlapping in-flight HTTP requests),
+  // automatically pauses while document.hidden, and prunes inactive view pollers.
+  const Pollers = (() => {
+    const entries = new Map();
+
+    function _schedule(name, entry, gen, delayMs) {
+      if (entries.get(name) !== entry || entry.gen !== gen || !entry.running) return;
+      if (entry.pauseWhenHidden && document.hidden) return;
+      entry.timerId = setTimeout(() => _runTick(name, entry, gen), delayMs);
+    }
+
+    async function _runTick(name, entry, gen) {
+      if (entries.get(name) !== entry || entry.gen !== gen || !entry.running) return;
+      if (entry.isActive && !entry.isActive()) { stop(name); return; }
+      if (entry.pauseWhenHidden && document.hidden) { entry.timerId = null; return; }
+      if (entry.inFlight) return;
+      entry.timerId = null;
+      entry.inFlight = true;
+      try {
+        await entry.fn();
+      } catch (_) {}
+      finally {
+        entry.inFlight = false;
+        if (entries.get(name) !== entry || entry.gen !== gen || !entry.running) return;
+        if (entry.isActive && !entry.isActive()) { stop(name); return; }
+        if (entry.pauseWhenHidden && document.hidden) return;
+        const delay = (entry._useInitialDelay && entry.initialDelayMs > 0)
+          ? (entry._useInitialDelay = false, entry.initialDelayMs)
+          : entry.intervalMs;
+        _schedule(name, entry, gen, delay);
+      }
+    }
+
+    function start(name, opts) {
+      stop(name);
+      const entry = {
+        fn: opts.fn,
+        intervalMs: Math.max(250, Number(opts.intervalMs) || 3000),
+        initialDelayMs: Number(opts.initialDelayMs) > 0 ? Number(opts.initialDelayMs) : 0,
+        _useInitialDelay: Number(opts.initialDelayMs) > 0,
+        isActive: typeof opts.isActive === "function" ? opts.isActive : null,
+        pauseWhenHidden: opts.pauseWhenHidden !== false,
+        onResume: typeof opts.onResume === "function" ? opts.onResume : null,
+        running: true,
+        inFlight: false,
+        timerId: null,
+        gen: 1,
+      };
+      entries.set(name, entry);
+      if (entry.pauseWhenHidden && document.hidden) return;
+      if (opts.immediate !== false) _runTick(name, entry, entry.gen);
+      else _schedule(name, entry, entry.gen, entry.intervalMs);
+    }
+
+    function stop(name) {
+      const entry = entries.get(name);
+      if (!entry) return;
+      entry.running = false;
+      entry.gen += 1;
+      if (entry.timerId) { clearTimeout(entry.timerId); entry.timerId = null; }
+      entries.delete(name);
+    }
+
+    function stopAll() {
+      Array.from(entries.keys()).forEach(stop);
+    }
+
+    function pruneInactive() {
+      Array.from(entries.entries()).forEach(([name, entry]) => {
+        if (entry.isActive && !entry.isActive()) stop(name);
+      });
+    }
+
+    function isRunning(name) {
+      const entry = entries.get(name);
+      return Boolean(entry && entry.running);
+    }
+
+    function onVisibilityChange() {
+      if (document.hidden) {
+        entries.forEach((entry) => {
+          if (entry.pauseWhenHidden && entry.timerId) {
+            clearTimeout(entry.timerId);
+            entry.timerId = null;
+          }
+        });
+        pauseRollbackCountdowns();
+      } else {
+        syncRollbackCountdowns();
+        Array.from(entries.entries()).forEach(([name, entry]) => {
+          if (!entry.running || !entry.pauseWhenHidden) return;
+          if (entry.isActive && !entry.isActive()) { stop(name); return; }
+          if (entry.inFlight) return;
+          if (entry.timerId) { clearTimeout(entry.timerId); entry.timerId = null; }
+          if (entry.onResume) { try { entry.onResume(); } catch (_) {} }
+          if (entry.initialDelayMs > 0) entry._useInitialDelay = true;
+          _runTick(name, entry, entry.gen);
+        });
+      }
+    }
+
+    return { start, stop, stopAll, pruneInactive, isRunning, onVisibilityChange };
+  })();
+
+  document.addEventListener("visibilitychange", Pollers.onVisibilityChange);
+  window.addEventListener("pagehide", () => {
+    Pollers.stopAll();
+    stopRollbackCountdowns();
+  });
+
   function stopPollers() {
-    if (logTimer) { clearInterval(logTimer); logTimer = null; }
-    if (ifaceStatsTimer) { clearInterval(ifaceStatsTimer); ifaceStatsTimer = null; }
-    if (vmStatsTimer) { clearInterval(vmStatsTimer); vmStatsTimer = null; }
-    if (vmCommitTimer) { clearInterval(vmCommitTimer); vmCommitTimer = null; }
-    if (gwTelTimer) { clearInterval(gwTelTimer); gwTelTimer = null; }
-    if (ssShareTimer) { clearInterval(ssShareTimer); ssShareTimer = null; }
-    if (otaPollTimer) { clearInterval(otaPollTimer); otaPollTimer = null; }
+    Pollers.stopAll();
   }
 
   function startIfaceStatsPoller() {
-    if (ifaceStatsTimer) clearInterval(ifaceStatsTimer);
     prevStatsSample = null;
-    pollIfaceStats();
-    ifaceStatsTimer = setInterval(() => {
-      if (activeTab === "netsec" && activeSub.netsec === "net-ifaces") pollIfaceStats();
-      else stopPollers();
-    }, 3000);
+    Pollers.start("ifaceStats", {
+      fn: pollIfaceStats,
+      intervalMs: 3000,
+      initialDelayMs: 1000,
+      immediate: true,
+      isActive: () => activeTab === "netsec" && activeSub.netsec === "net-ifaces",
+      onResume: () => { prevStatsSample = null; },
+    });
   }
 
   async function pollIfaceStats() {
@@ -404,22 +528,7 @@
   function switchSubTab(group, subId) {
     if (typeof window._closeSearchSelect === "function") window._closeSearchSelect();
     activeSub[group] = subId;
-    if (group === "netsec" && subId !== "net-ifaces" && ifaceStatsTimer) {
-      clearInterval(ifaceStatsTimer);
-      ifaceStatsTimer = null;
-    }
-    if (group === "vms" && subId !== "vm-list") {
-      if (vmStatsTimer) { clearInterval(vmStatsTimer); vmStatsTimer = null; }
-      if (vmCommitTimer) { clearInterval(vmCommitTimer); vmCommitTimer = null; }
-    }
-    if (group === "gateway" && subId !== "gw-proxy" && gwTelTimer) {
-      clearInterval(gwTelTimer);
-      gwTelTimer = null;
-    }
-    if (group === "gateway" && subId !== "gw-ss" && ssShareTimer) {
-      clearInterval(ssShareTimer);
-      ssShareTimer = null;
-    }
+    Pollers.pruneInactive();
     document.querySelectorAll(`.subtabs[data-group="${group}"]`).forEach((bar) => {
       bar.setAttribute("role", "tablist");
       bar.querySelectorAll(".subtab").forEach((b) => {
@@ -441,10 +550,6 @@
     };
     (map[group] || []).forEach((s) => $("sub-" + s).classList.toggle("hidden", s !== subId));
     syncUrlHash(group, subId);
-    if (group === "system" && subId !== "sys-ota" && otaPollTimer) {
-      clearInterval(otaPollTimer);
-      otaPollTimer = null;
-    }
     if (subId === "net-ifaces") { loadNetwork(); startIfaceStatsPoller(); }
     else if (subId === "net-fw") loadFirewall();
     else if (subId === "net-diag") loadDiagnosticsTab();
@@ -458,7 +563,10 @@
     else if (subId === "vm-create") loadVms();
     else if (subId === "vm-pci") loadPci();
     else if (subId === "con-term") refreshTermTargets();
-    else if (subId === "con-logs") loadLogs();
+    else if (subId === "con-logs") {
+      if ($("logLiveTail") && $("logLiveTail").checked) startLogPoller(true);
+      else loadLogs();
+    }
   }
 
   document.querySelectorAll(".subtabs[data-group]").forEach((bar) => {
@@ -502,7 +610,7 @@
   function switchTab(tab) {
     if (typeof window._closeSearchSelect === "function") window._closeSearchSelect();
     activeTab = tab;
-    stopPollers();
+    Pollers.pruneInactive();
     document.querySelectorAll("#sideNav .nav-item").forEach((b) => {
       const isAct = b.dataset.tab === tab;
       b.classList.toggle("active", isAct);
@@ -553,40 +661,59 @@
   });
   document.querySelectorAll("[data-sheet-tab]").forEach((b) => b.addEventListener("click", () => switchTab(b.dataset.sheetTab)));
 
-  // ==================== Rollback Banners (Network 90s + Firewall 60s) ====================
-  function updateRollbackBanner(rb) {
-    if (rollbackTimer) { clearInterval(rollbackTimer); rollbackTimer = null; }
-    if (!rb || !rb.pending || rb.remaining_sec <= 0) {
-      $("rollbackBanner").classList.add("hidden");
-      return;
+  // ==================== Rollback Banners (Network 90s + Firewall 60s, wall-clock aligned) ====================
+  function createRollbackCountdown(bannerId, textId, i18nKey) {
+    let deadlineMs = 0;
+    let timerId = null;
+
+    function pause() {
+      if (timerId) { clearTimeout(timerId); timerId = null; }
     }
-    let rem = rb.remaining_sec;
-    const render = () => { $("rollbackText").textContent = t("rollback_banner").replace("{sec}", String(rem)); };
-    $("rollbackBanner").classList.remove("hidden");
-    render();
-    rollbackTimer = setInterval(() => {
-      rem -= 1;
-      if (rem <= 0) { clearInterval(rollbackTimer); $("rollbackBanner").classList.add("hidden"); }
-      else render();
-    }, 1000);
+
+    function stop() {
+      pause();
+      deadlineMs = 0;
+      const el = $(bannerId);
+      if (el) el.classList.add("hidden");
+    }
+
+    function tick() {
+      pause();
+      if (!deadlineMs) return;
+      const remMs = deadlineMs - Date.now();
+      const remSec = Math.ceil(remMs / 1000);
+      if (remSec <= 0) {
+        stop();
+        return;
+      }
+      const bannerEl = $(bannerId), textEl = $(textId);
+      if (bannerEl) bannerEl.classList.remove("hidden");
+      if (textEl) textEl.textContent = t(i18nKey).replace("{sec}", String(remSec));
+      if (!document.hidden) {
+        const nextDelay = Math.max(150, Math.min(1000, remMs - (remSec - 1) * 1000 + 25));
+        timerId = setTimeout(tick, nextDelay);
+      }
+    }
+
+    function update(rb) {
+      if (!rb || !rb.pending || rb.remaining_sec <= 0) {
+        stop();
+        return;
+      }
+      deadlineMs = Date.now() + Number(rb.remaining_sec) * 1000;
+      tick();
+    }
+
+    return { update, sync: tick, pause, stop };
   }
 
-  function updateFwRollbackBanner(rb) {
-    if (fwRollbackTimer) { clearInterval(fwRollbackTimer); fwRollbackTimer = null; }
-    if (!rb || !rb.pending || rb.remaining_sec <= 0) {
-      $("fwRollbackBanner").classList.add("hidden");
-      return;
-    }
-    let rem = rb.remaining_sec;
-    const render = () => { $("fwRollbackText").textContent = t("fw_rollback_banner").replace("{sec}", String(rem)); };
-    $("fwRollbackBanner").classList.remove("hidden");
-    render();
-    fwRollbackTimer = setInterval(() => {
-      rem -= 1;
-      if (rem <= 0) { clearInterval(fwRollbackTimer); $("fwRollbackBanner").classList.add("hidden"); }
-      else render();
-    }, 1000);
-  }
+  const netRollbackCd = createRollbackCountdown("rollbackBanner", "rollbackText", "rollback_banner");
+  const fwRollbackCd = createRollbackCountdown("fwRollbackBanner", "fwRollbackText", "fw_rollback_banner");
+  function updateRollbackBanner(rb) { netRollbackCd.update(rb); }
+  function updateFwRollbackBanner(rb) { fwRollbackCd.update(rb); }
+  function pauseRollbackCountdowns() { netRollbackCd.pause(); fwRollbackCd.pause(); }
+  function syncRollbackCountdowns() { netRollbackCd.sync(); fwRollbackCd.sync(); }
+  function stopRollbackCountdowns() { netRollbackCd.stop(); fwRollbackCd.stop(); }
 
   $("btnConfirmNet").addEventListener("click", async () => {
     try {
@@ -686,6 +813,7 @@
 
   function renderOverview(st) {
     appStatus = st;
+    renderProtocolBadge();
     $("sideHost").textContent = st.hostname || "debian-kvm";
     $("loginHostBadge").textContent = st.hostname || "debian-kvm";
     $("fbHost").value = st.hostname || "debian-kvm";
@@ -786,6 +914,8 @@
     try {
       const auth = await api("/api/auth/state");
       appStatus = auth.status;
+      appVersion = String((auth.status && auth.status.version) || "").replace(/^v/i, "");
+      applyVersionChrome();
       if (!auth.initialized) {
         renderOverview(auth.status);
         showShell("firstboot");
@@ -1033,12 +1163,13 @@
         });
       } catch (e) {
         if (e && e.status === 409 && e.data && e.data.degraded_guard) {
-          const okForce = confirm(
-            L(
-              `${e.message}\n\n确认强制保存？（旧黄金配置将自动归档至 U 盘 /v2/history/ 以便随时回滚）`,
-              `${e.message}\n\nForce save now? (The existing golden config will be archived to USB /v2/history/ first.)`
-            )
-          );
+          const okForce = await confirmAction({
+            message: {
+              zh: `${e.message}\n\n确认强制保存？（旧黄金配置将自动归档至 U 盘 /v2/history/ 以便随时回滚）`,
+              en: `${e.message}\n\nForce save now? (The existing golden config will be archived to USB /v2/history/ first.)`,
+            },
+            confirmText: { zh: "确认强制保存", en: "Force save" },
+          });
           if (!okForce) return;
           res = await api("/api/save-config", {
             method: "POST",
@@ -1061,7 +1192,7 @@
   if ($("btnGoNetFromTopo")) $("btnGoNetFromTopo").addEventListener("click", () => { activeSub.netsec = "net-ifaces"; switchTab("netsec"); });
 
   // ==================== 2A. UNIFIED INTERFACES TABLE + MODAL OVERLAYS ====================
-  const ALL_MODAL_IDS = ["drawerBridge", "drawerVlan", "drawerPhys", "drawerWg", "modalNicEthtool", "drawerFwRule", "modalFwTable", "modalFwSet", "modalFwSubchain", "modalFwVmap", "modalFwDiff", "modalFwRecipes", "modalFwTrace", "modalFwRouting", "modalFwDeleteTable", "modalGwJsonPreview", "modalProxyBin", "modalGwSub", "modalGwGroup", "modalSbOutbound", "modalSbImport", "modalGwBatchDel", "modalSbRoute", "modalMrNode", "modalMrRoute", "modalSbRuleSet", "modalBirdRosScript", "modalExportBackup", "modalFactoryReset", "vmNicMgrCard", "vmXmlCard", "modalVmAddNic", "modalVmPickPci"];
+  const ALL_MODAL_IDS = ["drawerBridge", "drawerVlan", "drawerPhys", "drawerWg", "modalNicEthtool", "drawerFwRule", "modalFwTable", "modalFwSet", "modalFwSubchain", "modalFwVmap", "modalFwDiff", "modalFwRecipes", "modalFwTrace", "modalFwRouting", "modalFwDeleteTable", "modalGwJsonPreview", "modalProxyBin", "modalGwSub", "modalGwGroup", "modalSbOutbound", "modalSbImport", "modalGwBatchDel", "modalSbRoute", "modalMrNode", "modalMrRoute", "modalSbRuleSet", "modalBirdRosScript", "modalExportBackup", "modalFactoryReset", "vmNicMgrCard", "vmXmlCard", "modalVmAddNic", "modalVmPickPci", "modalConfirm"];
   const _FOCUSABLE_SEL = 'button:not([disabled]):not(.hidden), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   let activeModalId = "";
   let lastFocusedBeforeModal = null;
@@ -1086,6 +1217,115 @@
     }
   };
   window._closeNetDrawers = window._closeAllModals;
+
+  // ---- Unified confirmation dialog (replaces native confirm(): themeable, i18n-ready, Promise-based) ----
+  let _confirmResolver = null;
+  let _confirmMode = "confirm";
+  const _origCloseAllModals = window._closeAllModals;
+  window._closeAllModals = function () {
+    const cEl = $("modalConfirm");
+    if (cEl && !cEl.classList.contains("hidden") && _confirmResolver) {
+      const r = _confirmResolver;
+      const mode = _confirmMode;
+      _confirmResolver = null;
+      r(mode === "prompt" ? null : false);
+    }
+    return _origCloseAllModals.apply(this, arguments);
+  };
+  window._closeNetDrawers = window._closeAllModals;
+
+  function _pickConfirmTxt(v) {
+    if (v && typeof v === "object") return v[lang] || v.en || v.zh || "";
+    return String(v == null ? "" : v);
+  }
+
+  /**
+   * confirmAction({ title?, message, confirmText?, cancelText?, danger?=true, requireTyped?:{label,value} })
+   * -> Promise<boolean>. message/title/confirmText accept plain strings or {zh, en} objects.
+   * danger=true renders the destructive red style; requireTyped demands typing `value` before confirm enables.
+   * Resolves false on Cancel / Escape / backdrop click / modal teardown.
+   */
+  function confirmAction(opts) {
+    opts = opts || {};
+    return new Promise((resolve) => {
+      _confirmMode = "confirm";
+      if (_confirmResolver) { const prev = _confirmResolver; _confirmResolver = null; prev(false); }
+      const titleEl = $("modalConfirmTitle"), msgEl = $("modalConfirmMsg");
+      const okBtn = $("btnConfirmOk"), cancelBtn = $("btnConfirmCancel");
+      if (!titleEl || !msgEl || !okBtn || !cancelBtn) { resolve(false); return; }
+      titleEl.textContent = _pickConfirmTxt(opts.title) || t("confirm_title");
+      msgEl.textContent = _pickConfirmTxt(opts.message);
+      okBtn.textContent = _pickConfirmTxt(opts.confirmText) || t("btn_confirm");
+      cancelBtn.textContent = _pickConfirmTxt(opts.cancelText) || t("btn_cancel");
+      okBtn.className = "btn btn-sm " + (opts.danger === false ? "btn-primary" : "btn-danger");
+      cancelBtn.className = "btn btn-sm btn-secondary";
+      const typedWrap = $("modalConfirmTypedWrap"), typedLbl = $("modalConfirmTypedLabel"), typedInp = $("modalConfirmTypedInput");
+      const typed = opts.requireTyped ? { label: _pickConfirmTxt(opts.requireTyped.label), value: String(opts.requireTyped.value == null ? "" : opts.requireTyped.value) } : null;
+      if (typed && typedWrap && typedInp) {
+        typedWrap.classList.remove("hidden");
+        if (typedLbl) typedLbl.textContent = typed.label;
+        typedInp.value = "";
+        typedInp.placeholder = "";
+        const sync = () => { okBtn.disabled = typedInp.value.trim() !== typed.value; };
+        typedInp.oninput = sync;
+        typedInp.onkeydown = (e) => { if (e.key === "Enter" && !okBtn.disabled) { e.preventDefault(); okBtn.click(); } };
+        sync();
+      } else if (typedWrap) {
+        typedWrap.classList.add("hidden");
+        typedInp.value = "";
+        typedInp.placeholder = "";
+        typedInp.oninput = null;
+        typedInp.onkeydown = null;
+        okBtn.disabled = false;
+      }
+      _confirmResolver = resolve;
+      openModal("modalConfirm");
+      const focusEl = (typed && typedInp) || okBtn;
+      requestAnimationFrame(() => { try { focusEl.focus({ preventScroll: true }); } catch (_) {} });
+    });
+  }
+
+  /**
+   * promptAction({ title?, message?, label?, value?, placeholder?, confirmText?, cancelText? })
+   * -> Promise<string|null>. Same themed modal in input mode; resolves null on Cancel / Escape / backdrop.
+   */
+  function promptAction(opts) {
+    opts = opts || {};
+    return new Promise((resolve) => {
+      _confirmMode = "prompt";
+      if (_confirmResolver) { const prev = _confirmResolver; _confirmResolver = null; prev(null); }
+      const titleEl = $("modalConfirmTitle"), msgEl = $("modalConfirmMsg");
+      const okBtn = $("btnConfirmOk"), cancelBtn = $("btnConfirmCancel");
+      const typedWrap = $("modalConfirmTypedWrap"), typedLbl = $("modalConfirmTypedLabel"), typedInp = $("modalConfirmTypedInput");
+      if (!titleEl || !msgEl || !okBtn || !cancelBtn || !typedWrap || !typedInp) { resolve(null); return; }
+      titleEl.textContent = _pickConfirmTxt(opts.title) || t("confirm_title");
+      msgEl.textContent = _pickConfirmTxt(opts.message);
+      okBtn.textContent = _pickConfirmTxt(opts.confirmText) || t("btn_confirm");
+      cancelBtn.textContent = _pickConfirmTxt(opts.cancelText) || t("btn_cancel");
+      okBtn.className = "btn btn-sm btn-primary";
+      cancelBtn.className = "btn btn-sm btn-secondary";
+      okBtn.disabled = false;
+      typedWrap.classList.remove("hidden");
+      if (typedLbl) typedLbl.textContent = _pickConfirmTxt(opts.label);
+      typedInp.value = String(opts.value == null ? "" : opts.value);
+      typedInp.placeholder = _pickConfirmTxt(opts.placeholder);
+      typedInp.oninput = null;
+      typedInp.onkeydown = (e) => { if (e.key === "Enter") { e.preventDefault(); okBtn.click(); } };
+      _confirmResolver = resolve;
+      openModal("modalConfirm");
+      requestAnimationFrame(() => { try { typedInp.focus({ preventScroll: true }); typedInp.select(); } catch (_) {} });
+    });
+  }
+  $("btnConfirmOk").addEventListener("click", () => {
+    const r = _confirmResolver;
+    _confirmResolver = null;
+    const mode = _confirmMode;
+    const typedVal = $("modalConfirmTypedInput") ? $("modalConfirmTypedInput").value : "";
+    window._closeAllModals();
+    if (!r) return;
+    r(mode === "prompt" ? typedVal : true);
+  });
+  $("btnConfirmCancel").addEventListener("click", () => { window._closeAllModals(); });
   function openModal(id) {
     const prevFocus = document.activeElement;
     window._closeAllModals();
@@ -1371,7 +1611,10 @@
     finally { btn.disabled = false; }
   });
   window._delBridgeLive = async (name) => {
-    if (!confirm(`Delete bridge '${name}'? Member NICs will revert to host-direct DHCP.`)) return;
+    if (!(await confirmAction({
+      message: { zh: `删除网桥「${name}」？其成员网卡将回退为宿主机直连 DHCP。`, en: `Delete bridge '${name}'? Member NICs will revert to host-direct DHCP.` },
+      confirmText: { zh: "删除", en: "Delete" },
+    }))) return;
     hideAlert("netMsg");
     try {
       const res = await api("/api/network/bridge-delete", {
@@ -1459,7 +1702,10 @@
     } catch (e) { showAlert("netMsg", "err", e.message); }
   });
   window._delVlanLive = async (vname) => {
-    if (!confirm(`Delete VLAN interface '${vname}'?`)) return;
+    if (!(await confirmAction({
+      message: { zh: `删除 VLAN 接口「${vname}」？`, en: `Delete VLAN interface '${vname}'?` },
+      confirmText: { zh: "删除", en: "Delete" },
+    }))) return;
     hideAlert("netMsg");
     try {
       const res = await api("/api/network/vlan-delete", {
@@ -1522,7 +1768,12 @@
 
   // --- Presets ---
   $("btnPresetDualMacvtap").addEventListener("click", async () => {
-    if (!confirm("Apply Dual-NIC Side-Router preset (1st NIC -> macvtap-wan, 2nd NIC -> br-lan DHCP, + internal br-transit 10.254.0.2/30)?")) return;
+    if (!(await confirmAction({
+      title: { zh: "应用双网卡旁路由预设", en: "Apply Dual-NIC Side-Router preset" },
+      message: { zh: "第一块网卡 -> macvtap-wan，第二块网卡 -> br-lan DHCP，并创建内部 br-transit 10.254.0.2/30？", en: "Apply preset (1st NIC -> macvtap-wan, 2nd NIC -> br-lan DHCP, + internal br-transit 10.254.0.2/30)?" },
+      confirmText: { zh: "应用", en: "Apply" },
+      danger: false,
+    }))) return;
     hideAlert("netMsg");
     const phys = (netState.interfaces || []).filter((i) => i.kind === "physical");
     const payload = {
@@ -1638,9 +1889,19 @@
       loadNetwork();
     } catch (e) { showAlert("netMsg", "err", e.message); }
   };
-  window._wgDel = (name) => { if (confirm(`Delete WireGuard interface ${name}?`)) window._wgAct(name, "delete"); };
+  window._wgDel = async (name) => {
+    if (await confirmAction({
+      message: { zh: `删除 WireGuard 接口「${name}」？`, en: `Delete WireGuard interface ${name}?` },
+      confirmText: { zh: "删除", en: "Delete" },
+    })) window._wgAct(name, "delete");
+  };
   window._wgClientConf = async (iface, idx) => {
-    const ep = prompt("Endpoint IP or DDNS domain (without port):", (appStatus && appStatus.ips && appStatus.ips[0]) || "");
+    const ep = await promptAction({
+      title: { zh: "生成 WireGuard 客户端配置", en: "Generate WireGuard Client Config" },
+      label: { zh: "Endpoint IP 或 DDNS 域名（不含端口）：", en: "Endpoint IP or DDNS domain (without port):" },
+      value: (appStatus && appStatus.ips && appStatus.ips[0]) || "",
+      confirmText: { zh: "生成并下载", en: "Generate & download" },
+    });
     if (ep === null) return;
     try {
       const r = await api("/api/wg/client-conf", {
@@ -2465,8 +2726,13 @@
     renderProWorkbench();
     showAlert("fwMsg", "warn", `Custom table '${fam} ${name}' created in draft — click Diff Preview or Apply.`);
   });
-  window._delCustomTable = (tkey) => {
-    if (!confirm(`Delete custom table '${tkey}' and all its chains/sets/rules?`)) return;
+  window._delCustomTable = async (tkey) => {
+    if (!(await confirmAction({
+      title: { zh: "删除自定义 nftables 表", en: "Delete custom nftables table" },
+      message: { zh: `将删除自定义表「${tkey}」及其全部链/集合/规则，此操作不可撤销。`, en: `Delete custom table '${tkey}' and all its chains/sets/rules? This cannot be undone.` },
+      confirmText: { zh: "删除", en: "Delete" },
+      requireTyped: { label: { zh: `请输入表名 ${tkey} 以确认：`, en: `Type ${tkey} to confirm:` }, value: tkey },
+    }))) return;
     fwState.config.custom_tables = (fwState.config.custom_tables || []).filter((t) => `${t.family}:${t.name}` !== tkey);
     selectedNftTableKey = "inet:appliance_fw";
     selectedNftChain = "input";
@@ -2538,8 +2804,11 @@
     renderProWorkbench();
     showAlert("fwMsg", "warn", `Sub-chain '${name}' added to draft — click Diff Preview or Apply.`);
   });
-  window._delChain = (tkey, name) => {
-    if (!confirm(`Delete chain '${name}' from '${tkey}'?`)) return;
+  window._delChain = async (tkey, name) => {
+    if (!(await confirmAction({
+      message: { zh: `从表「${tkey}」中删除链「${name}」？`, en: `Delete chain '${name}' from '${tkey}'?` },
+      confirmText: { zh: "删除", en: "Delete" },
+    }))) return;
     const draftCT = findDraftCustomTable(tkey);
     if (draftCT) {
       draftCT.chains = (draftCT.chains || []).filter((c) => c.name !== name);
@@ -5074,12 +5343,12 @@
   }
 
   function startGwTelemetryPoller() {
-    if (gwTelTimer) clearInterval(gwTelTimer);
-    pollGwTelemetry();
-    gwTelTimer = setInterval(() => {
-      if (activeTab === "gateway" && activeSub.gateway === "gw-proxy") pollGwTelemetry();
-      else if (gwTelTimer) { clearInterval(gwTelTimer); gwTelTimer = null; }
-    }, 5000);
+    Pollers.start("gwTel", {
+      fn: pollGwTelemetry,
+      intervalMs: 5000,
+      immediate: true,
+      isActive: () => activeTab === "gateway" && activeSub.gateway === "gw-proxy",
+    });
   }
   if ($("btnGwRefreshTel")) $("btnGwRefreshTel").addEventListener("click", pollGwTelemetry);
   if ($("btnMrRefreshTel")) $("btnMrRefreshTel").addEventListener("click", pollGwTelemetry);
@@ -5365,7 +5634,10 @@
     finally { if (btnEl) btnEl.disabled = false; }
   };
   window._delGwSub = async (sid) => {
-    if (!confirm(L("确认删除此订阅源及其导入的所有节点？", "Delete this subscription and all its nodes?"))) return;
+    if (!(await confirmAction({
+      message: { zh: "确认删除此订阅源及其导入的所有节点？", en: "Delete this subscription and all its nodes?" },
+      confirmText: { zh: "删除", en: "Delete" },
+    }))) return;
     hideAlert("gwProxyMsg");
     try {
       await flushDirtyGwProfileBeforeSubOp();
@@ -5681,7 +5953,7 @@
       if (!gwProfile) gwProfile = ensureGwProfile({});
       let extra = {};
       const exRaw = $("sbOutExtra").value.trim();
-      if (exRaw) { try { extra = JSON.parse(exRaw); } catch (e) { return alert("Extra JSON error: " + e.message); } }
+      if (exRaw) { try { extra = JSON.parse(exRaw); } catch (e) { return showToast("err", "Extra JSON error: " + e.message); } }
       const tp = $("sbOutType").value;
       const prev = gwEditOutIdx >= 0 ? gwProfile.nodes[gwEditOutIdx] : null;
       const isUnderlay = tp === "shadowtls";
@@ -6947,7 +7219,10 @@
   if ($("btnUninstallBin")) {
     $("btnUninstallBin").addEventListener("click", async () => {
       const eng = activeBinModalEngine();
-      if (!confirm(L(`确认停止并卸载 ${eng} 二进制（同时清理 U 盘 /v2/bin/${eng}）？`, `Stop and uninstall ${eng} binary (and remove USB /v2/bin/${eng})?`))) return;
+      if (!(await confirmAction({
+        message: { zh: `确认停止并卸载 ${eng} 二进制（同时清理 U 盘 /v2/bin/${eng}）？`, en: `Stop and uninstall ${eng} binary (and remove USB /v2/bin/${eng})?` },
+        confirmText: { zh: "卸载", en: "Uninstall" },
+      }))) return;
       hideAlert("binModalMsg");
       try {
         const r = await api("/api/proxy/uninstall", {
@@ -7220,11 +7495,12 @@
   }
 
   function startSsSharePoller() {
-    if (ssShareTimer) clearInterval(ssShareTimer);
-    ssShareTimer = setInterval(() => {
-      if (activeTab === "gateway" && activeSub.gateway === "gw-ss") loadSsShare(true);
-      else if (ssShareTimer) { clearInterval(ssShareTimer); ssShareTimer = null; }
-    }, 5000);
+    Pollers.start("ssShare", {
+      fn: () => loadSsShare(true),
+      intervalMs: 5000,
+      immediate: false,
+      isActive: () => activeTab === "gateway" && activeSub.gateway === "gw-ss",
+    });
   }
 
   if ($("btnRefreshSsShare")) $("btnRefreshSsShare").addEventListener("click", () => loadSsShare(true));
@@ -7310,7 +7586,10 @@
     });
   }
   window._banSsClient = async (ip) => {
-    if (!confirm(L(`确认将 ${ip} 加入黑名单并立即断开连接？`, `Blacklist ${ip} and disconnect immediately?`))) return;
+    if (!(await confirmAction({
+      message: { zh: `确认将 ${ip} 加入黑名单并立即断开连接？`, en: `Blacklist ${ip} and disconnect immediately?` },
+      confirmText: { zh: "拉黑", en: "Blacklist" },
+    }))) return;
     hideAlert("ssShareMsg");
     try {
       const r = await api("/api/proxy/ss-share/blacklist", {
@@ -7553,17 +7832,15 @@
   let vmNicDraftTouched = false;
 
   function startVmStatsPoller() {
-    if (vmStatsTimer) clearInterval(vmStatsTimer);
     prevVmStatsSample = null;
-    pollVmStats().then(() => {
-      setTimeout(() => {
-        if (activeTab === "vms" && activeSub.vms === "vm-list") pollVmStats();
-      }, 1000);
+    Pollers.start("vmStats", {
+      fn: pollVmStats,
+      intervalMs: 3000,
+      initialDelayMs: 1000,
+      immediate: true,
+      isActive: () => activeTab === "vms" && activeSub.vms === "vm-list",
+      onResume: () => { prevVmStatsSample = null; },
     });
-    vmStatsTimer = setInterval(() => {
-      if (activeTab === "vms" && activeSub.vms === "vm-list") pollVmStats();
-      else if (vmStatsTimer) { clearInterval(vmStatsTimer); vmStatsTimer = null; }
-    }, 3000);
   }
 
   function applyVmLoadDom(vmName, totalMemMb) {
@@ -8077,11 +8354,12 @@
   let lastShownVmCommitErr = "";
 
   function startVmCommitPoller() {
-    if (vmCommitTimer) clearInterval(vmCommitTimer);
-    vmCommitTimer = setInterval(() => {
-      if (activeTab === "vms" && activeSub.vms === "vm-list") loadVms(true);
-      else if (vmCommitTimer) { clearInterval(vmCommitTimer); vmCommitTimer = null; }
-    }, 2000);
+    Pollers.start("vmCommit", {
+      fn: () => loadVms(true),
+      intervalMs: 2000,
+      immediate: false,
+      isActive: () => activeTab === "vms" && activeSub.vms === "vm-list",
+    });
   }
 
   function reconcileVmCommitStatus(cs) {
@@ -8089,10 +8367,10 @@
     if (cs.running) {
       vmCommitTracking = true;
       showAlert("vmListMsg", "warn", `⏳ ${cs.message || L("正在将虚拟机内存镜像提交至 U 盘...", "Committing VM disk to USB...")}`);
-      if (!vmCommitTimer && activeTab === "vms" && activeSub.vms === "vm-list") startVmCommitPoller();
+      if (!Pollers.isRunning("vmCommit") && activeTab === "vms" && activeSub.vms === "vm-list") startVmCommitPoller();
       return;
     }
-    if (vmCommitTimer) { clearInterval(vmCommitTimer); vmCommitTimer = null; }
+    Pollers.stop("vmCommit");
     if (vmCommitTracking) {
       vmCommitTracking = false;
       if (cs.state === "error") {
@@ -8183,7 +8461,10 @@
     openModal("vmNicMgrCard");
   };
   window._vmDetachNic = async (name, type, mac) => {
-    if (!confirm(`Detach ${type} NIC (${mac}) from '${name}'?`)) return;
+    if (!(await confirmAction({
+      message: { zh: `从「${name}」卸除 ${type} 网卡（${mac}）？`, en: `Detach ${type} NIC (${mac}) from '${name}'?` },
+      confirmText: { zh: "卸除", en: "Detach" },
+    }))) return;
     hideAlert("vmNicMgrMsg");
     try {
       const r = await api("/api/vms/nic-detach", {
@@ -8225,7 +8506,11 @@
     } catch (e) { showAlert("vmListMsg", "err", e.message); }
   };
   window._vmCommit = async (name) => {
-    if (!confirm(L(`优雅关机「${name}」，将其 /run/vm 内存磁盘提交写入 U 盘 /v2/images/（更新 .sha256）并自动重启？`, `Gracefully stop '${name}', commit its /run/vm disk to USB /v2/images/ (updating .sha256), and restart it?`))) return;
+    if (!(await confirmAction({
+      message: { zh: `优雅关机「${name}」，将其 /run/vm 内存磁盘提交写入 U 盘 /v2/images/（更新 .sha256）并自动重启？`, en: `Gracefully stop '${name}', commit its /run/vm disk to USB /v2/images/ (updating .sha256), and restart it?` },
+      confirmText: { zh: "提交并重启", en: "Commit & restart" },
+      danger: false,
+    }))) return;
     hideAlert("vmListMsg");
     try {
       const r = await api("/api/vms/commit", {
@@ -8238,7 +8523,14 @@
       setTimeout(() => { if (activeTab === "vms" && activeSub.vms === "vm-list") loadVms(true); }, 600);
     } catch (e) { showAlert("vmListMsg", "err", e.message); }
   };
-  window._vmDel = (name) => { if (confirm(L(`确认删除虚拟机「${name}」？（仅移除定义，不删除 /run/vm 镜像文件）`, `Delete VM '${name}'?`))) window._vmAct(name, "delete"); };
+  window._vmDel = async (name) => {
+    if (await confirmAction({
+      title: { zh: "删除虚拟机", en: "Delete VM" },
+      message: { zh: `确认删除虚拟机「${name}」？（仅移除定义，不删除 /run/vm 镜像文件）`, en: `Delete VM '${name}'? (Removes the definition only; /run/vm image files are kept.)` },
+      confirmText: { zh: "删除", en: "Delete" },
+      requireTyped: { label: { zh: `请输入虚拟机名 ${name} 以确认：`, en: `Type ${name} to confirm:` }, value: name },
+    })) window._vmAct(name, "delete");
+  };
   window._editVmXml = async (name) => {
     hideAlert("vmXmlMsg");
     try {
@@ -8435,12 +8727,17 @@
   ["logUnit", "logPriority", "logLines"].forEach((id) => $(id).addEventListener("change", loadLogs));
   $("logQuery").addEventListener("keydown", (e) => { if (e.key === "Enter") loadLogs(); });
   $("btnRefreshLogs").addEventListener("click", loadLogs);
+  function startLogPoller(immediate = true) {
+    Pollers.start("logs", {
+      fn: loadLogs,
+      intervalMs: 3000,
+      immediate,
+      isActive: () => activeTab === "console" && activeSub.console === "con-logs" && Boolean($("logLiveTail") && $("logLiveTail").checked),
+    });
+  }
   $("logLiveTail").addEventListener("change", () => {
-    if (logTimer) { clearInterval(logTimer); logTimer = null; }
-    if ($("logLiveTail").checked) {
-      loadLogs();
-      logTimer = setInterval(() => { if (activeTab === "console" && activeSub.console === "con-logs") loadLogs(); }, 3000);
-    }
+    if ($("logLiveTail").checked) startLogPoller(true);
+    else Pollers.stop("logs");
   });
 
   // ==================== 6. BACKUP, IMAGES, SSH & MAINTENANCE ====================
@@ -8468,7 +8765,10 @@
   if ($("btnRefreshUsbHist")) $("btnRefreshUsbHist").addEventListener("click", loadUsbHistory);
 
   window._rollbackUsbHistory = async (filename) => {
-    if (!confirm(L(`确认将 U 盘 /v2/state.tar.gz 回滚到历史快照「${filename}」？`, `Roll back USB /v2/state.tar.gz to snapshot "${filename}"?`))) return;
+    if (!(await confirmAction({
+      message: { zh: `确认将 U 盘 /v2/state.tar.gz 回滚到历史快照「${filename}」？`, en: `Roll back USB /v2/state.tar.gz to snapshot "${filename}"?` },
+      confirmText: { zh: "回滚", en: "Roll back" },
+    }))) return;
     hideAlert("usbHistMsg");
     try {
       const r = await api("/api/backup/history/rollback", {
@@ -8478,7 +8778,12 @@
       });
       showAlert("usbHistMsg", "ok", r.message);
       loadUsbHistory();
-      if (confirm(L("历史快照已写入 U 盘！是否立即重启以生效？", "Snapshot staged to USB! Reboot now to activate?"))) {
+      if (await confirmAction({
+        title: { zh: "重启以生效", en: "Reboot to activate" },
+        message: { zh: "历史快照已写入 U 盘！是否立即重启以生效？", en: "Snapshot staged to USB! Reboot now to activate?" },
+        confirmText: { zh: "立即重启", en: "Reboot now" },
+        danger: false,
+      })) {
         await api("/api/system/reboot", { method: "POST" });
       }
     } catch (e) { showAlert("usbHistMsg", "err", e.message); }
@@ -8592,7 +8897,7 @@
 
   let fbAutoRebootTimer = null;
   function clearFbAutoReboot() {
-    if (fbAutoRebootTimer) { clearInterval(fbAutoRebootTimer); fbAutoRebootTimer = null; }
+    if (fbAutoRebootTimer) { clearTimeout(fbAutoRebootTimer); fbAutoRebootTimer = null; }
   }
   async function triggerPostRestoreReboot(msgId) {
     clearFbAutoReboot();
@@ -8704,25 +9009,23 @@
         if (isPreInit) {
           if ($("btnFirstBoot")) $("btnFirstBoot").disabled = true;
           if ($("fbRestoreRebootBar")) $("fbRestoreRebootBar").classList.remove("hidden");
-          let secs = 4;
-          const renderCd = () => {
+          const deadlineMs = Date.now() + 4000;
+          const tickCd = () => {
+            const secs = Math.max(0, Math.ceil((deadlineMs - Date.now()) / 1000));
+            if (secs <= 0) {
+              triggerPostRestoreReboot(msgId);
+              return;
+            }
             showAlert(
               msgId,
               "ok",
               L(`已导入 ${d.file_count} 项配置${imgTxt}至持久化分区，将自动跳过密码设置并在 ${secs} 秒后重启以载入备份配置…`,
                 `Imported ${d.file_count} config file(s)${imgTxt}. Skipping password setup — rebooting in ${secs}s to activate restored backup...`)
             );
+            fbAutoRebootTimer = setTimeout(tickCd, 500);
           };
-          renderCd();
           clearFbAutoReboot();
-          fbAutoRebootTimer = setInterval(() => {
-            secs -= 1;
-            if (secs <= 0) {
-              triggerPostRestoreReboot(msgId);
-            } else {
-              renderCd();
-            }
-          }, 1000);
+          tickCd();
         } else {
           showAlert(
             msgId,
@@ -8730,7 +9033,12 @@
             L(`已校验并写入 ${d.file_count} 项配置${imgTxt}至持久化分区。`,
               `Validated & staged ${d.file_count} config file(s)${imgTxt} to persistence.`)
           );
-          if (confirm(L("备份包已恢复到持久化分区！是否立即重启以完整载入配置？", "Backup imported to persistence! Reboot now to activate?"))) {
+          if (await confirmAction({
+            title: { zh: "重启以载入配置", en: "Reboot to load config" },
+            message: { zh: "备份包已恢复到持久化分区！是否立即重启以完整载入配置？", en: "Backup imported to persistence! Reboot now to activate?" },
+            confirmText: { zh: "立即重启", en: "Reboot now" },
+            danger: false,
+          })) {
             await api("/api/system/reboot", { method: "POST" });
           }
         }
@@ -8927,7 +9235,10 @@
   }
 
   window._restoreRemoteBackup = async (filename) => {
-    if (!confirm(L(`确认下载并恢复远端备份「${filename}」到 U 盘 /v2/state.tar.gz？`, `Download and restore remote backup "${filename}" to USB /v2/state.tar.gz?`))) return;
+    if (!(await confirmAction({
+      message: { zh: `确认下载并恢复远端备份「${filename}」到 U 盘 /v2/state.tar.gz？`, en: `Download and restore remote backup "${filename}" to USB /v2/state.tar.gz?` },
+      confirmText: { zh: "恢复", en: "Restore" },
+    }))) return;
     hideAlert("rbMsg");
     try {
       const r = await api("/api/backup/remote/restore", {
@@ -8935,7 +9246,12 @@
         body: JSON.stringify({ filename }),
       });
       showAlert("rbMsg", "ok", `${r.message} (${r.file_count} entries)`);
-      if (confirm(L("配置已恢复到 U 盘！是否立即重启以生效？", "Backup staged to USB! Reboot now to activate?"))) {
+      if (await confirmAction({
+        title: { zh: "重启以生效", en: "Reboot to activate" },
+        message: { zh: "配置已恢复到 U 盘！是否立即重启以生效？", en: "Backup staged to USB! Reboot now to activate?" },
+        confirmText: { zh: "立即重启", en: "Reboot now" },
+        danger: false,
+      })) {
         await api("/api/system/reboot", { method: "POST" });
       }
     } catch (e) { showAlert("rbMsg", "err", e.message); }
@@ -8971,7 +9287,6 @@
     xhr.send(file);
   }
   $("btnImgUpload").addEventListener("click", () => uploadVmImage("imgUploadInput", "imgUploadRename", "imgMsg", "imgProgWrap", "imgProgBar", "imgProgText", loadSystemBackupTab));
-  $("btnFbImgUpload").addEventListener("click", () => uploadVmImage("fbImgFile", null, "fbImgMsg", "fbImgProgWrap", "fbImgProgBar", "fbImgProgText", null));
 
   $("btnChangePw").addEventListener("click", async () => {
     hideAlert("sshMsg");
@@ -9081,7 +9396,10 @@
 
   window._delSshKey = async (fp) => {
     hideAlert("sshKeyMsg");
-    if (!confirm(L(`确认移除指纹为 ${fp} 的 SSH 公钥？`, `Remove SSH public key ${fp}?`))) return;
+    if (!(await confirmAction({
+      message: { zh: `确认移除指纹为 ${fp} 的 SSH 公钥？`, en: `Remove SSH public key ${fp}?` },
+      confirmText: { zh: "移除", en: "Remove" },
+    }))) return;
     try {
       const r = await api("/api/ssh/keys/delete", {
         method: "POST",
@@ -9299,7 +9617,10 @@
 
   if ($("btnUsbPmReboot")) {
     $("btnUsbPmReboot").addEventListener("click", async () => {
-      if (!confirm(L("确认立即重启宿主机以复位 USB 控制器状态？", "Reboot host now to reset USB controller state?"))) return;
+      if (!(await confirmAction({
+        message: { zh: "确认立即重启宿主机以复位 USB 控制器状态？", en: "Reboot host now to reset USB controller state?" },
+        confirmText: { zh: "立即重启", en: "Reboot now" },
+      }))) return;
       try {
         const r = await api("/api/system/reboot", { method: "POST" });
         showAlert("usbPmMsg", "ok", r.message);
@@ -9308,13 +9629,15 @@
   }
 
   $("btnReboot").addEventListener("click", async () => {
-    const warnUnsaved = latestUnsavedDiff && latestUnsavedDiff.has_unsaved
-      ? L(
-          `警告：当前仍有 ${latestUnsavedDiff.count} 项未保存到 U 盘的配置更改，重启后将会丢失！\n\n确定要立即重启宿主机吗？`,
-          `WARNING: You have ${latestUnsavedDiff.count} unsaved change(s) in RAM that will be LOST on reboot!\n\nReboot the host anyway?`
-        )
-      : L("确定要立即重启宿主机吗？", "Reboot the host now?");
-    if (!confirm(warnUnsaved)) return;
+    if (!(await confirmAction({
+      message: latestUnsavedDiff && latestUnsavedDiff.has_unsaved
+        ? {
+            zh: `警告：当前仍有 ${latestUnsavedDiff.count} 项未保存到 U 盘的配置更改，重启后将会丢失！\n\n确定要立即重启宿主机吗？`,
+            en: `WARNING: You have ${latestUnsavedDiff.count} unsaved change(s) in RAM that will be LOST on reboot!\n\nReboot the host anyway?`,
+          }
+        : { zh: "确定要立即重启宿主机吗？", en: "Reboot the host now?" },
+      confirmText: { zh: "立即重启", en: "Reboot now" },
+    }))) return;
     try { const r = await api("/api/system/reboot", { method: "POST" }); showAlert("sysMsg", "ok", r.message); }
     catch (e) { showAlert("sysMsg", "err", e.message); }
   });
@@ -9380,6 +9703,15 @@
     if (!st) return;
     const supported = !!st.ota_supported;
     if ($("otaBootDev")) $("otaBootDev").textContent = st.boot_device || L("传统 ISO 模式", "Legacy ISO");
+    if ($("otaSigBadge")) {
+      const sigEnforced = !!st.signature_enforced;
+      $("otaSigBadge").textContent = sigEnforced ? t("ota_sig_enforced") : t("ota_sig_unsigned");
+      $("otaSigBadge").className = sigEnforced ? "badge ok" : "badge warn";
+    }
+    if ($("otaLayoutBadge")) {
+      const lv = st.layout_version !== undefined && st.layout_version !== null ? st.layout_version : 1;
+      $("otaLayoutBadge").textContent = t("ota_layout_badge").replace("{v}", String(lv));
+    }
     if ($("otaModeBadge")) {
       if (!supported) {
         $("otaModeBadge").textContent = L("不支持 OTA", "ISO Mode");
@@ -9439,7 +9771,7 @@
       if ($("otaProgText")) $("otaProgText").textContent = formatOtaPhaseText(prog, 0);
       startOtaPoller();
     } else {
-      if (otaPollTimer) { clearInterval(otaPollTimer); otaPollTimer = null; }
+      Pollers.stop("ota");
       if (prog.state === "staged") {
         if ($("otaProgWrap")) $("otaProgWrap").classList.add("hidden");
         showAlert("otaInstallMsg", "ok", prog.message || L("新固件已写入备用槽并校验通过，请重启切入新槽位。", "Upgrade staged and verified. Reboot to boot into the new slot."));
@@ -9452,16 +9784,16 @@
   }
 
   function startOtaPoller() {
-    if (otaPollTimer) return;
-    otaPollTimer = setInterval(async () => {
-      if (activeTab !== "system" || activeSub.system !== "sys-ota") {
-        clearInterval(otaPollTimer); otaPollTimer = null; return;
-      }
-      try {
+    if (Pollers.isRunning("ota")) return;
+    Pollers.start("ota", {
+      fn: async () => {
         const st = await api("/api/ota/status");
         renderOtaStatus(st);
-      } catch (_) {}
-    }, 1500);
+      },
+      intervalMs: 1500,
+      immediate: false,
+      isActive: () => activeTab === "system" && activeSub.system === "sys-ota",
+    });
   }
 
   async function loadOtaTab() {
@@ -9489,7 +9821,11 @@
     $("btnOtaSwitch").addEventListener("click", async () => {
       if (!lastOtaStatus || !lastOtaStatus.target_slot) return;
       const tgt = lastOtaStatus.target_slot.toUpperCase();
-      if (!confirm(L(`确认在下次重启时试启动备用槽 Slot ${tgt}？（若异常将自动回滚原槽）`, `Arm Try-Once switch to standby Slot ${tgt} on next reboot?`))) return;
+      if (!(await confirmAction({
+        message: { zh: `确认在下次重启时试启动备用槽 Slot ${tgt}？（若异常将自动回滚原槽）`, en: `Arm Try-Once switch to standby Slot ${tgt} on next reboot?` },
+        confirmText: { zh: "确认切换", en: "Arm switch" },
+        danger: false,
+      }))) return;
       hideAlert("otaActionMsg");
       try {
         const r = await api("/api/ota/switch", {
@@ -9566,15 +9902,20 @@
       }
     }
 
-    const livePoller = setInterval(async () => {
-      try {
-        const r = await api("/api/ota/progress", { timeoutMs: 4000 });
-        if (r && r.progress) lastServerProg = r.progress;
-      } catch (_) {}
-      updateProgressUi();
-    }, 700);
+    Pollers.start("otaUpload", {
+      fn: async () => {
+        try {
+          const r = await api("/api/ota/progress", { timeoutMs: 4000 });
+          if (r && r.progress) lastServerProg = r.progress;
+        } catch (_) {}
+        updateProgressUi();
+      },
+      intervalMs: 700,
+      immediate: false,
+      pauseWhenHidden: true,
+    });
 
-    const stopPoller = () => clearInterval(livePoller);
+    const stopPoller = () => Pollers.stop("otaUpload");
 
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", `/api/ota/upload?filename=${encodeURIComponent(file.name)}`, true);
@@ -9638,6 +9979,11 @@
       } catch (_) {}
       showAlert(msgId, "err", L("上传连接中断，请检查网络后重试。", "Firmware upload interrupted."));
     };
+    xhr.onabort = () => {
+      stopPoller();
+      if (btn) btn.disabled = false;
+      if ($(progWrapId)) $(progWrapId).classList.add("hidden");
+    };
     xhr.send(file);
   }
 
@@ -9681,8 +10027,15 @@
   if ($("btnOtaRebootNow")) {
     $("btnOtaRebootNow").addEventListener("click", async () => {
       if (latestUnsavedDiff && latestUnsavedDiff.has_unsaved) {
-        if (!confirm(L(`当前有 ${latestUnsavedDiff.count} 项未保存到 U 盘的配置更改，仍要立即重启试启动新槽位吗？`, `You have ${latestUnsavedDiff.count} unsaved change(s) in RAM. Reboot into new slot anyway?`))) return;
-      } else if (!confirm(L("确认立即重启并试启动新槽位？", "Reboot now to try the new firmware slot?"))) {
+        if (!(await confirmAction({
+          message: { zh: `当前有 ${latestUnsavedDiff.count} 项未保存到 U 盘的配置更改，仍要立即重启试启动新槽位吗？`, en: `You have ${latestUnsavedDiff.count} unsaved change(s) in RAM. Reboot into new slot anyway?` },
+          confirmText: { zh: "仍要重启", en: "Reboot anyway" },
+        }))) return;
+      } else if (!(await confirmAction({
+        message: { zh: "确认立即重启并试启动新槽位？", en: "Reboot now to try the new firmware slot?" },
+        confirmText: { zh: "立即重启", en: "Reboot now" },
+        danger: false,
+      }))) {
         return;
       }
       try {
@@ -9929,7 +10282,10 @@
       if (!proto && !src && !dport && !mark) {
         return showAlert("diagMsg", "warn", L("请先填写至少一项筛选条件（协议、IP、端口或 Mark）。", "Specify at least one filter (proto, IP, port, or mark) first."));
       }
-      if (!confirm(L("确认踢除匹配当前筛选条件的 Conntrack 连接流？", "Delete conntrack flows matching the current filter?"))) return;
+      if (!(await confirmAction({
+        message: { zh: "确认踢除匹配当前筛选条件的 Conntrack 连接流？", en: "Delete conntrack flows matching the current filter?" },
+        confirmText: { zh: "踢除", en: "Delete" },
+      }))) return;
       try {
         const res = await api("/api/net/conntrack/delete", {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -9946,7 +10302,10 @@
   if ($("btnCtFlushAll")) {
     $("btnCtFlushAll").addEventListener("click", async () => {
       hideAlert("diagMsg");
-      if (!confirm(L("清空全表会中断当前所有 NAT / 透明代理活跃连接（含正在进行的 SSH），确认继续？", "Flushing the entire conntrack table drops all active NAT / proxy sessions. Continue?"))) return;
+      if (!(await confirmAction({
+        message: { zh: "清空全表会中断当前所有 NAT / 透明代理活跃连接（含正在进行的 SSH），确认继续？", en: "Flushing the entire conntrack table drops all active NAT / proxy sessions. Continue?" },
+        confirmText: { zh: "清空全表", en: "Flush all" },
+      }))) return;
       try {
         const res = await api("/api/net/conntrack/delete", {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -10114,7 +10473,10 @@
       hideAlert("diagMsg");
       const dev = ($("neighFlushDev") && $("neighFlushDev").value) || "";
       if (!dev) return;
-      if (!confirm(L(`确认清空接口 ${dev} 的全部 ARP/NDP 邻居缓存？`, `Flush all ARP/NDP neighbors on ${dev}?`))) return;
+      if (!(await confirmAction({
+        message: { zh: `确认清空接口 ${dev} 的全部 ARP/NDP 邻居缓存？`, en: `Flush all ARP/NDP neighbors on ${dev}?` },
+        confirmText: { zh: "清空", en: "Flush" },
+      }))) return;
       try {
         const res = await api("/api/net/diag/neighbors/delete", {
           method: "POST", headers: { "Content-Type": "application/json" },

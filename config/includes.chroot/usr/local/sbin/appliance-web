@@ -22,9 +22,11 @@ import glob
 import gzip
 import hashlib
 import hmac
+import http
 import http.client
 import http.cookies
 import http.server
+import io
 import json
 import os
 import re
@@ -48,6 +50,7 @@ LIB_DIR = "/usr/local/lib/appliance-web"
 if LIB_DIR not in sys.path:
     sys.path.insert(0, LIB_DIR)
 
+import appinfo
 import gateway_mgr
 import metrics_logs_mgr
 import net_diag_mgr
@@ -62,7 +65,6 @@ import wg_fw_mgr
 STATIC_DIR = Path("/usr/local/share/appliance-web")
 XTERM_DIR = Path("/usr/share/javascript/xterm")
 INIT_MARKER = Path("/etc/appliance/initialized")
-VERSION_FILE = Path("/etc/appliance/version")
 SSHD_CONF = Path("/etc/ssh/sshd_config.d/10-appliance-init.conf")
 SSH_AUTH_KEYS = Path("/root/.ssh/authorized_keys")
 ALLOWED_SSH_KEY_TYPES = {
@@ -82,6 +84,7 @@ MAX_STATE_UPLOAD_BYTES = 16 * 1024 * 1024  # 16 MiB cap for Tier 1 state.tar.gz 
 MAX_BACKUP_BUNDLE_UPLOAD_BYTES = persistence_mgr.MAX_BACKUP_BUNDLE_UPLOAD_BYTES
 MAX_CONCURRENT_CONNS = 32
 REQUEST_SOCKET_TIMEOUT = 30.0
+HEADER_READ_TIMEOUT = REQUEST_SOCKET_TIMEOUT
 SESSION_TTL_SEC = 4 * 3600
 SESSION_ABS_TTL_SEC = 24 * 3600
 MAX_SESSIONS = 64
@@ -111,14 +114,8 @@ def _preinit_reboot_armed() -> bool:
 
 
 def get_appliance_version() -> str:
-    try:
-        if VERSION_FILE.is_file():
-            raw = VERSION_FILE.read_text(encoding="utf-8").strip().lstrip("vV")
-            if raw:
-                return raw
-    except OSError:
-        pass
-    return "4.7.6"
+    """Single source of truth: /etc/appliance/version (see appinfo.py)."""
+    return appinfo.get_version()
 
 STATIC_MIME = {
     ".html": "text/html; charset=utf-8",
@@ -678,13 +675,19 @@ def update_console_issue(web_port=8080):
             "==============================================================",
             f"  Debian KVM Live Appliance v{ver} ({hostname})",
         ]
+        initialized = INIT_MARKER.exists()
         if ips:
             for ip in ips:
                 tag = " (Fallback)" if ip == "10.254.1.2" else ""
                 lines.append(f"  Web Management : http://{ip}:{web_port}{tag}")
-                lines.append(f"  SSH Login      : ssh root@{ip}")
+                if initialized:
+                    lines.append(f"  SSH Login      : ssh root@{ip}")
+            if not initialized:
+                lines.append("  SSH Login      : disabled until Web/TTY1 setup completes")
         else:
             lines.append(f"  Fallback URL   : http://10.254.1.2:{web_port}")
+            if not initialized:
+                lines.append("  SSH Login      : disabled until Web/TTY1 setup completes")
         lines.append(f"  mDNS URL       : http://{hostname}.local:{web_port}")
         lines.append("==============================================================")
         lines.append("")
@@ -827,8 +830,155 @@ class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPS
 
 
 def make_handler(web_port):
+    class _DeadlineSocketIO(io.RawIOBase):
+        """Wraps unbuffered socket I/O so every underlying recv() enforces a hard monotonic deadline."""
+
+        def __init__(self, raw_io, conn):
+            self._raw = raw_io
+            self._conn = conn
+            self.deadline = None
+            self.bytes_read = 0
+
+        def readable(self):
+            return True
+
+        def readinto(self, b):
+            if self.deadline is not None:
+                rem = self.deadline - time.monotonic()
+                if rem <= 0:
+                    raise socket.timeout("HTTP request header deadline exceeded")
+                if self._conn is not None:
+                    try:
+                        self._conn.settimeout(rem)
+                    except OSError:
+                        pass
+            n = self._raw.readinto(b)
+            if n:
+                self.bytes_read += n
+            return n
+
+        def close(self):
+            try:
+                self._raw.close()
+            finally:
+                super().close()
+
     class WebHandler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
+
+        def setup(self):
+            super().setup()
+            self._deadline_raw = None
+            self._header_deadline = None
+            conn = getattr(self, "connection", None)
+            if conn is not None and hasattr(conn, "makefile"):
+                try:
+                    raw_io = conn.makefile("rb", buffering=0)
+                    old_rfile = self.rfile
+                    self._deadline_raw = _DeadlineSocketIO(raw_io, conn)
+                    buf_sz = self.rbufsize if self.rbufsize > 0 else io.DEFAULT_BUFFER_SIZE
+                    self.rfile = io.BufferedReader(self._deadline_raw, buf_sz)
+                    try:
+                        old_rfile.close()
+                    except Exception:
+                        pass
+                except Exception:
+                    self._deadline_raw = None
+
+        def _clear_header_deadline(self):
+            raw = getattr(self, "_deadline_raw", None)
+            if raw is not None:
+                raw.deadline = None
+            self._header_deadline = None
+            conn = getattr(self, "connection", None)
+            if conn is not None:
+                try:
+                    conn.settimeout(REQUEST_SOCKET_TIMEOUT)
+                except OSError:
+                    pass
+
+        def handle_one_request(self):
+            raw = getattr(self, "_deadline_raw", None)
+            deadline = time.monotonic() + HEADER_READ_TIMEOUT
+            self._header_deadline = deadline
+            if raw is not None:
+                raw.bytes_read = 0
+                raw.deadline = deadline
+            try:
+                self.raw_requestline = self.rfile.readline(65537)
+            except (socket.timeout, TimeoutError) as e:
+                had_partial = bool(raw is not None and raw.bytes_read > 0)
+                self._clear_header_deadline()
+                self.close_connection = True
+                if had_partial:
+                    self.requestline = ""
+                    self.request_version = ""
+                    self.command = ""
+                    try:
+                        self.send_error(408, "Request Header Timeout")
+                    except Exception:
+                        pass
+                else:
+                    self.log_error("Request timed out: %r", e)
+                return
+            if len(self.raw_requestline) > 65536:
+                self._clear_header_deadline()
+                self.requestline = ""
+                self.request_version = ""
+                self.command = ""
+                self.send_error(http.HTTPStatus.REQUEST_URI_TOO_LONG)
+                return
+            if not self.raw_requestline:
+                self._clear_header_deadline()
+                self.close_connection = True
+                return
+            if not self.parse_request():
+                return
+            try:
+                mname = "do_" + self.command
+                if not hasattr(self, mname):
+                    self.send_error(
+                        http.HTTPStatus.NOT_IMPLEMENTED,
+                        "Unsupported method (%r)" % self.command,
+                    )
+                    return
+                method = getattr(self, mname)
+                method()
+                self.wfile.flush()
+            except (socket.timeout, TimeoutError) as e:
+                self.log_error("Request timed out: %r", e)
+                self.close_connection = True
+                return
+
+        def parse_request(self):
+            raw = getattr(self, "_deadline_raw", None)
+            deadline = getattr(self, "_header_deadline", None)
+            if deadline is None:
+                deadline = time.monotonic() + HEADER_READ_TIMEOUT
+            if raw is not None and raw.deadline is None:
+                raw.deadline = deadline
+            try:
+                ok = super().parse_request()
+            except (socket.timeout, TimeoutError):
+                self.close_connection = True
+                try:
+                    self.send_error(408, "Request Header Timeout")
+                except Exception:
+                    pass
+                return False
+            finally:
+                self._clear_header_deadline()
+            if not ok:
+                return False
+            if time.monotonic() > deadline:
+                self.close_connection = True
+                self.send_error(408, "Request Header Timeout")
+                return False
+            if self.headers is not None and len(self.headers) > 100:
+                self.close_connection = True
+                self.send_error(431, "Request Header Fields Too Large")
+                return False
+            return True
 
         def _send_security_headers(self):
             self.send_header("X-Frame-Options", "DENY")
@@ -1184,9 +1334,22 @@ def make_handler(web_port):
             if path == "/api/auth/state":
                 initialized = INIT_MARKER.exists()
                 authed = self._is_authenticated() if initialized else False
-                if initialized and not authed:
+                if not initialized:
+                    persist_dev = persistence_mgr.find_persistence_device()
                     status = {
                         "hostname": socket.gethostname(),
+                        "version": get_appliance_version(),
+                        "initialized": False,
+                        "ips": get_host_ips(),
+                        "web_port": web_port,
+                        "boot_status": persistence_mgr._read_boot_status_state(),
+                        "persistence_device": persist_dev,
+                        "persistence_present": bool(persist_dev),
+                    }
+                elif not authed:
+                    status = {
+                        "hostname": socket.gethostname(),
+                        "version": get_appliance_version(),
                         "initialized": True,
                     }
                 else:

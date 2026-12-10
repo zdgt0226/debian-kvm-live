@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark light">
 <meta name="theme-color" id="metaThemeColor" content="#0a0f17">
-<title>Debian KVM Live Appliance v4.7.6</title>
+<title>Debian KVM Live Appliance</title>
 <link rel="stylesheet" href="/static/app.css">
 <link rel="stylesheet" href="/static/xterm/xterm.css">
 <script>(function(){var t=localStorage.getItem("appliance_theme");if(t==="light"||t==="dark"){document.documentElement.dataset.theme=t;var m=document.getElementById("metaThemeColor");if(m)m.content=t==="light"?"#ffffff":"#0a0f17";}})();</script>
@@ -19,7 +19,7 @@
       <div class="brand-mark">KVM</div>
       <div>
         <div class="brand-name" data-i18n="brand_title">Debian KVM</div>
-        <div class="brand-sub" data-i18n="brand_sub">Appliance Host v4.7.6</div>
+        <div class="brand-sub" data-i18n="brand_sub">Appliance Host</div>
       </div>
     </div>
     <div class="row" style="gap:6px;">
@@ -74,19 +74,6 @@
         <button type="button" class="btn btn-primary btn-sm" id="btnFbRebootNow" data-i18n="fb_reboot_now">Reboot Now</button>
         <button type="button" class="btn btn-secondary btn-sm" id="btnFbRebootCancel" data-i18n="fb_reboot_cancel">Cancel Auto-Reboot</button>
       </div>
-
-      <hr style="border:0; border-top:1px solid var(--border); margin:16px 0;">
-      <h3 style="margin:0 0 6px;" data-i18n="fb_img_title">Upload VM Disk Image (Optional)</h3>
-      <p class="muted" style="margin:0 0 10px;" data-i18n="fb_img_desc"></p>
-      <div class="row">
-        <input type="file" id="fbImgFile" accept=".img,.qcow2,.raw" style="flex:1; min-width:200px;">
-        <button type="button" class="btn btn-secondary btn-full-xs" id="btnFbImgUpload" data-i18n="sys_img_upload_btn">Upload Image to USB</button>
-      </div>
-      <div id="fbImgProgWrap" class="hidden">
-        <div class="muted" id="fbImgProgText" style="margin-top:8px;"></div>
-        <div class="progress"><div id="fbImgProgBar"></div></div>
-      </div>
-      <div id="fbImgMsg" class="alert"></div>
     </section>
 
     <section class="card" id="fbOtaCard">
@@ -162,7 +149,7 @@
       </button>
     </nav>
     <div class="sidebar-footer">
-      <span class="mono">v4.7.6</span>
+      <span class="mono" id="sidebarVersion"></span>
       <span class="kbd-hint" title="Ctrl/Cmd+S: Save to USB · Alt+1..6: Switch Tab">Ctrl+S · Alt+1-6</span>
     </div>
   </aside>
@@ -172,6 +159,7 @@
       <div class="topbar-left">
         <span class="topbar-title" id="topTitle">Overview</span>
         <span id="topBadge" class="badge ok"><span class="dot"></span><span data-i18n="status_ready">Ready</span></span>
+        <span id="topProtoBadge" class="bento-pill mono">HTTP</span>
         <div class="unsaved-wrap hidden" id="unsavedWrap">
           <button type="button" id="unsavedBadge" class="badge warn unsaved-trigger" aria-expanded="false">Unsaved</button>
           <div class="unsaved-popover hidden" id="unsavedPopover">
@@ -3227,6 +3215,26 @@
           <div id="sysMsg" class="alert" role="status" aria-live="polite"></div>
         </section>
 
+        <div id="modalConfirm" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalConfirmTitle" aria-describedby="modalConfirmMsg">
+          <div class="modal-dialog" style="max-width:460px;">
+            <div class="modal-head">
+              <h2 id="modalConfirmTitle">Confirm</h2>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+            </div>
+            <div class="modal-body">
+              <p id="modalConfirmMsg" class="confirm-msg"></p>
+              <div id="modalConfirmTypedWrap" class="field hidden" style="margin:12px 0 0;">
+                <label class="lbl" id="modalConfirmTypedLabel" for="modalConfirmTypedInput"></label>
+                <input type="text" id="modalConfirmTypedInput" class="mono" autocomplete="off" spellcheck="false">
+              </div>
+              <div class="row-between" style="margin-top:14px;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnConfirmCancel">Cancel</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btnConfirmOk">Confirm</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <div id="modalFactoryReset" class="modal-backdrop hidden" role="dialog" aria-modal="true">
           <div class="modal-dialog" style="max-width:460px;">
             <div class="modal-head">
@@ -3259,6 +3267,8 @@
               <div class="row" style="gap:8px; flex-wrap:wrap;">
                 <h2 data-i18n="ota_title">A/B System Upgrade (OTA)</h2>
                 <span class="badge ok" id="otaModeBadge">-</span>
+                <span class="badge warn" id="otaSigBadge" data-i18n="ota_sig_unsigned">Sig: Unsigned</span>
+                <span class="bento-pill mono" id="otaLayoutBadge">Layout v1</span>
                 <span class="bento-pill mono" id="otaBootDev">-</span>
               </div>
               <div class="row" style="gap:6px;">
@@ -3308,7 +3318,7 @@
             </div>
             <div class="sub-card" style="margin-bottom:10px;">
               <div class="row">
-                <input type="text" id="otaUrlInput" class="mono" style="flex:1; min-width:200px;" placeholder="https://.../debian-kvm-v4.7.6-amd64.img.gz">
+                <input type="text" id="otaUrlInput" class="mono" style="flex:1; min-width:200px;" placeholder="https://.../debian-kvm-&lt;version&gt;-amd64.img.gz">
                 <button type="button" class="btn btn-secondary btn-full-xs" id="btnOtaPullUrl" data-i18n="ota_url_btn">Fetch from URL</button>
               </div>
             </div>

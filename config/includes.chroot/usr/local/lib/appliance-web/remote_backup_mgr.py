@@ -29,6 +29,7 @@ import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
+import appinfo
 import persistence_mgr
 
 REMOTE_BACKUP_CONF = Path("/etc/appliance/remote-backup.json")
@@ -406,7 +407,7 @@ def _http_request(
     if parsed.query:
         path_q += "?" + parsed.query
 
-    req_headers = {"User-Agent": "Debian-KVM-Appliance-v4.7.6"}
+    req_headers = {"User-Agent": appinfo.user_agent()}
     if headers:
         req_headers.update(headers)
     if body and "Content-Length" not in req_headers:

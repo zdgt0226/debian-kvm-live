@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/sbin/appliance-web --mode both --port 8080
+ExecStart=/usr/local/sbin/appliance-web --mode both --port 8080 --tls-port 8443
 MemoryHigh=128M
 MemoryMax=192M
 PrivateTmp=yes

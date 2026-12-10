@@ -2602,9 +2602,13 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 vm_mgr.configure_vfio_binding(["0000:00:15.1"])
             self.assertIn("USB or storage controller", str(vctx.exception))
 
-        # 6. appliance-web: unified version 4.7.6, Origin CSRF block, security headers, gzip + ETag 304
+        # 6. appliance-web: version derived from /etc/appliance/version (single source of truth),
+        #    Origin CSRF block, security headers, gzip + ETag 304
         app_mod = _load_appliance_web()
-        self.assertEqual(app_mod.get_appliance_version(), "4.7.6")
+        ver_file = REPO_ROOT / "config/includes.chroot/etc/appliance/version"
+        expected_ver = ver_file.read_text(encoding="utf-8").strip().lstrip("vV")
+        with mock.patch.object(app_mod.appinfo, "VERSION_FILE", ver_file):
+            self.assertEqual(app_mod.get_appliance_version(), expected_ver)
         handler_cls = app_mod.make_handler(8080)
 
         # Cross-origin POST blocked with 403
@@ -3636,6 +3640,150 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
         self.assertIn('"sha_verified":%s', s)
         self.assertIn('SHA_VERIFIED="false"', s)
         self.assertIn('SHA_VERIFIED="true"', s)
+        self.assertIn('if ! command -v sha256sum', s)
+
+    def test_hydrate_fail_closed_without_sha256sum_or_sidecar(self):
+        import hashlib
+        import shutil
+        import subprocess
+        import tarfile
+
+        p = REPO_ROOT / "config/includes.chroot/etc/initramfs-tools/scripts/init-bottom/appliance-hydrate"
+        src = p.read_text()
+        start = src.index("extract_verified_tar()")
+        end = src.index("\nif mount -n -t ext4", start)
+        fn_src = src[start:end]
+
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            payload = tdp / "hello.txt"
+            payload.write_text("ok\n")
+            arc = tdp / "state.tar.gz"
+            with tarfile.open(arc, "w:gz") as tf:
+                tf.add(payload, arcname="etc/appliance/hello.txt")
+            digest = hashlib.sha256(arc.read_bytes()).hexdigest()
+            sha_file = tdp / "state.tar.gz.sha256"
+
+            # (a) Missing sidecar -> rejected
+            out_a = tdp / "root_a"
+            out_a.mkdir()
+            script = f'klog() {{ :; }}\nrootmnt="{out_a}"\n{fn_src}\nextract_verified_tar "{arc}" "{sha_file}"\n'
+            r_a = subprocess.run(["sh", "-c", script], capture_output=True, text=True)
+            self.assertNotEqual(r_a.returncode, 0)
+            self.assertFalse((out_a / "etc/appliance/hello.txt").exists())
+
+            # (b) Valid sidecar but sha256sum missing from PATH -> fail-closed
+            sha_file.write_text(f"{digest}  state.tar.gz\n")
+            out_b = tdp / "root_b"
+            out_b.mkdir()
+            bin_dir = tdp / "bin_no_sha"
+            bin_dir.mkdir()
+            for tool in ("tar", "gzip", "awk", "grep", "rm"):
+                found = shutil.which(tool)
+                if found:
+                    os.symlink(found, bin_dir / tool)
+            script_b = f'klog() {{ :; }}\nrootmnt="{out_b}"\n{fn_src}\nextract_verified_tar "{arc}" "{sha_file}"\n'
+            r_b = subprocess.run(
+                ["/bin/sh", "-c", script_b],
+                env={"PATH": str(bin_dir)},
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(r_b.returncode, 0)
+            self.assertFalse((out_b / "etc/appliance/hello.txt").exists())
+
+            # (c) Valid sidecar + sha256sum available -> extracts and sets SHA_VERIFIED=true
+            out_c = tdp / "root_c"
+            out_c.mkdir()
+            script_c = f'klog() {{ :; }}\nrootmnt="{out_c}"\n{fn_src}\nextract_verified_tar "{arc}" "{sha_file}" && echo "VER=$SHA_VERIFIED"\n'
+            r_c = subprocess.run(["sh", "-c", script_c], capture_output=True, text=True)
+            self.assertEqual(r_c.returncode, 0, r_c.stderr)
+            self.assertIn("VER=true", r_c.stdout)
+            self.assertTrue((out_c / "etc/appliance/hello.txt").is_file())
+
+    def test_http_header_total_deadline_blocks_single_line_slowloris(self):
+        import socket
+        import threading
+        import time
+
+        mod = _load_appliance_web()
+        with mock.patch.object(mod, "HEADER_READ_TIMEOUT", 0.45), \
+             mock.patch.object(mod, "REQUEST_SOCKET_TIMEOUT", 2.0):
+            srv = mod.ReusableThreadingHTTPServer(("127.0.0.1", 0), mod.make_handler(0))
+            port = srv.server_address[1]
+            th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            try:
+                # (a) Request-line single-line byte trickle must be cut off with 408
+                t0 = time.monotonic()
+                resp_a = b""
+                with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+                    for ch in b"GET /api/auth/state HTTP/1.1\r\n":
+                        try:
+                            s.sendall(bytes([ch]))
+                        except OSError:
+                            break
+                        time.sleep(0.08)
+                        if time.monotonic() - t0 > 1.0:
+                            break
+                    s.settimeout(1.5)
+                    while True:
+                        try:
+                            chunk = s.recv(4096)
+                            if not chunk:
+                                break
+                            resp_a += chunk
+                        except OSError:
+                            break
+                dt_a = time.monotonic() - t0
+                self.assertIn(b"408", resp_a, f"Expected 408 on slow request line, got: {resp_a!r}")
+                self.assertLess(dt_a, 1.8)
+
+                # (b) Single-header-line byte trickle must also be cut off with 408
+                t1 = time.monotonic()
+                resp_b = b""
+                with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+                    s.sendall(b"GET /api/auth/state HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ")
+                    for _ in range(20):
+                        try:
+                            s.sendall(b"a")
+                        except OSError:
+                            break
+                        time.sleep(0.08)
+                        if time.monotonic() - t1 > 1.0:
+                            break
+                    s.settimeout(1.5)
+                    while True:
+                        try:
+                            chunk = s.recv(4096)
+                            if not chunk:
+                                break
+                            resp_b += chunk
+                        except OSError:
+                            break
+                dt_b = time.monotonic() - t1
+                self.assertIn(b"408", resp_b, f"Expected 408 on slow single header line, got: {resp_b!r}")
+                self.assertLess(dt_b, 1.8)
+
+                # (c) Normal HTTP/1.1 keep-alive requests still succeed back-to-back
+                with socket.create_connection(("127.0.0.1", port), timeout=3.0) as s:
+                    for _ in range(2):
+                        s.sendall(b"GET /api/auth/state HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n")
+                        buf = b""
+                        while b"\r\n\r\n" not in buf:
+                            buf += s.recv(4096)
+                        hdr_part, body_part = buf.split(b"\r\n\r\n", 1)
+                        self.assertIn(b"200 OK", hdr_part)
+                        cl = 0
+                        for line in hdr_part.split(b"\r\n")[1:]:
+                            if line.lower().startswith(b"content-length:"):
+                                cl = int(line.split(b":", 1)[1].strip())
+                        while len(body_part) < cl:
+                            body_part += s.recv(4096)
+                        self.assertIn(b'"version"', body_part)
+            finally:
+                srv.shutdown()
+                srv.server_close()
 
     # ---- UI ----
     def test_ui_preload_banner_and_i18n_parity(self):

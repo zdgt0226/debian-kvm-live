@@ -34,6 +34,7 @@ import urllib.request
 from pathlib import Path
 
 import metrics_logs_mgr
+import appinfo
 import persistence_mgr
 import singbox_codec
 
@@ -1694,7 +1695,7 @@ def generate_routeros_bgp_script(
 
     lines = [
         "# ============================================================================",
-        f"# Debian KVM Live Appliance v4.7.6 — RouterOS v7 eBGP Companion Script ({m})",
+        f"# Debian KVM Live Appliance {appinfo.get_raw_version()} — RouterOS v7 eBGP Companion Script ({m})",
         f"# Control Plane : br-transit ({tr_ros_if} <-> {tr_host_ip}, AS {r_as} <-> AS {h_as})",
         f"# Data Next-Hop : {next_hop_desc}",
         "# Fail-Open     : When sing-box/mirage-rs stops, BIRD withdraws routes and",

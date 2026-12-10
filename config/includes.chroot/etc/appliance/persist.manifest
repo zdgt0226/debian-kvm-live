@@ -11,6 +11,8 @@
     "etc/appliance/bird-routes.json",
     "etc/appliance/remote-backup.json",
     "etc/appliance/usb-pm.json",
+    "etc/appliance/tls",
+    "etc/appliance/ota-pubkey.pem",
     "etc/sysctl.d/99-appliance-forwarding.conf",
     "etc/sysctl.d/99-appliance-net.conf",
     "etc/appliance/proxy/profile.json",

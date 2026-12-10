@@ -48,3 +48,4 @@ python3
 libjs-xterm
 curl
 ca-certificates
+openssl

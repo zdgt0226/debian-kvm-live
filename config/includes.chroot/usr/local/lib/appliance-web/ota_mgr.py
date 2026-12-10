@@ -28,6 +28,7 @@ import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
+import appinfo
 import persistence_mgr
 
 BOOT_LABEL = "APPLIANCE"
@@ -290,6 +291,11 @@ def verify_slot_dir(slot_dir: Path, check_hashes: bool = True) -> dict:
             return info
 
     if check_hashes:
+        try:
+            verify_manifest_signature(manifest_path, slot_dir / "manifest.sha256.sig")
+        except ValueError as exc:
+            info["error"] = str(exc)
+            return info
         for fname, exp_sha in expected.items():
             fp = slot_dir / fname
             if not fp.is_file():
@@ -1032,7 +1038,7 @@ def install_ota_from_url_async(url: str) -> dict:
 
     def _worker():
         try:
-            req = urllib.request.Request(clean_url, headers={"User-Agent": "Debian-KVM-Appliance-v4.7.6"})
+            req = urllib.request.Request(clean_url, headers={"User-Agent": appinfo.user_agent()})
             opener = urllib.request.build_opener(_SafeRedirectHandler)
             with opener.open(req, timeout=300) as resp:
                 cl = int(resp.headers.get("Content-Length") or 0)

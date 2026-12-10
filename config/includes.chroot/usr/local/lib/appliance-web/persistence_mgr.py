@@ -81,6 +81,8 @@ DEFAULT_MANIFEST = {
         "etc/appliance/bird-routes.json",
         "etc/appliance/remote-backup.json",
         "etc/appliance/usb-pm.json",
+        "etc/appliance/tls",
+        "etc/appliance/ota-pubkey.pem",
         "etc/sysctl.d/99-appliance-forwarding.conf",
         "etc/sysctl.d/99-appliance-net.conf",
         "etc/appliance/proxy/profile.json",
@@ -1441,10 +1443,10 @@ def _mem_available_bytes() -> int:
     return 0
 
 
-def _verify_file_sha256(fpath: Path) -> bool:
+def _verify_file_sha256(fpath: Path, strict: bool = True) -> bool:
     sha_file = fpath.parent / f"{fpath.name}.sha256"
     if not sha_file.is_file():
-        return True
+        return not strict
     expected = _read_sha256_sidecar(sha_file)
     if not re.match(r"^[0-9a-f]{64}$", expected):
         return False

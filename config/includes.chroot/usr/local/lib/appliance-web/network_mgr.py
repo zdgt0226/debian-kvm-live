@@ -44,6 +44,7 @@ _ROLLBACK_STATE = {
     "pending": False,
     "deadline": 0.0,
     "timer": None,
+    "has_state_file": False,
 }
 
 
@@ -477,6 +478,12 @@ def _arm_systemd_rollback(rollback_sec):
 def get_rollback_status():
     with _ROLLBACK_LOCK:
         if _ROLLBACK_STATE["pending"]:
+            if _ROLLBACK_STATE.get("has_state_file") and not NET_ROLLBACK_STATE_FILE.is_file():
+                _ROLLBACK_STATE["pending"] = False
+                _ROLLBACK_STATE["deadline"] = 0.0
+                _ROLLBACK_STATE["timer"] = None
+                _ROLLBACK_STATE["has_state_file"] = False
+                return {"pending": False, "remaining_sec": 0}
             rem = max(0, int(_ROLLBACK_STATE["deadline"] - time.monotonic()))
             return {"pending": rem > 0, "remaining_sec": rem}
     st = _read_rollback_state_file()
@@ -1103,6 +1110,7 @@ def _perform_rollback(created_netdevs):
         _ROLLBACK_STATE["pending"] = False
         _ROLLBACK_STATE["deadline"] = 0.0
         _ROLLBACK_STATE["timer"] = None
+        _ROLLBACK_STATE["has_state_file"] = False
 
     try:
         NET_ROLLBACK_STATE_FILE.unlink()
@@ -1184,6 +1192,7 @@ def confirm_network_changes():
         _ROLLBACK_STATE["pending"] = False
         _ROLLBACK_STATE["deadline"] = 0.0
         _ROLLBACK_STATE["timer"] = None
+        _ROLLBACK_STATE["has_state_file"] = False
     with _NET_LOCK:
         shutil.rmtree(ROLLBACK_DIR, ignore_errors=True)
     return {"ok": True, "message": "Network configuration confirmed."}
@@ -1268,6 +1277,7 @@ def apply_network_config_async(cfg, safe_mode=True, rollback_sec=90, active_host
                 with _ROLLBACK_LOCK:
                     _ROLLBACK_STATE["pending"] = True
                     _ROLLBACK_STATE["deadline"] = time.monotonic() + rollback_sec
+                    _ROLLBACK_STATE["has_state_file"] = bool(state_ok)
                     if external:
                         _ROLLBACK_STATE["timer"] = None
                     else:

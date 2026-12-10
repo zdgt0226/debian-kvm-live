@@ -1,7 +1,7 @@
-# Debian KVM Live (v4.7.5+) 多人/多智能体协同开发与架构设计指南
+# Debian KVM Live (v4.7.6) 多人/多智能体协同开发与架构设计指南
 
-* **适用版本：** `v4.7.5+`（含 Batch 1 & Batch 2 安全、可靠性与密码学加固）
-* **更新日期：** `2026-12-08`
+* **适用版本：** `v4.7.6`（含 Batch 1 & Batch 2 安全、可靠性与密码学加固）
+* **更新日期：** `2026-12-10`
 * **关联基线文档：** [AGENTS.md](../AGENTS.md) · [v4-slim-manifest-gateway.md](designs/v4-slim-manifest-gateway.md)
 
 本指南面向参与 `debian-kvm-live` 维护与演进的人类工程师及多智能体（Multi-Agent Swarm），以源码真实符号、锁协议、HTTP 鉴权边界与文件所有权为准绳，确保并行开发**零文件冲突、零状态漂移、零安全回退**。
@@ -14,12 +14,12 @@
 
 ### 1.1 只读 SquashFS + 全量内存运行（`toram`）+ 运行时零挂载存储
 1. **无状态全内存启动**：内核引导参数固定携带 `boot=live components toram rootdelay=5 intel_iommu=on amd_iommu=on iommu=pt live-config.nocomponents=hostname,openssh-server quiet`，**严禁**加回 `live-boot` 的 `persistence` 参数。系统启动后 `filesystem.squashfs` 全量驻留内存。
-2. **启动介质零常驻挂载**：在正常稳态运行期间，`LABEL=APPLIANCE`（FAT32 引导与 A/B 槽分区）与 `LABEL=persistence`（ext4 三层持久化分区）**均处于完全卸载（`umount`）状态**，从而消除 Flash 写入磨损并允许 USB 启动盘进入 U3 硬件休眠。仅在显式触发 `save-config`、`commit-vm`、`sync_cache`、备份导入/回滚、OTA 写入或 USB 节能唤醒自检时，在互斥锁保护下短暂挂载并在 `finally` 块立即卸载。
+2. **启动介质零常驻挂载**：在正常稳态运行期间，`LABEL=APPLIANCE`（FAT32 引导与 A/B 槽分区）与 `LABEL=persistence`（ext4 三层持久化分区）**均处于完全卸载（`umount`）状态**，从而消除 Flash 写入磨损并允许 USB 启动盘进入 U3 硬件休眠。仅在显式触发 `save-config`、`commit-vm`、`sync_cache`、备份导入/回滚、OTA 写入或 USB 节能唤醒自检时，在互斥锁保护下短暂挂载并在 `finally` 块立即卸载。（实现注：当前 `mount_persistence()` / `mount_boot_partition()` 在 umount 失败时仅重试 5 次后静默忽略，存在残留挂载风险，为已知待修复缺陷。）
 3. **无状态镜像红线**：`config/includes.chroot/` 中**严禁**固化真实 SSH Host Key、非空 `/etc/machine-id`、root 密码哈希、WireGuard 私钥、远端备份凭证或代理节点密钥。所有机器身份均由首启生成并纳入 Tier 1 持久化。
 4. **日志与定时任务全内存化**：`systemd-journald` 强制 `Storage=volatile`（`RuntimeMaxUse=24M`）；所有周期性 `systemd` Timer（`appliance-cache-sync.timer`、`appliance-bird-routes.timer`、`appliance-sub-sync.timer`、`appliance-remote-backup.timer`）必须设置 `Persistent=false`，其动态调度覆盖文件仅写入 `/run/systemd/system/*.timer.d/override.conf`。
 
 ### 1.2 单一数据源（Single Source of Truth）
-1. **版本号单一数据源**：`config/includes.chroot/etc/appliance/version`（运行时 `/etc/appliance/version`，当前 `v4.7.5`）。`appliance-web`、UDP 局域网发现、构建钩子 `0190-ebpf-buildinfo.hook.chroot`（生成 `/etc/appliance/build-info.json`）、`tools/build-disk-image.sh` 与 Web UI 均统一从此文件读取版本。
+1. **版本号单一数据源**：`config/includes.chroot/etc/appliance/version`（运行时 `/etc/appliance/version`，当前 `v4.7.6`）。后端一律经共享模块 `usr/local/lib/appliance-web/appinfo.py`（`get_version()` / `user_agent()`）读取：`appliance-web`（status / UDP 发现载荷）、`ota_mgr` / `remote_backup_mgr`（HTTP User-Agent）、`gateway_mgr`（生成的 RouterOS 脚本头注释）、构建钩子 `0190-ebpf-buildinfo.hook.chroot`（生成 `/etc/appliance/build-info.json`）与 `tools/build-disk-image.sh`。Web UI 严禁硬编码版本字面量：版本经 `/api/auth/state` / `/api/status` 的 `version` 字段运行时注入（登录页标题、侧栏徽标、品牌副标题与 OTA URL 占位符均由 `app.js` 填充），`tools/verify-release.sh` 门禁 5b 禁止 web 资产出现当前版本字面量。
 2. **网络拓扑单一数据源**：`/etc/appliance/network.json`（`schema_version: 2`）。按物理网卡 PCI BDF 互斥分配五种角色：`macvtap-wan`、`vfio-passthrough`、`bridge-member`、`host-direct`、`unassigned`。空盘无 `network.json` 时保持各物理网口二层隔离，运行独立 DHCPv4 + mDNS + LLMNR 及零轮询回退 IP 守护进程 `appliance-fallback-ip.service`（`10.254.1.2/24`）。
 3. **持久化清单单一数据源**：`config/includes.chroot/etc/appliance/persist.manifest` 与 `persistence_mgr.py` 内的回退常量 `DEFAULT_MANIFEST` **必须保持 100% 同步**。任何未列入 `tier1_paths`（或被 `tier1_excludes` 排除）的路径在重启后都会回归 SquashFS 初始状态；同时严禁在验证与打包时接受清单白名单外的路径、符号链接、设备节点或 `..` 目录穿越。
 
@@ -39,7 +39,7 @@
 
 | 业务域 | 独占源码文件（相对 `config/includes.chroot/` 或仓库根） | 核心公开接口 / 函数 | 关联配置文件（`/etc/appliance/*` 及系统路径） | 关联 Systemd 单元 | 跨模块依赖方向 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **1. Web 控制面、会话认证与终端桥接** | `usr/local/sbin/appliance-web`<br>`usr/local/lib/appliance-web/pty_ws.py`<br>`usr/local/sbin/appliance-init`<br>`usr/local/sbin/appliance-apply-credentials.sh`<br>`usr/local/sbin/appliance-pty-exec`<br>`etc/ssh/sshd_config.d/10-appliance-init.conf`<br>`REPO:tools/discover-appliance.py` | `create_session()`, `check_session()`, `revoke_all_sessions()`, `invalidate_status_cache()`, `get_system_status()`, `ensure_self_signed_tls_cert()`, `add_ssh_keys()`, `delete_ssh_key()`, `write_sshd_policy()`<br>`pty_ws`: `ws_decode_frames()`, ` ws_encode_frame()`, `build_spawn_command()`, `handle_pty_websocket()` | `/etc/appliance/initialized`<br>`/etc/appliance/version`<br>`/etc/appliance/credentials.shadow`<br>`/etc/appliance/tls/{server.crt,server.key}`<br>`/etc/ssh/sshd_config.d/10-appliance-init.conf`<br>`/root/.ssh/authorized_keys`<br>`/etc/live/config.conf.d/99-appliance-noautologin.conf`<br>`/run/appliance-web/sessions.json` | `appliance-web.service`<br>`appliance-apply-credentials.service`<br>瞬态：`appliance-pty-<hex>.scope` | **顶层路由聚合器**：向下调用其余所有 `*_mgr.py`；底层 `*_mgr.py` **反向禁止** import `appliance-web` |
+| **1. Web 控制面、会话认证与终端桥接** | `usr/local/sbin/appliance-web`<br>`usr/local/lib/appliance-web/pty_ws.py`<br>`usr/local/lib/appliance-web/appinfo.py`<br>`usr/local/sbin/appliance-init`<br>`usr/local/sbin/appliance-apply-credentials.sh`<br>`usr/local/sbin/appliance-pty-exec`<br>`etc/ssh/sshd_config.d/10-appliance-init.conf`<br>`REPO:tools/discover-appliance.py` | `create_session()`, `check_session()`, `revoke_all_sessions()`, `invalidate_status_cache()`, `get_system_status()`, `ensure_self_signed_tls_cert()`, `add_ssh_keys()`, `delete_ssh_key()`, `write_sshd_policy()`<br>`pty_ws`: `ws_decode_frames()`, ` ws_encode_frame()`, `build_spawn_command()`, `handle_pty_websocket()` | `/etc/appliance/initialized`<br>`/etc/appliance/version`<br>`/etc/appliance/credentials.shadow`<br>`/etc/appliance/tls/{server.crt,server.key}`<br>`/etc/ssh/sshd_config.d/10-appliance-init.conf`<br>`/root/.ssh/authorized_keys`<br>`/etc/live/config.conf.d/99-appliance-noautologin.conf`<br>`/run/appliance-web/sessions.json` | `appliance-web.service`<br>`appliance-apply-credentials.service`<br>瞬态：`appliance-pty-<hex>.scope` | **顶层路由聚合器**：向下调用其余所有 `*_mgr.py`；底层 `*_mgr.py` **反向禁止** import `appliance-web`；共享版本模块 `appinfo.py` 供域 1/2/3/6 只读依赖 |
 | **2. 三层持久化、远端备份与 USB U3 节能** | `usr/local/lib/appliance-web/persistence_mgr.py`<br>`usr/local/lib/appliance-web/remote_backup_mgr.py`<br>`usr/local/sbin/save-config`<br>`usr/local/sbin/firstboot`<br>`usr/local/sbin/preload-ram-vms.sh`<br>`usr/local/sbin/appliance-usb-pm`<br>`usr/local/sbin/appliance-remote-backup`<br>`etc/appliance/persist.manifest` | `persistence_mgr`: `config_lock()`, `appliance_lock()`, `save_state()`, `unsaved_diff()`, `list_usb_history()`, `rollback_usb_history()`, `stream_backup_export()`, `import_backup_stream()`, `stream_image_upload()`, `sync_cache()`, `mark_factory_reset()`, `hydrate_boot_tier2_tier3()`, `get_preload_status()`, `get_usb_pm_status()`, `test_usb_pm_suspend_wake()`, `set_usb_pm_config()`<br>`remote_backup_mgr`: `save_remote_backup_config()`, `test_remote_backup()`, `list_remote_backups()`, `push_remote_backup()`, `restore_remote_backup()` | `/etc/appliance/persist.manifest`<br>`/etc/appliance/autostart.json`<br>`/etc/appliance/usb-pm.json`<br>`/etc/appliance/remote-backup.json`<br>`/run/appliance-boot-status.json`<br>`/run/appliance-preload-status.json`<br>`/run/appliance-last-saved.json`<br>`/run/appliance-remote-backup-last.json` | `vm-ram-preload.service`<br>`run-vm.mount`<br>`appliance-cache-sync.{service,timer}`<br>`appliance-remote-backup.{service,timer}`<br>`appliance-usb-pm.service` | **基础底座层**：向全系统提供 `config_lock()`、 `appliance_lock()`、`load_autostart()` / `save_autostart()` 与 `atomic_copy_to_usb()`；`remote_backup_mgr` 仅依赖 `persistence_mgr` |
 | **3. A/B 双槽 OTA 与统一 GPT 镜像** | `usr/local/lib/appliance-web/ota_mgr.py`<br>`usr/local/sbin/appliance-ota-confirm`<br>`usr/local/sbin/appliance-grow-persistence.sh`<br>`REPO:tools/build-disk-image.sh`<br>`REPO:config/bootloaders/*` | `get_ota_status()`, `get_ota_progress()`, `extract_slot_a_from_unified_stream()`, `install_ota_from_stream()`, `install_ota_from_url_async()`, `verify_manifest_signature()`, `confirm_current_slot()`, `switch_to_standby_slot()`, `parse_grubenv()`, `write_grubenv_atomic()` | `/etc/appliance/build-info.json`<br>`/etc/appliance/ota-pubkey.pem`（可选）<br>`/run/appliance-ota-status.json`<br>`APPLIANCE:/boot/grub/grubenv`<br>`APPLIANCE:/slots/{a,b}/*` | `appliance-ota-confirm.service`<br>`appliance-grow-persistence.service` | 依赖 `persistence_mgr.appliance_lock()` 互斥访问底层启动介质；无其他业务模块耦合 |
 | **4. 物理网络、网桥、VLAN 与安全回滚** | `usr/local/lib/appliance-web/network_mgr.py`<br>`usr/local/sbin/appliance-fallback-ip.sh`<br>`usr/local/sbin/appliance-safe-rollback`（与域 5 共用 CLI 分发） | `list_interfaces()`, `get_interface_stats()`, `load_network_config()`, `validate_and_normalize()`, `apply_network_config_async()`, `confirm_network_changes()`, `get_rollback_status()`, `run_persisted_rollback()`, `add_bridge_simple()`, `delete_bridge_simple()`, `update_physical_nic_simple()`, `upsert_vlan_simple()`, `delete_vlan_simple()` | `/etc/appliance/network.json`<br>`/etc/systemd/network/*`<br>`/run/appliance-web/rollback-net.json` | `appliance-fallback-ip.service`<br>`systemd-networkd.service`<br>瞬态：`appliance-net-rollback.{timer,service}` | 依赖 `persistence_mgr.config_lock()`；向 `vm_mgr`、`gateway_mgr` 提供 `network.json` 与网卡/网桥拓扑读取 |
@@ -47,8 +47,8 @@
 | **6. 透明网关引擎、eBPF 数据面与 BIRD 2 控制面** | `usr/local/lib/appliance-web/gateway_mgr.py`<br>`usr/local/lib/appliance-web/singbox_codec.py`<br>`usr/local/sbin/appliance-proxy-tproxy`<br>`usr/local/sbin/appliance-sb-ebpf`<br>`usr/local/sbin/appliance-ebpf-fw`<br>`usr/local/sbin/appliance-bird-routes-sync`<br>`usr/local/sbin/appliance-sub-sync`<br>`etc/bird/bird.conf`<br>`REPO:src/ebpf/{Makefile,sb_tproxy.bpf.c}` | `gateway_mgr`: `get_proxy_overview()`, `switch_proxy_engine()`, `list_engine_releases()`, `install_engine_from_github()`, `install_engine_binary_file()`, `get_gateway_profile_overview()`, `compile_gateway_profile()`, `apply_gateway_profile()`, `sync_subscription()`, `run_scheduled_subscription_sync()`, `get_proxy_telemetry()`, `test_nodes_delay()`, `select_proxy_node()`, `get_ss_share_overview()`, `update_ss_share_config()`, `ban_ss_share_client()`, `get_bird_overview()`, `generate_and_apply_bird_routes()`, `save_and_apply_bird_schedule()`, `generate_routeros_bgp_script()`<br>`singbox_codec`: `compile_to_singbox()`, `compile_to_mirage()`, `parse_nodes_payload()`, `fetch_and_parse_subscription()` | `/etc/appliance/proxy/profile.json`<br>`/etc/appliance/proxy/mirage-rs/profile.json`<br>`/etc/appliance/proxy/ss-share.json`<br>`/etc/appliance/proxy/sing-box/config.json`<br>`/etc/appliance/proxy/mirage-rs/config.json`<br>`/etc/appliance/proxy/dynamic/*`<br>`/etc/appliance/bird-routes.json`<br>`/etc/bird/{bird.conf,nchnroutes.conf}`<br>`/run/appliance-sb-ebpf.json`<br>`/run/appliance-ebpf-fw.json` | `sing-box.service`<br>`mirage-rs.service`<br>`bird.service`<br>`appliance-bird-routes.{service,timer}`<br>`appliance-sub-sync.{service,timer}` | `singbox_codec` 为纯函数无副作用编解码层；`gateway_mgr` 依赖 `singbox_codec`、`persistence_mgr`（锁与二进制落盘 `/v2/bin/`）、`wg_fw_mgr.sync_ss_share_firewall()` 与 `network_mgr.load_network_config()` |
 | **7. KVM 虚拟化、VFIO 直通与脱离式镜像提交** | `usr/local/lib/appliance-web/vm_mgr.py`<br>`usr/local/sbin/commit-vm`<br>`usr/local/sbin/apply-vfio-bindings.sh`<br>`usr/local/sbin/appliance-reconcile-autostart.sh` | `list_vms()`, `get_vm_stats()`, `list_templates()`, `create_or_update_vm()`, `define_vm_xml()`, `get_vm_xml()`, `vm_action()`, `attach_vm_nic()`, `detach_vm_nic()`, `commit_vm_async()`, `commit_vm_to_usb()`, `list_iommu_groups()`, `configure_vfio_binding()` | `/etc/libvirt/qemu/*.xml`<br>`/etc/appliance/autostart.json`<br>`/run/vm/*`（512M tmpfs）<br>`/run/appliance-commit.lock`<br>`/run/appliance-commit-status.json` | `libvirtd.service`<br>`appliance-vfio.service`<br>`appliance-reconcile-autostart.service`<br>瞬态：`appliance-commit-vm-<name>-<ts>.service` | 依赖 `persistence_mgr`（`config_lock`、`appliance_lock`、`atomic_copy_to_usb`、`autostart.json`）与 `network_mgr`（同步 VFIO `role=="vfio-passthrough"` 及管理口防锁死判定） |
 | **8. 内核调优、网络诊断与运行指标日志** | `usr/local/lib/appliance-web/net_diag_mgr.py`<br>`usr/local/lib/appliance-web/metrics_logs_mgr.py`<br>`usr/local/sbin/enable-nic-rps.sh` | `net_diag_mgr`: `get_sysctl_state()`, `apply_sysctl_config()`, `get_conntrack_state()`, `delete_conntrack_flows()`, `get_listening_sockets()`, `get_neighbors()`, `delete_neighbor()`, `run_bounded_tcpdump()`, `get_nic_ethtool()`, `apply_nic_ethtool()`, `restore_ethtool_from_config()`<br>`metrics_logs_mgr`: `read_cpu_temp_c()`, `read_storage_stats()`, `get_pipeline_status()`, `query_logs()` | `/etc/sysctl.d/99-appliance-net.conf`<br>`/etc/appliance/ethtool.json`<br>`/run/appliance-capture.pcap` | `nic-rps-tuning.service`<br>`systemd-journald.service` | 叶子诊断模块：`metrics_logs_mgr` 为纯只读采集；`net_diag_mgr` 仅通过 `persistence_mgr.config_lock`（如适用）原子写 `ethtool.json` 与 `99-appliance-net.conf` |
-| **9. 前端 SPA 界面与双语国际化（EN/ZH）** | `usr/local/share/appliance-web/index.html`<br>`usr/local/share/appliance-web/app.js`<br>`usr/local/share/appliance-web/app.css`<br>`usr/local/share/appliance-web/i18n.js` | 前端核心机制：`api()` 封装、`SearchSelect` Portal 下拉组件、`escHtml()` / `escJsStr()` 转义、`applyI18n()`、双主题切换（Light/Dark）、`xterm.js` WebSocket 终端挂载 | 浏览器 `localStorage`（仅存主题与语言偏好，**不存会话凭证**；会话完全托管于 `HttpOnly` Cookie `appliance_sid`） | 由 `appliance-web.service` 静态托管（含 `ETag` / `304` 与 `gzip` 压缩） | 纯 HTTP JSON / 二进制流 / RFC 6455 WebSocket 消费 `appliance-web` 接口；`i18n.js` 的 `en` 与 `zh` 字典键集合必须 100% 一致 |
-| **10. 构建流水线、Chroot 钩子、Initramfs 与测试门禁** | `REPO:auto/config`<br>`REPO:config/bootstrap`<br>`REPO:config/hooks/live/*.hook.chroot`<br>`REPO:config/package-lists/*.list.chroot`<br>`REPO:config/rootfs/excludes`<br>`etc/initramfs-tools/hooks/appliance-hydrate-deps`<br>`etc/initramfs-tools/scripts/init-bottom/appliance-hydrate`<br>`REPO:tests/test_v4_appliance.py` | 构建入口：`lb config`、`lb build`、`tools/build-disk-image.sh`<br>早期水合：`appliance-hydrate`（`extract_verified_tar()`, `write_status()`）<br>回归测试套件：`TestPersistenceMgr`, `TestNetworkMgrV2`, `TestVmMgr`, `TestWgFwMgr`, `TestPhase2Gateway`, `TestNetDiagMgr`, `TestSingboxCodecAndBinaryMgr`, `TestBatch1SecurityHardening`, `TestBatch2ReliabilityAndCrypto` | `/etc/apt/sources.list`<br>`/etc/appliance/.boot-status.json`（切换根目录后移至 `/run/appliance-boot-status.json`）<br>`/etc/modprobe.d/*` | 构建期与 `initramfs` `init-bottom` 阶段（早于 `systemd` PID 1 启动） | 负责镜像裁剪、DKMS/eBPF 编译与工具链清理、早期 Tier 1 水合及全栈 66+ 单元测试门禁 |
+| **9. 前端 SPA 界面与双语国际化（EN/ZH）** | `usr/local/share/appliance-web/index.html`<br>`usr/local/share/appliance-web/app.js`<br>`usr/local/share/appliance-web/app.css`<br>`usr/local/share/appliance-web/i18n.js` | 前端核心机制：`api()` 封装、`SearchSelect` Portal 下拉组件、`esc()` / `escJsStr()` 转义、`applyI18n()`、双主题切换（Light/Dark）、`xterm.js` WebSocket 终端挂载、统一确认/输入弹窗组件 `confirmAction()` / `promptAction()`（复用 `#modalConfirm`，替代原生 confirm/prompt/alert）、统一轮询生命周期管理器 `Pollers`（递归 `setTimeout` 防请求堆积、`visibilitychange` 后台暂停、`pruneInactive()` 切页自动清理）与墙钟对齐回滚倒计时 | 浏览器 `localStorage`（仅存主题与语言偏好，**不存会话凭证**；会话完全托管于 `HttpOnly` Cookie `appliance_sid`） | 由 `appliance-web.service` 静态托管（含 `ETag` / `304` 与 `gzip` 压缩） | 纯 HTTP JSON / 二进制流 / RFC 6455 WebSocket 消费 `appliance-web` 接口；`i18n.js` 的 `en` 与 `zh` 字典键集合必须 100% 一致 |
+| **10. 构建流水线、Chroot 钩子、Initramfs 与测试门禁** | `REPO:auto/config`<br>`REPO:config/bootstrap`<br>`REPO:config/hooks/live/*.hook.chroot`<br>`REPO:config/package-lists/*.list.chroot`<br>`REPO:config/rootfs/excludes`<br>`etc/initramfs-tools/hooks/appliance-hydrate-deps`<br>`etc/initramfs-tools/scripts/init-bottom/appliance-hydrate`<br>`REPO:tests/test_v4_appliance.py` | 构建入口：`lb config`、`lb build`、`tools/build-disk-image.sh`<br>早期水合：`appliance-hydrate`（`extract_verified_tar()`, `write_status()`）<br>回归测试套件：`TestPersistenceMgr`, `TestNetworkMgrV2`, `TestVmMgr`, `TestWgFwMgr`, `TestApplianceWebGuards`, `TestPhase2Gateway`, `TestNetDiagMgr`, `TestSingboxCodecAndBinaryMgr`, `TestBatch1SecurityHardening`, `TestBatch2ReliabilityAndCrypto` | `/etc/apt/sources.list`<br>`/etc/appliance/.boot-status.json`（切换根目录后移至 `/run/appliance-boot-status.json`）<br>`/etc/modprobe.d/*` | 构建期与 `initramfs` `init-bottom` 阶段（早于 `systemd` PID 1 启动） | 负责镜像裁剪、DKMS/eBPF 编译与工具链清理、早期 Tier 1 水合及全栈 66+ 单元测试门禁 |
 
 ---
 
@@ -76,7 +76,7 @@ flowchart TD
     K --> L
 
     L --> M["sysinit 早期阶段 (并发有序):<br/>1. appliance-apply-credentials.service (迁移 /run/appliance-boot-status.json,<br/>恢复 root shadow / machine-id / SSH Host Keys, 打 live-config 防重建印记)<br/>2. appliance-vfio.service (在 networkd/libvirtd 前绑定 vfio-pci)<br/>3. nftables.service (加载默认 drop 防火墙)"]
-    M --> N["appliance-grow-persistence.service<br/>首启幂等将 GPT P3 (LABEL=persistence) 自动扩展至磁盘 100% 剩余空间"]
+    M --> N["appliance-grow-persistence.service<br/>每次启动幂等检查：GPT 盘、P3 为最后分区且尾部未分配空间 ≥ 64 MiB 时，<br/>将 P3 扩展至磁盘剩余空间（当前未持 appliance_lock，为已知待修复缺陷）"]
     N --> O["run-vm.mount (512M tmpfs /run/vm) + systemd-networkd.service<br/>(若无 network.json 则启动 appliance-fallback-ip.service 监听网口热插拔绑定 10.254.1.2/24)"]
     O --> P["vm-ram-preload.service (单次只读挂载 LABEL=persistence, 持 /run/appliance.lock):<br/>1. 解压 Tier 2 /v2/cache.tar.gz (nchnroutes.conf + 规则缓存)<br/>2. 恢复 /v2/bin/* 至 /usr/local/bin/{sing-box,mirage-rs}<br/>3. 校验预载 /v2/images/* (损坏自动回退 .prev) 至 /run/vm/ tmpfs<br/>4. 写出 /run/appliance-preload-status.json 并立即 umount U 盘"]
     P --> Q["appliance-reconcile-autostart.service<br/>按 /etc/appliance/autostart.json 协调 VM autostart 软链、wg-quick@、sing-box / mirage-rs 及内存 Timer"]
@@ -135,7 +135,7 @@ flowchart LR
 
 | 鉴权等级 | 守卫函数 / 判定条件 | 包含路由 | Pre-Init 行为（无 `initialized`） | Post-Init 未登录行为 | Post-Init 已登录行为 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **公开静态资源与认证探针** | 无鉴权拦截（静态目录严格 `Path.is_relative_to` 防穿越） | `GET /`, `GET /index.html`, `GET /static/*`, `GET /static/xterm/*`<br>`GET /api/auth/state`<br>`POST /api/auth/logout` | `200`（`/api/auth/state` 返回 `initialized: false` 及首启引导所需系统概览） | `200`（**脱敏**：`/api/auth/state` 仅返回 `{"hostname": ..., "initialized": true}`，不泄露内部拓扑与状态） | `200`（返回完整 `status`） |
+| **公开静态资源与认证探针** | 无鉴权拦截（静态目录严格 `Path.is_relative_to` 防穿越） | `GET /`, `GET /index.html`, `GET /static/*`, `GET /static/xterm/*`<br>`GET /api/auth/state`<br>`POST /api/auth/logout` | `200`（`/api/auth/state` 返回 `initialized: false` 及首启引导所需系统概览） | `200`（**脱敏**：`/api/auth/state` 仅返回 `{"hostname": ..., "version": ..., "initialized": true}`，不泄露内部拓扑与状态；`version` 为非敏感信息，UDP 发现亦全网广播） | `200`（返回完整 `status`） |
 | **仅限首启初始化接口** | `not INIT_MARKER.exists()` + `_check_origin()` | `POST /api/first-boot` | `200`（设置主机名、root 密码、可选 SSH 公钥、禁用 `user` 账户与自动登录、落盘 `initialized` 并签发首个会话 Cookie） | `403`（已初始化后永久拒绝） | `403` |
 | **Pre-Init 免登允许 / Post-Init 强鉴权** | `self._require_preinit_or_auth()` + `_check_origin()`（写操作） | `GET /api/ota/status`<br>`GET /api/ota/progress`<br>`PUT /api/backup/restore`<br>`PUT /api/ota/upload` | `200`（支持无显示器首启直接导入备份恢复或上传最新本地固件 OTA；成功后置位 `_PREINIT_REBOOT_ARMED = True`） | `401` | `200` |
 | **Pre-Init 条件触发式重启** | Pre-Init 需 `_preinit_reboot_armed() == True`；Post-Init 需 `_require_auth()` | `POST /api/system/reboot` | 未完成备份导入或 OTA 刷写前返回 **`403`**（防止局域网未授权恶意循环重启）；导入/刷写成功后返回 `200` | `401` | `200` |
@@ -205,7 +205,9 @@ flowchart LR
 3. **HTML 结构与无障碍语义**：在 `config/includes.chroot/usr/local/share/appliance-web/index.html` 对应 Tab 添加语义化节点，所有静态可见文案统一使用 `data-i18n="key_name"`（占位符使用 `data-i18n-placeholder`），`<select>` 若需支持搜索增强可接入 `SearchSelect`。
 4. **前端交互与防 XSS 铁律**：在 `app.js` 中通过统一的 `api("/api/...", { method: "POST", body: ... })` 调用后端：
    * 动态插入 DOM 优先使用 `el.textContent = ...`；
-   * 若拼接 HTML 模板，所有动态字段**必须**包裹 `escHtml(val)`；若在动态属性/内联脚本上下文中传参，**必须**包裹 `escJsStr(val)`（优先使用 `data-*` 属性 + 事件委托替代内联 `onclick`）。
+   * 若拼接 HTML 模板，所有动态字段**必须**包裹 `esc(val)`；若在动态属性/内联脚本上下文中传参，**必须**包裹 `escJsStr(val)`（优先使用 `data-*` 属性 + 事件委托替代内联 `onclick`）。
+   * **严禁使用原生 `confirm()` / `prompt()` / `alert()`**：确认类弹窗一律使用统一组件 `confirmAction({ title?, message, confirmText?, cancelText?, danger?=true, requireTyped?:{label,value} })`（返回 `Promise<boolean>`，主题化、支持 `{zh, en}` 双语对象、高危操作可用 `requireTyped` 要求键入资源名确认）；输入类弹窗使用 `promptAction({ ... })`（返回 `Promise<string|null>`）；轻量提示使用 `showToast()` / `showAlert()`。两者复用 `#modalConfirm` 模态框，自动继承焦点陷阱 / Escape 关闭 / 双主题样式。
+   * **严禁直接裸用 `setInterval` 做轮询**：所有周期性拉取一律经统一管理器 `Pollers.start(name, { fn, intervalMs, isActive, immediate?, initialDelayMs?, pauseWhenHidden?, onResume? })` 注册（基于递归 `setTimeout` 避免慢网请求堆积，页面不可见时自动暂停并在切回前台时立即刷新，切页由 `Pollers.pruneInactive()` 自动收口，登出/401/pagehide 由 `Pollers.stopAll()` 统一销毁）；倒计时类展示必须以墙钟截止时间戳 `deadlineMs` 计算剩余秒数以防后台节流漂移。
 5. **中英双语键 100% 对齐**：在 `config/includes.chroot/usr/local/share/appliance-web/i18n.js` 的 `en` 与 `zh` 对象中**成对添加**全部新文案键（单测 `test_ui_preload_banner_and_i18n_parity` 会对 `en` 与 `zh` 键集做严格对称差集断言，漏任何一个键都会阻断合入）。
 6. **端到端接口与语法验证**：运行 `node --check` 校验 `app.js` 与 `i18n.js`，并在 `tests/test_v4_appliance.py` 中补充未登录 `401`、Pre-Init `403` 及正常业务载荷的断言。
 
@@ -233,8 +235,8 @@ flowchart LR
    * 校验产物新旧一致性：`find config/includes.chroot -type f -newer binary/live/filesystem.squashfs | wc -l` 必须为 `0`，且 `filesystem.squashfs <= 320 MB`。
 3. **打包统一单包 GPT A/B 固件（含可选 Ed25519 签名）**：
    ```bash
-   # 更新版本号单一数据源（如发布新版本）
-   echo "v4.7.5" > config/includes.chroot/etc/appliance/version
+   # 更新版本号单一数据源（发布新版本唯一需要手改之处；UI/UA/脚本注释经 appinfo.py 与 /api 注入自动跟随，门禁 5b 防硬编码回潮）
+   echo "v4.7.6" > config/includes.chroot/etc/appliance/version
 
    # 开发/常规构建（未签名）
    sudo bash tools/build-disk-image.sh
@@ -253,11 +255,12 @@ flowchart LR
 * **提交信息格式**：采用 `<type>(<scope>): <summary>`，其中：
   * `<type>`：`feat` | `fix` | `sec` | `perf` | `refactor` | `test` | `build` | `docs`
   * `<scope>`：`web` | `persist` | `ota` | `network` | `fw-wg` | `gateway` | `vm` | `diag` | `ui` | `build`
+* **变更追溯记录**：每次实质性代码、架构或安全/UX 变更在合入前，必须向 `docs/designs/CHANGELOG.md` 顶部按日期倒序追加一条简洁记录（含变更项、原因、关键文件与验证结果）。
 * **`.gitignore` 边界**：构建中间产物（`chroot/`、`binary/`、`cache/`、`.build/`、`*.iso`、`*.img`、`*.img.gz`、`build*.log`、`__pycache__/`）严禁提交入 Git 仓库。
 
 ### 6.2 合入前必须 100% 通过的 6 项本地门禁（PR Gate Checklist）
 
-任何 PR 或多 Agent 交付在标记 `[done]` 前，必须逐条跑通以下一键验收命令：
+任何 PR 或多 Agent 交付在标记 `[done]` 前，必须逐条跑通以下一键验收命令（一键等价命令：`tools/verify-release.sh --pre-build`，覆盖门禁 1–4 与发布体积门禁；以下逐条命令供 CI 与手工复核使用）：
 
 ```bash
 # 门禁 1：全量单元测试（注意：故意不加 -B，同时检验测试自身绝不向 config/ 写入字节码）
@@ -277,9 +280,13 @@ PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile \
   config/includes.chroot/usr/local/lib/appliance-web/*.py \
   tools/discover-appliance.py
 
-# 门禁 3：前端 JS 语法与 EN/ZH i18n 100% 键对齐检查
+# 门禁 3：前端 JS 语法、EN/ZH i18n 100% 键对齐与版本字面量门禁
 node --check config/includes.chroot/usr/local/share/appliance-web/app.js
 node --check config/includes.chroot/usr/local/share/appliance-web/i18n.js
+WEB_VER="$(tr -d '[:space:]' < config/includes.chroot/etc/appliance/version)"
+! grep -q "${WEB_VER}" config/includes.chroot/usr/local/share/appliance-web/index.html \
+  && ! grep -q "${WEB_VER}" config/includes.chroot/usr/local/share/appliance-web/i18n.js \
+  && ! grep -q "${WEB_VER}" config/includes.chroot/usr/local/share/appliance-web/app.js
 
 # 门禁 4：POSIX sh 与 Bash 脚本语法全检
 sh -n config/includes.chroot/etc/initramfs-tools/scripts/init-bottom/appliance-hydrate
@@ -324,7 +331,7 @@ print("LF gate OK")
 
 ### 6.3 后续演进路线图（Batch 3 规划）
 
-在当前 `v4.7.5` + Batch 1 & 2 完成安全与可靠性收口后，下一阶段（Batch 3）聚焦可维护性解耦与自动化工程效率，规划如下：
+在当前 `v4.7.6` + Batch 1 & 2 完成安全与可靠性收口后，下一阶段（Batch 3）聚焦可维护性解耦与自动化工程效率，规划如下：
 
 1. **前端 `app.js`（~10.8k 行）按 Tab 模块化拆分**：
    * 在保持零前端重型打包器（无需 Webpack/Vite/npm 运行时依赖）的前提下，将 `usr/local/share/appliance-web/app.js` 拆分为核心底座 `core.js`（`api()`、认证状态机、主题、`SearchSelect`、模态框与 Toast 工具）与按视图隔离的子模块（`tab-overview.js`、`tab-network.js`、`tab-vms.js`、`tab-firewall.js`、`tab-gateway.js`、`tab-diag.js`、`tab-system.js`），使多个前端开发者/Agent 修改不同 Tab 时彻底消除同文件合并冲突。

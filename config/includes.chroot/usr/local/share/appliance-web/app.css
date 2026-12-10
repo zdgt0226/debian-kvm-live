@@ -426,6 +426,7 @@ pre.code {
   padding: 20px; overflow-y: auto;
 }
 .modal-backdrop.hidden { display: none !important; }
+.confirm-msg { margin: 0; white-space: pre-line; color: var(--text-body); font-size: 13px; line-height: 1.6; }
 .modal-dialog {
   width: 100%; max-width: 760px; max-height: calc(100dvh - 40px); overflow-y: auto;
   overscroll-behavior: contain;

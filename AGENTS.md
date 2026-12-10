@@ -43,4 +43,10 @@
 
 ---
 
+## 三、 变更追溯规范
+
+- 每次完成实质性代码、架构、安全或 UI/UX 变更后，必须在 `docs/designs/CHANGELOG.md` 顶部按日期倒序追加一条简洁记录（包含：**原因**、**变更**、**关键文件**、**验证**），便于后续追溯定位。
+
+---
+
 Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.

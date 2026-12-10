@@ -80,29 +80,26 @@ mkdir -p "${MNT}"
 extract_verified_tar() {
     tar_path="$1"
     sha_path="$2"
-    alt_tar="$3"
-    alt_sha="$4"
     SHA_VERIFIED="false"
     [ -f "${tar_path}" ] || return 1
 
     if [ ! -f "${sha_path}" ]; then
-        klog "Missing .sha256 sidecar for ${tar_path}"
-        # Prefer a verifiable fallback over an unverifiable primary
-        if [ -n "${alt_tar}" ] && [ -f "${alt_tar}" ] && [ -f "${alt_sha}" ]; then
-            klog "Rejecting unverified ${tar_path}; verified fallback ${alt_tar} available"
-            return 1
-        fi
+        klog "Missing required .sha256 sidecar for ${tar_path}; rejecting"
+        return 1
     fi
 
-    if [ -f "${sha_path}" ] && command -v sha256sum >/dev/null 2>&1; then
-        expected="$(awk '{print $1}' "${sha_path}" 2>/dev/null || true)"
-        actual="$(sha256sum "${tar_path}" 2>/dev/null | awk '{print $1}' || true)"
-        if [ -z "${expected}" ] || [ "${expected}" != "${actual}" ]; then
-            klog "SHA-256 mismatch for ${tar_path} (expected=${expected}, actual=${actual})"
-            return 1
-        fi
-        SHA_VERIFIED="true"
+    if ! command -v sha256sum >/dev/null 2>&1; then
+        klog "sha256sum unavailable in initramfs; refusing unverified ${tar_path}"
+        return 1
     fi
+
+    expected="$(awk '{print $1}' "${sha_path}" 2>/dev/null || true)"
+    actual="$(sha256sum "${tar_path}" 2>/dev/null | awk '{print $1}' || true)"
+    if [ -z "${expected}" ] || [ "${expected}" != "${actual}" ]; then
+        klog "SHA-256 mismatch for ${tar_path} (expected=${expected}, actual=${actual})"
+        return 1
+    fi
+    SHA_VERIFIED="true"
 
     # Reject absolute paths or parent traversal (BusyBox-compatible tar -tzf)
     if tar -tzf "${tar_path}" 2>/dev/null | grep -qE '^/|^\.\.$|^\.\./|/\.\./|/\.\.$'; then
@@ -140,7 +137,7 @@ if mount -n -t ext4 -o ro "${DEV}" "${MNT}" 2>/dev/null; then
         log_end_msg
     elif [ -f "${V2}/state.tar.gz" ] || [ -f "${V2}/state.tar.gz.prev" ]; then
         log_begin_msg "Hydrating appliance Tier 1 state from ${DEV}"
-        if extract_verified_tar "${V2}/state.tar.gz" "${V2}/state.tar.gz.sha256" "${V2}/state.tar.gz.prev" "${V2}/state.tar.gz.prev.sha256"; then
+        if extract_verified_tar "${V2}/state.tar.gz" "${V2}/state.tar.gz.sha256"; then
             klog "Hydrated primary state.tar.gz from ${DEV}"
             write_status "ok" "state.tar.gz" "${DEV}" "Hydrated primary state.tar.gz"
         elif extract_verified_tar "${V2}/state.tar.gz.prev" "${V2}/state.tar.gz.prev.sha256"; then

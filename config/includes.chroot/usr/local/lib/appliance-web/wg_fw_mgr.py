@@ -385,6 +385,7 @@ _FW_ROLLBACK_STATE = {
     "timer": None,
     "prev_nft": None,
     "prev_json": None,
+    "has_state_file": False,
 }
 
 
@@ -454,6 +455,14 @@ def _arm_fw_systemd_rollback(rollback_sec) -> bool:
 def get_firewall_rollback_status() -> dict:
     with _FW_ROLLBACK_LOCK:
         if _FW_ROLLBACK_STATE["pending"]:
+            if _FW_ROLLBACK_STATE.get("has_state_file") and not FW_ROLLBACK_STATE_FILE.is_file():
+                _FW_ROLLBACK_STATE["pending"] = False
+                _FW_ROLLBACK_STATE["deadline"] = 0.0
+                _FW_ROLLBACK_STATE["timer"] = None
+                _FW_ROLLBACK_STATE["prev_nft"] = None
+                _FW_ROLLBACK_STATE["prev_json"] = None
+                _FW_ROLLBACK_STATE["has_state_file"] = False
+                return {"pending": False, "remaining_sec": 0}
             rem = max(0, int(_FW_ROLLBACK_STATE["deadline"] - time.monotonic()))
             return {"pending": rem > 0, "remaining_sec": rem}
     st = _read_fw_rollback_state_file()
@@ -475,6 +484,7 @@ def confirm_firewall_changes() -> dict:
         _FW_ROLLBACK_STATE["timer"] = None
         _FW_ROLLBACK_STATE["prev_nft"] = None
         _FW_ROLLBACK_STATE["prev_json"] = None
+        _FW_ROLLBACK_STATE["has_state_file"] = False
     return {"ok": True, "message": "Firewall rules confirmed; 60s auto-rollback canceled."}
 
 
@@ -503,6 +513,13 @@ def run_persisted_fw_rollback():
     _perform_fw_rollback()
 
 
+def _apply_ip_forward(enabled: bool):
+    fwd_val = "1" if enabled else "0"
+    SYSCTL_FWD.parent.mkdir(parents=True, exist_ok=True)
+    SYSCTL_FWD.write_text(f"net.ipv4.ip_forward = {fwd_val}\n", encoding="utf-8")
+    _run(["sysctl", "-w", f"net.ipv4.ip_forward={fwd_val}"])
+
+
 def _perform_fw_rollback():
     with _FW_ROLLBACK_LOCK:
         if not _FW_ROLLBACK_STATE["pending"]:
@@ -514,15 +531,17 @@ def _perform_fw_rollback():
         _FW_ROLLBACK_STATE["timer"] = None
         _FW_ROLLBACK_STATE["prev_nft"] = None
         _FW_ROLLBACK_STATE["prev_json"] = None
+        _FW_ROLLBACK_STATE["has_state_file"] = False
 
     _unlink_fw_rollback_state_file()
-    cfg = load_fw_config()
 
     with _config_lock():
         if prev_json is not None:
             FW_JSON.write_text(prev_json, encoding="utf-8")
         else:
             FW_JSON.unlink(missing_ok=True)
+        restored_cfg = load_fw_config()
+        _apply_ip_forward(bool(restored_cfg.get("ip_forward", True)))
         if prev_nft is not None:
             NFT_CONF.write_text(prev_nft, encoding="utf-8")
             os.chmod(NFT_CONF, 0o755)
@@ -1268,16 +1287,16 @@ def get_system_builtin_rules(fw_cfg: dict) -> list:
     if transit_if:
         rows.append({"chain": "input", "in_iface": transit_if, "src": "any", "proto": "tcp", "dport": "179", "action": "accept", "counter": "bgp_in", "desc": "BIRD 2 eBGP peer (RouterOS CHR)"})
     if rfc1918_only:
-        rows.append({"chain": "input", "in_iface": "any", "src": "RFC1918", "proto": "tcp", "dport": "22, 8080", "action": "accept", "counter": "mgmt_in", "desc": "SSH & Web UI (private LAN/VPN only)"})
+        rows.append({"chain": "input", "in_iface": "any", "src": "RFC1918", "proto": "tcp", "dport": "22, 8080, 8443", "action": "accept", "counter": "mgmt_in", "desc": "SSH & Web UI (private LAN/VPN only)"})
         rows.append({"chain": "input", "in_iface": "any", "src": "RFC1918 / Link-Local", "proto": "udp", "dport": "5353, 5355, 18899", "action": "accept", "counter": "", "desc": "mDNS, LLMNR & LAN Discovery (private LAN only)"})
-        rows.append({"chain": "input", "in_iface": "any", "src": "!RFC1918", "proto": "tcp", "dport": "22, 8080", "action": "drop", "counter": "", "desc": "Block public WAN access to SSH/Web"})
+        rows.append({"chain": "input", "in_iface": "any", "src": "!RFC1918", "proto": "tcp", "dport": "22, 8080, 8443", "action": "drop", "counter": "", "desc": "Block public WAN access to SSH/Web"})
     elif input_pol == "drop":
         if lan_if:
-            rows.append({"chain": "input", "in_iface": lan_if, "src": "any", "proto": "tcp", "dport": "22, 8080", "action": "accept", "counter": "mgmt_in", "desc": "Anti-lockout LAN management"})
+            rows.append({"chain": "input", "in_iface": lan_if, "src": "any", "proto": "tcp", "dport": "22, 8080, 8443", "action": "accept", "counter": "mgmt_in", "desc": "Anti-lockout LAN management"})
             rows.append({"chain": "input", "in_iface": lan_if, "src": "any", "proto": "udp", "dport": "5353, 5355, 18899", "action": "accept", "counter": "", "desc": "LAN mDNS, LLMNR & Discovery"})
-        rows.append({"chain": "input", "in_iface": "wg*", "src": "any", "proto": "tcp", "dport": "22, 8080", "action": "accept", "counter": "mgmt_in", "desc": "Anti-lockout WireGuard management"})
+        rows.append({"chain": "input", "in_iface": "wg*", "src": "any", "proto": "tcp", "dport": "22, 8080, 8443", "action": "accept", "counter": "mgmt_in", "desc": "Anti-lockout WireGuard management"})
     if protect_wan and wan_if:
-        rows.append({"chain": "input", "in_iface": wan_if, "src": "any", "proto": "tcp", "dport": "22, 8080", "action": "drop", "counter": "", "desc": "Drop WAN management ports"})
+        rows.append({"chain": "input", "in_iface": wan_if, "src": "any", "proto": "tcp", "dport": "22, 8080, 8443", "action": "drop", "counter": "", "desc": "Drop WAN management ports"})
 
     ss_linked = build_ss_share_linked_rules()
     if ss_linked:
@@ -1430,22 +1449,22 @@ def render_nftables_conf(fw_cfg: dict) -> str:
     if transit_if:
         input_rules.append(f'iifname "{transit_if}" tcp dport 179 counter name bgp_in accept comment "bird-ebgp"')
 
-    # Always restrict management ports (22/8080) & LAN discovery (18899/5353/5355) to RFC1918 / link-local sources
+    # Always restrict management ports (22/8080/8443) & LAN discovery (18899/5353/5355) to RFC1918 / link-local sources
     if rfc1918_only:
-        input_rules.append('ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } tcp dport { 22, 8080 } counter name mgmt_in accept comment "rfc1918-mgmt"')
+        input_rules.append('ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } tcp dport { 22, 8080, 8443 } counter name mgmt_in accept comment "rfc1918-mgmt"')
         input_rules.append('ip saddr { 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 } udp dport { 5353, 5355, 18899 } accept comment "rfc1918-discovery"')
         input_rules.append('ip6 saddr fe80::/10 udp dport { 5353, 5355 } accept comment "linklocal-mdns"')
-        input_rules.append('ip6 saddr fe80::/10 tcp dport { 22, 8080 } counter name mgmt_in accept comment "linklocal-mgmt"')
-        input_rules.append('tcp dport { 22, 8080 } drop comment "drop-non-rfc1918-mgmt"')
+        input_rules.append('ip6 saddr fe80::/10 tcp dport { 22, 8080, 8443 } counter name mgmt_in accept comment "linklocal-mgmt"')
+        input_rules.append('tcp dport { 22, 8080, 8443 } drop comment "drop-non-rfc1918-mgmt"')
         input_rules.append('udp dport 18899 drop comment "drop-non-rfc1918-discovery"')
     elif input_pol == "drop":
         if lan_if:
-            input_rules.append(f'iifname "{lan_if}" tcp dport {{ 22, 8080 }} counter name mgmt_in accept comment "anti-lockout-lan"')
+            input_rules.append(f'iifname "{lan_if}" tcp dport {{ 22, 8080, 8443 }} counter name mgmt_in accept comment "anti-lockout-lan"')
             input_rules.append(f'iifname "{lan_if}" udp dport {{ 5353, 5355, 18899 }} accept comment "lan-discovery"')
-        input_rules.append('iifname "wg*" tcp dport { 22, 8080 } counter name mgmt_in accept comment "anti-lockout-wg"')
+        input_rules.append('iifname "wg*" tcp dport { 22, 8080, 8443 } counter name mgmt_in accept comment "anti-lockout-wg"')
 
     if protect_wan_mgmt and wan_if:
-        input_rules.append(f'iifname "{wan_if}" tcp dport {{ 22, 8080 }} drop comment "protect-wan-mgmt"')
+        input_rules.append(f'iifname "{wan_if}" tcp dport {{ 22, 8080, 8443 }} drop comment "protect-wan-mgmt"')
         input_rules.append(f'iifname "{wan_if}" udp dport 18899 drop comment "protect-wan-discovery"')
 
     for r in wg_linked:
@@ -1791,10 +1810,7 @@ def apply_firewall_config(fw_cfg: dict, safe_mode: bool = True, rollback_sec: in
             except OSError:
                 pass
 
-        fwd_val = "1" if cfg.get("ip_forward", True) else "0"
-        SYSCTL_FWD.parent.mkdir(parents=True, exist_ok=True)
-        SYSCTL_FWD.write_text(f"net.ipv4.ip_forward = {fwd_val}\n", encoding="utf-8")
-        _run(["sysctl", "-w", f"net.ipv4.ip_forward={fwd_val}"])
+        _apply_ip_forward(bool(cfg.get("ip_forward", True)))
 
         APP_CONF_DIR.mkdir(parents=True, exist_ok=True)
         prev_nft = NFT_CONF.read_text(encoding="utf-8") if NFT_CONF.is_file() else None
@@ -1833,6 +1849,7 @@ def apply_firewall_config(fw_cfg: dict, safe_mode: bool = True, rollback_sec: in
         _stop_fw_rollback_unit()
         _unlink_fw_rollback_state_file()
         external = False
+        state_ok = False
         if safe_mode:
             try:
                 _write_fw_rollback_state_file({
@@ -1841,6 +1858,7 @@ def apply_firewall_config(fw_cfg: dict, safe_mode: bool = True, rollback_sec: in
                     "prev_nft": prev_nft,
                     "prev_json": prev_json,
                 })
+                state_ok = True
                 external = _arm_fw_systemd_rollback(rollback_sec)
             except OSError:
                 external = False
@@ -1859,6 +1877,7 @@ def apply_firewall_config(fw_cfg: dict, safe_mode: bool = True, rollback_sec: in
                 _FW_ROLLBACK_STATE["deadline"] = time.monotonic() + rollback_sec
                 _FW_ROLLBACK_STATE["prev_nft"] = prev_nft
                 _FW_ROLLBACK_STATE["prev_json"] = prev_json
+                _FW_ROLLBACK_STATE["has_state_file"] = bool(state_ok)
                 if not external:
                     timer.start()
             else:
@@ -1867,6 +1886,7 @@ def apply_firewall_config(fw_cfg: dict, safe_mode: bool = True, rollback_sec: in
                 _FW_ROLLBACK_STATE["timer"] = None
                 _FW_ROLLBACK_STATE["prev_nft"] = None
                 _FW_ROLLBACK_STATE["prev_json"] = None
+                _FW_ROLLBACK_STATE["has_state_file"] = False
 
     return {
         "ok": True,
