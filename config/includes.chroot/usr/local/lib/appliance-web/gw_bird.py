@@ -3,7 +3,6 @@ BIRD 2 eBGP control plane: nchnroutes generation, RouterOS BGP script, non-China
 """
 
 import datetime
-import grp
 import ipaddress
 import json
 import os
@@ -14,13 +13,18 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import applog
 import gw_common
 import gw_profile
 import gw_ssshare
 import appinfo
 import metrics_logs_mgr
-import persistence_mgr
+import pm_boot
 
+
+
+
+log = applog.get_logger(__name__)
 
 BIRD_CONF = Path("/etc/bird/bird.conf")
 
@@ -458,8 +462,8 @@ def load_bird_route_config() -> dict:
             if isinstance(loaded, dict):
                 raw = loaded
                 cfg.update(loaded)
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Corrupt %s, falling back to defaults: %s", BIRD_ROUTES_CONF, exc)
     preset = str(cfg.get("schedule_preset") or "weekly").strip()
     if preset not in (*BIRD_SCHEDULE_PRESETS.keys(), "custom"):
         preset = "weekly"
@@ -724,7 +728,7 @@ def run_scheduled_bird_route_sync() -> dict:
         )
         synced_tier2 = False
         if cfg.get("sync_tier2_after"):
-            sync_res = persistence_mgr.sync_cache(force=False)
+            sync_res = pm_boot.sync_cache(force=False)
             synced_tier2 = bool(sync_res.get("ok"))
         res["synced_tier2"] = synced_tier2
         _write_bird_routes_last(
@@ -851,8 +855,8 @@ def generate_and_apply_bird_routes(
                     "extra_exclude": extra_exclude,
                 }
             )
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Failed to persist bird route config: %s", exc)
     _write_bird_routes_last(
         {
             "ok": True,

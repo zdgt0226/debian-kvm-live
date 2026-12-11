@@ -1209,6 +1209,7 @@
           <button type="button" class="subtab active" data-sub="gw-proxy" data-i18n="sub_gw_proxy">Proxy Engine &amp; Config</button>
           <button type="button" class="subtab" data-sub="gw-ss" data-i18n="sub_gw_ss">Shadowsocks Share</button>
           <button type="button" class="subtab" data-sub="gw-bird" data-i18n="sub_gw_bird">BIRD 2 BGP</button>
+          <button type="button" class="subtab" data-sub="gw-split" data-i18n="sub_gw_split">Split Rules</button>
         </div>
 
         <!-- Sub 3A: Streamlined Transparent Gateway (Fixed TPROXY/eBPF · Subscriptions · Nodes & Monitor · Routing) -->
@@ -2551,6 +2552,40 @@
               </div>
             </div>
           </div>
+        </div>
+        <!-- Sub 3D: Split-Tunneling Rules (分流规则) — presets + custom rules with node targets -->
+        <div id="sub-gw-split" class="hidden">
+          <section class="card">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="split_title">Split-Tunneling Rules</h2>
+                <span class="badge" id="splitEngineBadge"></span>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnSplitRefresh" data-i18n="split_refresh">Refresh</button>
+            </div>
+            <p class="muted" style="margin:0 0 10px;" data-i18n="split_desc">Pick a target for each preset or custom rule; changes are compiled into the gateway profile and applied immediately.</p>
+            <div id="splitPresetGrid" style="display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:10px;"></div>
+          </section>
+          <section class="card">
+            <div class="card-head"><h2 data-i18n="split_rules_title">Custom Rules</h2></div>
+            <div id="splitRulesList"></div>
+            <div style="display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:8px; margin-top:10px;">
+              <div class="field"><label class="lbl" data-i18n="split_rule_name">Rule name</label><input type="text" id="splitNewName" maxlength="80"></div>
+              <div class="field"><label class="lbl" data-i18n="split_rule_type">Match type</label>
+                <select id="splitNewType">
+                  <option value="domain_suffix" data-i18n="split_type_suffix">Domain suffix</option>
+                  <option value="domain" data-i18n="split_type_domain">Exact domain</option>
+                  <option value="domain_keyword" data-i18n="split_type_keyword">Domain keyword</option>
+                  <option value="ip_cidr" data-i18n="split_type_cidr">IP CIDR</option>
+                </select>
+              </div>
+              <div class="field"><label class="lbl" data-i18n="split_target">Target</label><select id="splitNewTarget"></select></div>
+            </div>
+            <div class="field" style="margin-top:8px;"><label class="lbl" data-i18n="split_rule_values">Values (one per line)</label><textarea id="splitNewValues" rows="4" class="mono"></textarea></div>
+            <div class="row" style="justify-content:flex-end; margin-top:10px;">
+              <button type="button" class="btn btn-primary btn-sm" id="btnSplitAdd" data-i18n="split_btn_add">Add rule</button>
+            </div>
+          </section>
         </div>
       </div>
 

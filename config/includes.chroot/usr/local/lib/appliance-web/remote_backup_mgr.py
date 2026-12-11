@@ -38,6 +38,8 @@ from pathlib import Path
 
 import appinfo
 import persistence_mgr
+import pm_backup_stream
+
 
 REMOTE_BACKUP_CONF = Path("/etc/appliance/remote-backup.json")
 REMOTE_BACKUP_LAST_FILE = Path("/run/appliance-remote-backup-last.json")
@@ -1122,7 +1124,7 @@ def restore_remote_backup(filename: str = "") -> dict:
         if not (200 <= st < 300):
             raise RuntimeError(f"HTTP GET failed (HTTP {st}).")
 
-    imp = persistence_mgr.import_state_bytes(raw)
+    imp = pm_backup_stream.import_state_bytes(raw)
     imp["source"] = target_name or url
     imp["message"] = f"Downloaded & staged remote backup ({imp['file_count']} files) to {imp['device']}. Reboot to activate."
     return imp

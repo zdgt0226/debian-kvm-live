@@ -85,6 +85,25 @@ if [ -n "${WEB_VER}" ]; then
 fi
 ok "No hardcoded appliance version in web assets"
 
+# 5c. Python static analysis (pyflakes): undefined names, unused imports, redefinitions
+if python3 -m pyflakes --version >/dev/null 2>&1; then
+    PY_TARGETS=(config/includes.chroot/usr/local/lib/appliance-web/*.py tests/test_v4_appliance.py)
+    while IFS= read -r f; do
+        if head -n 1 "$f" 2>/dev/null | grep -q "python3"; then
+            PY_TARGETS+=("$f")
+        fi
+    done < <(find config/includes.chroot/usr/local/sbin -type f -print)
+    # shellcheck disable=SC2086
+    PY_OUT="$(python3 -m pyflakes ${PY_TARGETS[@]} 2>&1)" && PY_RC=0 || PY_RC=$?
+    if [ "${PY_RC}" -ne 0 ] || [ -n "${PY_OUT}" ]; then
+        [ -n "${PY_OUT}" ] && echo "${PY_OUT}" >&2
+        fail "pyflakes reported issues (run: python3 -m pyflakes <files>)"
+    fi
+    ok "pyflakes static analysis clean (${#PY_TARGETS[@]} files)"
+else
+    echo "[SKIP] python3-pyflakes not installed (apt: python3-pyflakes); skipping pyflakes gate"
+fi
+
 # 6. Python unit tests (with PYTHONDONTWRITEBYTECODE=1)
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/test_v4_appliance.py || fail "unittest failed"
 ok "Python unit tests passed"

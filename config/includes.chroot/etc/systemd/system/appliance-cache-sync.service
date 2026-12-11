@@ -4,4 +4,4 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/usr/bin/python3 -c "import sys; sys.path.insert(0, '/usr/local/lib/appliance-web'); import persistence_mgr; print(persistence_mgr.sync_cache())"
+ExecStart=/usr/bin/python3 -c "import sys; sys.path.insert(0, '/usr/local/lib/appliance-web'); import persistence_mgr, pm_boot; print(pm_boot.sync_cache())"

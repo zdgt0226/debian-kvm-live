@@ -18,11 +18,15 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import applog
 import gw_common
 import gw_profile
 import gw_telemetry
 import metrics_logs_mgr
 
+
+
+log = applog.get_logger(__name__)
 
 SS_SHARE_CONF = Path("/etc/appliance/proxy/ss-share.json")
 
@@ -128,8 +132,8 @@ def load_ss_share_config() -> dict:
     if SS_SHARE_CONF.is_file():
         try:
             return normalize_ss_share_config(json.loads(SS_SHARE_CONF.read_text(encoding="utf-8")))
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Corrupt %s, falling back to defaults: %s", SS_SHARE_CONF, exc)
     return default_ss_share_config()
 
 def _save_ss_share_file(cfg: dict) -> dict:
@@ -657,8 +661,8 @@ def update_ss_share_config(payload: dict, apply_live: bool = True) -> dict:
     fw_msg = ""
     if apply_live and shutil.which("nft"):
         try:
-            import wg_fw_mgr
-            fw_res = wg_fw_mgr.sync_ss_share_firewall()
+            import fw_rules
+            fw_res = fw_rules.sync_ss_share_firewall()
             if fw_res.get("applied"):
                 fw_msg = " Updated appliance_fw."
         except Exception as exc:

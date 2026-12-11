@@ -11,11 +11,16 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import applog
 import gw_common
 import gw_profile
 import metrics_logs_mgr
-import singbox_codec
+import sb_compile
+import sb_nodes
 
+
+
+log = applog.get_logger(__name__)
 
 SUB_SYNC_TIMER_DROPIN = Path("/run/systemd/system/appliance-sub-sync.timer.d/override.conf")
 
@@ -43,8 +48,8 @@ def reconcile_sub_sync_timer() -> dict:
             for s in (prof.get("subscriptions") or []):
                 if s.get("enabled", True) and _normalize_sub_schedule(s.get("update_schedule")) != "manual":
                     auto_count += 1
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Failed reading gateway profile while reconciling subscription timer: %s", exc)
 
     has_systemd = Path("/run/systemd/system").is_dir()
     if auto_count > 0:
@@ -157,11 +162,11 @@ def sync_subscription(
         if not sid:
             sid = "sub-" + hashlib.sha256(f"{target_url}:{time.time()}".encode("utf-8")).hexdigest()[:8]
 
-    fetched = singbox_codec.fetch_and_parse_subscription(target_url)
+    fetched = sb_nodes.fetch_and_parse_subscription(target_url)
     raw_nodes = fetched.get("outbounds") or []
     warns = list(fetched.get("warnings") or [])
     if eng == "mirage-rs":
-        compat = [ob for ob in raw_nodes if str(ob.get("type") or "").lower() in singbox_codec.MIRAGE_SUPPORTED_NODE_TYPES]
+        compat = [ob for ob in raw_nodes if str(ob.get("type") or "").lower() in sb_compile.MIRAGE_SUPPORTED_NODE_TYPES]
         skipped = len(raw_nodes) - len(compat)
         if skipped > 0:
             warns.append(f"Skipped {skipped} non-Mirage node(s); Mirage-rs supports mirage/pyreality/shadowsocks/wireguard.")

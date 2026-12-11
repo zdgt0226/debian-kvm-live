@@ -1,0 +1,615 @@
+"""
+Backup bundle export/import and VM image streaming: bounded readers, clean-state reconstruction, buffered import validation and image upload to /v2/images + /run/vm.
+"""
+
+import contextlib
+import gzip
+import hashlib
+import io
+import json
+import os
+import re
+import socket
+import tarfile
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+import persistence_mgr
+import pm_boot
+
+
+class _BoundedReader:
+    """File-like wrapper capping reads to exact Content-Length bytes (non-seeking streaming)."""
+
+    def __init__(self, rfile, limit: int):
+        self._rfile = rfile
+        self.remaining = max(0, int(limit))
+        self.bytes_read = 0
+
+    def read(self, size: int = -1) -> bytes:
+        if self.remaining <= 0:
+            return b""
+        if size is None or size < 0 or size > self.remaining:
+            size = self.remaining
+        data = self._rfile.read(size)
+        if not data:
+            return b""
+        self.remaining -= len(data)
+        self.bytes_read += len(data)
+        return data
+
+def _sync_image_to_ram_best_effort(src_path: Path, clean_name: str) -> str:
+    """Copy a persisted VM image into /run/vm/<clean_name> atomically if RAM & tmpfs headroom allow."""
+    persistence_mgr.RAM_VM_DIR.mkdir(parents=True, exist_ok=True)
+    ram_dst = persistence_mgr.RAM_VM_DIR / clean_name
+    ram_tmp = persistence_mgr.RAM_VM_DIR / f".{clean_name}.tmp"
+    try:
+        st_src = src_path.stat()
+        alloc_bytes = st_src.st_blocks * 512 if st_src.st_blocks else st_src.st_size
+        avail_ram = pm_boot._mem_available_bytes()
+        vfs = os.statvfs(str(persistence_mgr.RAM_VM_DIR))
+        avail_tmpfs = vfs.f_bavail * vfs.f_frsize
+        if avail_ram and avail_ram < alloc_bytes + (256 * 1024 * 1024):
+            return f"low RAM ({avail_ram // (1024 * 1024)} MiB); reboot to load"
+        if avail_tmpfs < alloc_bytes + (16 * 1024 * 1024):
+            return f"low /run/vm tmpfs ({avail_tmpfs // (1024 * 1024)} MiB); reboot to load"
+        cp_r = persistence_mgr._run(["cp", "--sparse=always", "-p", str(src_path), str(ram_tmp)], timeout=120)
+        if cp_r.returncode == 0 and ram_tmp.is_file():
+            os.replace(ram_tmp, ram_dst)
+            return ""
+        ram_tmp.unlink(missing_ok=True)
+        return (cp_r.stderr or cp_r.stdout or f"exit {cp_r.returncode}").strip()
+    except Exception as exc:
+        ram_tmp.unlink(missing_ok=True)
+        return str(exc)
+
+def list_exportable_vm_images(include_usb: bool = True) -> dict:
+    """List VM disk images available for optional bundling into backup export."""
+    by_name = {}
+    if persistence_mgr.RAM_VM_DIR.is_dir():
+        for fp in sorted(persistence_mgr.RAM_VM_DIR.iterdir(), key=lambda p: p.name):
+            if not fp.is_file() or fp.name.startswith("."):
+                continue
+            try:
+                clean = _validate_image_name(fp.name)
+            except ValueError:
+                continue
+            by_name[clean] = {"name": clean, "size": fp.stat().st_size, "source": "ram"}
+
+    if include_usb and persistence_mgr.find_persistence_device():
+        try:
+            with persistence_mgr.appliance_lock():
+                with persistence_mgr.mount_persistence("ro") as (mnt, _dev):
+                    img_dir = mnt / "v2" / "images"
+                    if img_dir.is_dir():
+                        for fp in sorted(img_dir.iterdir(), key=lambda p: p.name):
+                            if not fp.is_file() or fp.name.startswith("."):
+                                continue
+                            try:
+                                clean = _validate_image_name(fp.name)
+                            except ValueError:
+                                continue
+                            # Prefer committed USB copy as canonical export source
+                            by_name[clean] = {"name": clean, "size": fp.stat().st_size, "source": "usb"}
+        except Exception:
+            pass
+
+    items = [by_name[k] for k in sorted(by_name)]
+    return {
+        "ok": True,
+        "images": items,
+        "count": len(items),
+        "total_size": sum(int(i["size"]) for i in items),
+    }
+
+def stream_backup_export(out_stream, include_images: bool = False, root_dir: Path = persistence_mgr.ROOT_DIR) -> dict:
+    """Stream Tier 1 config backup (and optionally Tier 3 VM disk images under v2/images/) to out_stream."""
+    if not include_images:
+        raw, sha_hex, meta = persistence_mgr.build_tar_bytes("tier1", root_dir=root_dir)
+        out_stream.write(raw)
+        return {**meta, "sha256": sha_hex, "includes_images": False, "image_count": 0, "images": []}
+
+    manifest = persistence_mgr.load_manifest()
+    paths = manifest.get("tier1_paths", [])
+    excludes = manifest.get("tier1_excludes", [])
+    files = persistence_mgr._collect_manifest_files(paths, excludes, root_dir=root_dir)
+
+    with contextlib.ExitStack() as stack:
+        img_sources = {}
+        if persistence_mgr.RAM_VM_DIR.is_dir():
+            for fp in sorted(persistence_mgr.RAM_VM_DIR.iterdir(), key=lambda p: p.name):
+                if not fp.is_file() or fp.name.startswith("."):
+                    continue
+                try:
+                    clean = _validate_image_name(fp.name)
+                except ValueError:
+                    continue
+                img_sources[clean] = fp
+
+        if persistence_mgr.find_persistence_device():
+            # Brief metadata inspection of USB images; hold the lock for the whole
+            # stream only when a USB-only (or size-mismatched) image must be read from USB.
+            usb_needed = False
+            with persistence_mgr.appliance_lock():
+                with persistence_mgr.mount_persistence("ro") as (mnt, _dev):
+                    img_dir = mnt / "v2" / "images"
+                    if img_dir.is_dir():
+                        for fp in sorted(img_dir.iterdir(), key=lambda p: p.name):
+                            if not fp.is_file() or fp.name.startswith("."):
+                                continue
+                            try:
+                                clean = _validate_image_name(fp.name)
+                            except ValueError:
+                                continue
+                            ram_fp = img_sources.get(clean)
+                            if ram_fp is None or ram_fp.stat().st_size != fp.stat().st_size:
+                                usb_needed = True
+                                break
+            if usb_needed:
+                stack.enter_context(persistence_mgr.appliance_lock())
+                mnt, _dev = stack.enter_context(persistence_mgr.mount_persistence("ro"))
+                img_dir = mnt / "v2" / "images"
+                if img_dir.is_dir():
+                    for fp in sorted(img_dir.iterdir(), key=lambda p: p.name):
+                        if not fp.is_file() or fp.name.startswith("."):
+                            continue
+                        try:
+                            clean = _validate_image_name(fp.name)
+                        except ValueError:
+                            continue
+                        img_sources[clean] = fp
+
+        img_list = [(name, img_sources[name], img_sources[name].stat().st_size) for name in sorted(img_sources)]
+        meta = {
+            "schema_version": 2,
+            "tier": "tier1",
+            "hostname": socket.gethostname(),
+            "file_count": len(files),
+            "includes_images": bool(img_list),
+            "image_count": len(img_list),
+            "images": [{"name": n, "size": sz} for n, _fp, sz in img_list],
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+        with gzip.GzipFile(filename="", mode="wb", fileobj=out_stream, compresslevel=1) as gz:
+            with tarfile.open(fileobj=gz, mode="w|") as tf:
+                meta_bytes = (json.dumps(meta, indent=2) + "\n").encode("utf-8")
+                mi = tarfile.TarInfo("manifest.json")
+                mi.size = len(meta_bytes)
+                mi.mode = 0o644
+                mi.mtime = int(time.time())
+                tf.addfile(mi, io.BytesIO(meta_bytes))
+
+                for rel, fp in files:
+                    ti = tf.gettarinfo(str(fp), arcname=rel)
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = "root"
+                    ti.gname = "root"
+                    with fp.open("rb") as f:
+                        tf.addfile(ti, f)
+
+                for name, fp, sz in img_list:
+                    ti = tarfile.TarInfo(f"v2/images/{name}")
+                    ti.size = sz
+                    ti.mode = 0o644
+                    ti.mtime = int(fp.stat().st_mtime)
+                    ti.uid = 0
+                    ti.gid = 0
+                    ti.uname = "root"
+                    ti.gname = "root"
+                    with fp.open("rb") as f:
+                        tf.addfile(ti, f)
+
+        return meta
+
+def _parse_bundle_image_member(rel_name: str):
+    """If rel_name is under v2/images/<file> or run/vm/<file>, return ('image', clean) or ('sidecar', fname)."""
+    for prefix in ("v2/images/", "run/vm/"):
+        if rel_name.startswith(prefix):
+            rest = rel_name[len(prefix):]
+            if not rest or "/" in rest:
+                raise ValueError(f"Unsafe nested image entry in archive: {rel_name}")
+            if rest.endswith(".sha256") or rest.endswith(".prev"):
+                return "sidecar", rest
+            return "image", _validate_image_name(rest)
+    return None, None
+
+def _build_clean_state(tier1_entries, orig_meta) -> bytes:
+    """Rebuild a clean pure-Tier-1 state.tar.gz so /v2/state.tar.gz stays slim for initramfs hydration."""
+    clean_meta = {
+        "schema_version": 2,
+        "tier": "tier1",
+        "hostname": str(orig_meta.get("hostname") or socket.gethostname()),
+        "file_count": len(tier1_entries),
+        "created_at": str(orig_meta.get("created_at") or datetime.now(timezone.utc).isoformat()),
+    }
+    state_buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=state_buf) as gz:
+        with tarfile.open(fileobj=gz, mode="w") as out_tf:
+            mb = (json.dumps(clean_meta, indent=2) + "\n").encode("utf-8")
+            mi = tarfile.TarInfo("manifest.json")
+            mi.size = len(mb)
+            mi.mode = 0o644
+            mi.mtime = int(time.time())
+            out_tf.addfile(mi, io.BytesIO(mb))
+            for rel, mode, mtime, data in tier1_entries:
+                ti = tarfile.TarInfo(rel)
+                ti.size = len(data)
+                ti.mode = mode
+                ti.mtime = mtime
+                ti.uid = 0
+                ti.gid = 0
+                ti.uname = "root"
+                ti.gname = "root"
+                out_tf.addfile(ti, io.BytesIO(data))
+    return state_buf.getvalue()
+
+def _import_backup_buffered(raw_buf: bytes, allowed_roots, excludes) -> dict:
+    """Small bundle path: parse/validate entirely in RAM, lock only for the atomic USB commit."""
+    tier1_entries = []
+    ram_images = []  # (clean_name, data, sha_hex)
+    tier1_uncompressed = 0
+    total_members = 0
+    orig_meta = {}
+    with tarfile.open(fileobj=io.BytesIO(raw_buf), mode="r|gz") as tf:
+        for member in tf:
+            total_members += 1
+            if total_members > persistence_mgr.MAX_TAR_MEMBERS:
+                raise ValueError(f"Archive exceeds maximum member limit ({persistence_mgr.MAX_TAR_MEMBERS})")
+            if member.size < 0:
+                raise ValueError(f"Invalid negative member size in archive: {member.name}")
+            name = member.name.lstrip("./") if member.name.startswith("./") else member.name
+            if not name or name == ".":
+                continue
+            if member.name.startswith("/") or ".." in Path(name).parts:
+                raise ValueError(f"Unsafe path traversal entry in archive: {member.name}")
+            if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
+                raise ValueError(f"Disallowed special/link entry in archive: {member.name}")
+            if member.isdir():
+                continue
+            if name == "manifest.json":
+                if member.size > 256 * 1024:
+                    raise ValueError("manifest.json exceeds 256 KiB limit")
+                fobj = tf.extractfile(member)
+                if fobj:
+                    orig_meta = json.loads(fobj.read(256 * 1024).decode("utf-8"))
+                continue
+            img_kind, img_name = _parse_bundle_image_member(name)
+            if img_kind == "sidecar":
+                continue
+            if img_kind == "image":
+                fobj = tf.extractfile(member)
+                if fobj is None:
+                    raise ValueError(f"Unable to read image member: {name}")
+                data = fobj.read()
+                ram_images.append((img_name, data, hashlib.sha256(data).hexdigest()))
+                continue
+            if not persistence_mgr._is_allowed_path(name, allowed_roots, excludes):
+                raise ValueError(f"Disallowed path in Tier 1 archive: {name}")
+            tier1_uncompressed += member.size
+            if tier1_uncompressed > persistence_mgr.MAX_TAR_UNCOMPRESSED_BYTES:
+                raise ValueError(
+                    f"Tier 1 config uncompressed size exceeds "
+                    f"{persistence_mgr.MAX_TAR_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB limit"
+                )
+            fobj = tf.extractfile(member)
+            data = fobj.read() if fobj else b""
+            tier1_entries.append((name, (member.mode & 0o777) or 0o644, member.mtime or int(time.time()), data))
+
+    if not tier1_entries:
+        raise ValueError("Archive contains no valid Tier 1 configuration files.")
+    state_raw = _build_clean_state(tier1_entries, orig_meta)
+    info = persistence_mgr.validate_tar_bytes(state_raw, "tier1")
+
+    restored_images = []
+    ram_warnings = []
+    staged = []
+    with persistence_mgr.appliance_lock():
+        with persistence_mgr.mount_persistence("rw") as (mnt, dev):
+            v2_dir = mnt / "v2"
+            img_dir = v2_dir / "images"
+            try:
+                for img_name, data, sha_hex in ram_images:
+                    st_fs = os.statvfs(str(mnt))
+                    if st_fs.f_bavail * st_fs.f_frsize < len(data) + (32 * 1024 * 1024):
+                        raise RuntimeError(
+                            f"Insufficient free space on {dev} for VM image '{img_name}' "
+                            f"({len(data) // (1024 * 1024)} MiB)."
+                        )
+                    img_dir.mkdir(parents=True, exist_ok=True)
+                    tmp = img_dir / f".{img_name}.restore.tmp"
+                    with tmp.open("wb") as fout:
+                        fout.write(data)
+                        fout.flush()
+                        os.fsync(fout.fileno())
+                    staged.append((tmp, img_dir / img_name, sha_hex, len(data), img_name))
+                if (v2_dir / "state.tar.gz").is_file():
+                    persistence_mgr._archive_state_to_history(v2_dir)
+                persistence_mgr._atomic_write_with_prev(v2_dir / "state.tar.gz", state_raw, info["sha256"])
+                for tmp, dst, sha_hex, sz, img_name in staged:
+                    persistence_mgr._rotate_tmp_into_place(tmp, dst, sha_hex, write_sha=True)
+                    warn = _sync_image_to_ram_best_effort(dst, img_name)
+                    if warn:
+                        ram_warnings.append(f"{img_name}: {warn}")
+                    restored_images.append({"name": img_name, "size": sz, "sha256": sha_hex})
+            except Exception:
+                for tmp, _d, _s, _z, _n in staged:
+                    tmp.unlink(missing_ok=True)
+                raise
+
+    img_names = [x["name"] for x in restored_images]
+    img_note = f" + {len(restored_images)} VM image(s) ({', '.join(img_names)})" if restored_images else ""
+    return {
+        "ok": True,
+        "device": dev,
+        "file_count": info["file_count"],
+        "image_count": len(restored_images),
+        "images": restored_images,
+        "ram_warnings": ram_warnings,
+        "sha256": info["sha256"],
+        "message": f"Validated & staged /v2/state.tar.gz ({info['file_count']} files){img_note} on {dev}. Reboot to activate.",
+    }
+
+def import_backup_stream(rfile, content_length: int) -> dict:
+    """Stream-validate & atomically restore Tier 1 state.tar.gz AND any bundled VM images (v2/images/*)."""
+    if content_length <= 0 or content_length > persistence_mgr.MAX_BACKUP_BUNDLE_UPLOAD_BYTES:
+        raise ValueError(
+            f"Backup archive must be between 1 B and {persistence_mgr.MAX_BACKUP_BUNDLE_UPLOAD_BYTES // (1024 * 1024)} MiB."
+        )
+
+    manifest = persistence_mgr.load_manifest()
+    allowed_roots = manifest.get("tier1_paths", [])
+    excludes = manifest.get("tier1_excludes", [])
+
+    bounded = _BoundedReader(rfile, content_length)
+
+    # Standard Tier 1 backups (<= 16 MiB): slurp slow network stream into RAM first,
+    # validate outside appliance_lock(), and lock only for the fast atomic commit.
+    if content_length <= 16 * 1024 * 1024:
+        raw_buf = bounded.read()
+        return _import_backup_buffered(raw_buf, allowed_roots, excludes)
+
+    staged_images = []  # list of (tmp_path, dst_path, sha_hex, size, clean_name)
+    tier1_entries = []  # list of (rel_name, mode, mtime, raw_bytes)
+    tier1_uncompressed = 0
+    total_members = 0
+    orig_meta = {}
+
+    with persistence_mgr.appliance_lock():
+        with persistence_mgr.mount_persistence("rw") as (mnt, dev):
+            v2_dir = mnt / "v2"
+            img_dir = v2_dir / "images"
+            try:
+                with tarfile.open(fileobj=bounded, mode="r|gz") as tf:
+                    for member in tf:
+                        total_members += 1
+                        if total_members > persistence_mgr.MAX_TAR_MEMBERS:
+                            raise ValueError(f"Archive exceeds maximum member limit ({persistence_mgr.MAX_TAR_MEMBERS})")
+                        if member.size < 0:
+                            raise ValueError(f"Invalid negative member size in archive: {member.name}")
+                        name = member.name.lstrip("./") if member.name.startswith("./") else member.name
+                        if not name or name == ".":
+                            continue
+                        if member.name.startswith("/") or ".." in Path(name).parts:
+                            raise ValueError(f"Unsafe path traversal entry in archive: {member.name}")
+                        if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
+                            raise ValueError(f"Disallowed special/link entry in archive: {member.name}")
+                        if member.isdir():
+                            continue
+
+                        if name == "manifest.json":
+                            if member.size > 256 * 1024:
+                                raise ValueError("manifest.json exceeds 256 KiB limit")
+                            fobj = tf.extractfile(member)
+                            if fobj:
+                                orig_meta = json.loads(fobj.read(256 * 1024).decode("utf-8"))
+                            continue
+
+                        img_kind, img_name = _parse_bundle_image_member(name)
+                        if img_kind == "sidecar":
+                            # Drain sidecar safely; we compute authoritative SHA-256 on stream
+                            fobj = tf.extractfile(member)
+                            if fobj:
+                                while fobj.read(65536):
+                                    pass
+                            continue
+                        if img_kind == "image":
+                            st_fs = os.statvfs(str(mnt))
+                            free_bytes = st_fs.f_bavail * st_fs.f_frsize
+                            if free_bytes < member.size + (32 * 1024 * 1024):
+                                raise RuntimeError(
+                                    f"Insufficient free space on {dev} for VM image '{img_name}' "
+                                    f"({member.size // (1024 * 1024)} MiB)."
+                                )
+                            img_dir.mkdir(parents=True, exist_ok=True)
+                            dst = img_dir / img_name
+                            tmp = img_dir / f".{img_name}.restore.tmp"
+                            h = hashlib.sha256()
+                            written = 0
+                            fobj = tf.extractfile(member)
+                            if fobj is None:
+                                raise ValueError(f"Unable to read image member: {name}")
+                            with tmp.open("wb") as fout:
+                                while True:
+                                    ck = fobj.read(65536)
+                                    if not ck:
+                                        break
+                                    h.update(ck)
+                                    fout.write(ck)
+                                    written += len(ck)
+                                fout.flush()
+                                os.fsync(fout.fileno())
+                            staged_images.append((tmp, dst, h.hexdigest(), written, img_name))
+                            continue
+
+                        if not persistence_mgr._is_allowed_path(name, allowed_roots, excludes):
+                            raise ValueError(f"Disallowed path in Tier 1 archive: {name}")
+                        tier1_uncompressed += member.size
+                        if tier1_uncompressed > persistence_mgr.MAX_TAR_UNCOMPRESSED_BYTES:
+                            raise ValueError(
+                                f"Tier 1 config uncompressed size exceeds "
+                                f"{persistence_mgr.MAX_TAR_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB limit"
+                            )
+                        fobj = tf.extractfile(member)
+                        data = fobj.read() if fobj else b""
+                        tier1_entries.append((name, (member.mode & 0o777) or 0o644, member.mtime or int(time.time()), data))
+
+                if not tier1_entries:
+                    raise ValueError("Archive contains no valid Tier 1 configuration files.")
+
+                # Rebuild a clean pure-Tier-1 state.tar.gz so /v2/state.tar.gz stays slim for initramfs hydration
+                clean_meta = {
+                    "schema_version": 2,
+                    "tier": "tier1",
+                    "hostname": str(orig_meta.get("hostname") or socket.gethostname()),
+                    "file_count": len(tier1_entries),
+                    "created_at": str(orig_meta.get("created_at") or datetime.now(timezone.utc).isoformat()),
+                }
+                state_buf = io.BytesIO()
+                with gzip.GzipFile(filename="", mode="wb", fileobj=state_buf) as gz:
+                    with tarfile.open(fileobj=gz, mode="w") as out_tf:
+                        mb = (json.dumps(clean_meta, indent=2) + "\n").encode("utf-8")
+                        mi = tarfile.TarInfo("manifest.json")
+                        mi.size = len(mb)
+                        mi.mode = 0o644
+                        mi.mtime = int(time.time())
+                        out_tf.addfile(mi, io.BytesIO(mb))
+                        for rel, mode, mtime, data in tier1_entries:
+                            ti = tarfile.TarInfo(rel)
+                            ti.size = len(data)
+                            ti.mode = mode
+                            ti.mtime = mtime
+                            ti.uid = 0
+                            ti.gid = 0
+                            ti.uname = "root"
+                            ti.gname = "root"
+                            out_tf.addfile(ti, io.BytesIO(data))
+
+                state_raw = state_buf.getvalue()
+                info = persistence_mgr.validate_tar_bytes(state_raw, "tier1")
+
+                # Atomic commit of Tier 1 state + all staged Tier 3 VM disk images
+                if (v2_dir / "state.tar.gz").is_file():
+                    persistence_mgr._archive_state_to_history(v2_dir)
+                persistence_mgr._atomic_write_with_prev(v2_dir / "state.tar.gz", state_raw, info["sha256"])
+
+                restored_images = []
+                ram_warnings = []
+                for tmp, dst, sha_hex, sz, img_name in staged_images:
+                    persistence_mgr._rotate_tmp_into_place(tmp, dst, sha_hex, write_sha=True)
+                    warn = _sync_image_to_ram_best_effort(dst, img_name)
+                    if warn:
+                        ram_warnings.append(f"{img_name}: {warn}")
+                    restored_images.append({"name": img_name, "size": sz, "sha256": sha_hex})
+            except Exception:
+                for tmp, _dst, _sha, _sz, _nm in staged_images:
+                    tmp.unlink(missing_ok=True)
+                raise
+
+    # Drain any trailing padding bytes so browser XHR receives response cleanly
+    while bounded.remaining > 0:
+        if not bounded.read(min(65536, bounded.remaining)):
+            break
+
+    img_names = [x["name"] for x in restored_images]
+    img_note = f" + {len(restored_images)} VM image(s) ({', '.join(img_names)})" if restored_images else ""
+    return {
+        "ok": True,
+        "device": dev,
+        "file_count": info["file_count"],
+        "image_count": len(restored_images),
+        "images": restored_images,
+        "ram_warnings": ram_warnings,
+        "sha256": info["sha256"],
+        "message": f"Validated & staged /v2/state.tar.gz ({info['file_count']} files){img_note} on {dev}. Reboot to activate.",
+    }
+
+def import_state_bytes(raw: bytes) -> dict:
+    """Validate uploaded Tier 1 state.tar.gz (or unified backup bundle) and stage to USB."""
+    return import_backup_stream(io.BytesIO(raw), len(raw))
+
+def _validate_image_name(name: str) -> str:
+    clean = Path(name).name
+    if not clean or clean != name or not re.match(r"^[a-zA-Z0-9._-]{1,96}$", clean):
+        raise ValueError("Invalid image filename")
+    if Path(clean).suffix.lower() not in persistence_mgr.ALLOWED_IMAGE_EXTS:
+        raise ValueError(f"Unsupported image extension (allowed: {', '.join(sorted(persistence_mgr.ALLOWED_IMAGE_EXTS))})")
+    return clean
+
+def stream_image_upload(name: str, rfile, content_length: int) -> dict:
+    """Stream large Tier 3 VM disk directly from HTTP socket to USB /v2/images/<name> (zero /run tmpfs buffer)."""
+    clean = _validate_image_name(name)
+    if content_length <= 0:
+        raise ValueError("Content-Length header must be > 0 for image upload")
+
+    with persistence_mgr.appliance_lock():
+        with persistence_mgr.mount_persistence("rw") as (mnt, dev):
+            st = os.statvfs(str(mnt))
+            free_bytes = st.f_bavail * st.f_frsize
+            if free_bytes < content_length + (32 * 1024 * 1024):
+                raise RuntimeError("Insufficient free space on LABEL=persistence for VM image upload")
+
+            img_dir = mnt / "v2" / "images"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            dst = img_dir / clean
+            tmp = img_dir / f".{clean}.tmp"
+            h = hashlib.sha256()
+            remaining = content_length
+            try:
+                with tmp.open("wb") as fout:
+                    while remaining > 0:
+                        chunk = rfile.read(min(65536, remaining))
+                        if not chunk:
+                            raise RuntimeError("Client disconnected during image upload")
+                        h.update(chunk)
+                        fout.write(chunk)
+                        remaining -= len(chunk)
+                    fout.flush()
+                    os.fsync(fout.fileno())
+            except Exception:
+                tmp.unlink(missing_ok=True)
+                raise
+
+            sha_hex = h.hexdigest()
+            persistence_mgr._rotate_tmp_into_place(tmp, dst, sha_hex, write_sha=True)
+
+            # Refresh /run/vm/<clean> atomically only when RAM & /run/vm tmpfs headroom are sufficient
+            persistence_mgr.RAM_VM_DIR.mkdir(parents=True, exist_ok=True)
+            ram_dst = persistence_mgr.RAM_VM_DIR / clean
+            ram_tmp = persistence_mgr.RAM_VM_DIR / f".{clean}.tmp"
+            ram_warn = ""
+            try:
+                st_src = dst.stat()
+                alloc_bytes = st_src.st_blocks * 512 if st_src.st_blocks else st_src.st_size
+                avail_ram = pm_boot._mem_available_bytes()
+                vfs = os.statvfs(str(persistence_mgr.RAM_VM_DIR))
+                avail_tmpfs = vfs.f_bavail * vfs.f_frsize
+                if avail_ram and avail_ram < alloc_bytes + (256 * 1024 * 1024):
+                    ram_warn = f" (Note: /run/vm/ sync skipped: low RAM {avail_ram // (1024*1024)} MiB; reboot to load)"
+                elif avail_tmpfs < alloc_bytes + (16 * 1024 * 1024):
+                    ram_warn = f" (Note: /run/vm/ sync skipped: low tmpfs {avail_tmpfs // (1024*1024)} MiB; reboot to load)"
+                else:
+                    cp_r = persistence_mgr._run(["cp", "--sparse=always", "-p", str(dst), str(ram_tmp)], timeout=120)
+                    if cp_r.returncode == 0 and ram_tmp.is_file():
+                        os.replace(ram_tmp, ram_dst)
+                    else:
+                        ram_tmp.unlink(missing_ok=True)
+                        err_s = (cp_r.stderr or cp_r.stdout or f"exit {cp_r.returncode}").strip()
+                        ram_warn = f" (Note: /run/vm/ sync skipped: {err_s})"
+            except Exception as exc:
+                ram_tmp.unlink(missing_ok=True)
+                ram_warn = f" (Note: /run/vm/ sync skipped: {exc})"
+
+            return {
+                "ok": True,
+                "name": clean,
+                "size": content_length,
+                "sha256": sha_hex,
+                "device": dev,
+                "message": (
+                    f"Uploaded {clean} ({content_length // (1024 * 1024)} MiB) to {dev} /v2/images/"
+                    + (ram_warn if ram_warn else " and synced to /run/vm/.")
+                ),
+            }

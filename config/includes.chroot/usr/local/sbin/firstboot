@@ -28,7 +28,7 @@ if [ "${YES}" -ne 1 ]; then
     fi
 fi
 
-PYTHONPATH=/usr/local/lib/appliance-web python3 -c "import persistence_mgr; r = persistence_mgr.mark_factory_reset(); print('[firstboot]', r['message'])"
+PYTHONPATH=/usr/local/lib/appliance-web python3 -c "import persistence_mgr, pm_boot; r = pm_boot.mark_factory_reset(); print('[firstboot]', r['message'])"
 
 if [ "${NO_REBOOT}" -eq 0 ]; then
     echo "[firstboot] Rebooting now..."

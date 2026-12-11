@@ -20,7 +20,8 @@ import gw_binaries
 import gw_profile
 import gw_proxy
 import metrics_logs_mgr
-import singbox_codec
+import sb_common
+import sb_compile
 
 
 _TRAFFIC_LOCK = threading.Lock()
@@ -221,7 +222,7 @@ def _alloc_free_loopback_port() -> int:
 
 def _build_ephemeral_probe_config(probe_nodes: list, all_nodes: list, port: int, version_str: str = "") -> dict:
     """Build a minimal loopback-only sing-box config (inbounds: []) for real end-to-end Clash API delay tests."""
-    ver = singbox_codec._parse_version_tuple(version_str)
+    ver = sb_common._parse_version_tuple(version_str)
     is_112 = (ver >= (1, 12, 0)) if ver != (0, 0, 0) else True
 
     all_by_tag = {
@@ -238,15 +239,15 @@ def _build_ephemeral_probe_config(probe_nodes: list, all_nodes: list, port: int,
             return
         tag = str(node.get("tag") or "").strip()
         nt = str(node.get("type") or "").lower()
-        if not tag or tag in added_tags or nt not in singbox_codec.SINGBOX_SUPPORTED_NODE_TYPES:
+        if not tag or tag in added_tags or nt not in sb_compile.SINGBOX_SUPPORTED_NODE_TYPES:
             return
         det = str(node.get("detour") or "").strip()
         if det and det not in added_tags and det in all_by_tag:
             _add_node_with_detours(all_by_tag[det], depth + 1)
         added_tags.add(tag)
-        clean = singbox_codec._clean_outbound_node(node)
+        clean = sb_compile._clean_outbound_node(node)
         if nt == "wireguard" and is_112:
-            endpoints.append(singbox_codec._wireguard_node_to_endpoint(clean))
+            endpoints.append(sb_compile._wireguard_node_to_endpoint(clean))
         else:
             outbounds.append(clean)
 
@@ -369,7 +370,7 @@ def _probe_via_ephemeral_mirage(nodes: list, test_url: str, timeout_ms: int) -> 
     for n in nodes:
         if str(n.get("type") or "").lower() != "mirage":
             continue
-        c = singbox_codec._clean_outbound_node(n)
+        c = sb_compile._clean_outbound_node(n)
         c.setdefault("pool_size", 4)
         clean_nodes.append(c)
     if not clean_nodes:
@@ -446,13 +447,13 @@ def test_nodes_delay(nodes: list, mode: str = "http", test_url: str = "https://w
     for n in req_nodes:
         tag = str(n.get("tag") or "").strip()
         nt = str(n.get("type") or "").lower()
-        clean_n = singbox_codec._clean_outbound_node(n)
+        clean_n = sb_compile._clean_outbound_node(n)
         matches_live = bool(tag and tag in live_tags and (not live_cfg_by_tag or live_cfg_by_tag.get(tag) == clean_n))
         if mode == "http" and nt == "mirage" and tag and mr_installed:
             mirage_probe_nodes.append(n)
         elif mode == "http" and matches_live:
             live_http_nodes.append(n)
-        elif mode == "http" and tag and sb_installed and nt in singbox_codec.SINGBOX_SUPPORTED_NODE_TYPES and nt != "shadowtls":
+        elif mode == "http" and tag and sb_installed and nt in sb_compile.SINGBOX_SUPPORTED_NODE_TYPES and nt != "shadowtls":
             ephem_http_nodes.append(n)
         else:
             tcping_nodes.append(n)

@@ -8,7 +8,7 @@ Covers:
     anti-lockout, skip_rollback override, unassigned/macvtap-wan IP-less .network rendering.
   - vm_mgr: /run/vm cache='writeback', macvtap WAN XML generation, UUID/MAC preservation,
     session-aware VFIO via network.json.
-  - wg_fw_mgr: client-only WG defaults + FwMark=0xca6c, management AllowedIPs, RFC1918 blank-USB
+  - wg_* modules: client-only WG defaults + FwMark=0xca6c, management AllowedIPs, RFC1918 blank-USB
     firewall + BGP 179 + named counters.
   - appliance-web: HTTP 403 on /ws/terminal/* pre-init, 404 on removed /api/files/*.
 """
@@ -36,6 +36,10 @@ if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
 import gw_common
+import appinfo
+import web_auth
+import web_common
+import web_system
 import gw_binaries
 import gw_profile
 import gw_subs
@@ -48,9 +52,21 @@ import pty_ws
 import net_diag_mgr
 import network_mgr
 import persistence_mgr
-import singbox_codec
+import pm_backup_stream
+import pm_boot
+import pm_usb_pm
+
+import sb_profile
+import sb_compile
+import sb_nodes
 import vm_mgr
-import wg_fw_mgr
+import wg_common
+import wg_core
+import fw_rollback
+import fw_rules
+import fw_nft
+import fw_routing
+import gw_splitrules
 
 
 def _load_appliance_web():
@@ -151,7 +167,7 @@ class TestPersistenceMgr(unittest.TestCase):
              mock.patch.object(persistence_mgr, "appliance_lock"), \
              mock.patch.object(persistence_mgr, "mount_persistence") as m_mnt:
             m_mnt.return_value.__enter__.return_value = (self.usb, "/dev/fake1")
-            res = persistence_mgr.stream_image_upload("chr.qcow2", stream, 1024)
+            res = pm_backup_stream.stream_image_upload("chr.qcow2", stream, 1024)
             self.assertTrue(res["ok"])
             self.assertTrue((v2 / "images/chr.qcow2").is_file())
             self.assertTrue((v2 / "images/chr.qcow2.sha256").is_file())
@@ -160,7 +176,7 @@ class TestPersistenceMgr(unittest.TestCase):
         with mock.patch.object(persistence_mgr, "appliance_lock"), \
              mock.patch.object(persistence_mgr, "mount_persistence") as m_mnt:
             m_mnt.return_value.__enter__.return_value = (self.usb, "/dev/fake1")
-            res = persistence_mgr.mark_factory_reset()
+            res = pm_boot.mark_factory_reset()
             self.assertTrue(res["ok"])
             self.assertTrue((v2 / ".factory-reset").is_file())
 
@@ -433,13 +449,13 @@ class TestWgFwMgr(unittest.TestCase):
     def test_wg_client_defaults_and_fwmark(self):
         with tempfile.TemporaryDirectory() as td:
             wg_dir = Path(td)
-            with mock.patch.object(wg_fw_mgr, "APP_CONF_DIR", wg_dir), \
-                 mock.patch.object(wg_fw_mgr, "WG_DIR", wg_dir), \
-                 mock.patch.object(wg_fw_mgr, "WG_JSON", wg_dir / "wireguard.json"), \
-                 mock.patch.object(wg_fw_mgr, "derive_wg_pubkey", return_value="PUBKEY_A="), \
-                 mock.patch.object(wg_fw_mgr, "_sync_wg_autostart"), \
-                 mock.patch.object(wg_fw_mgr, "apply_firewall_config"):
-                res = wg_fw_mgr.upsert_wg_interface({
+            with mock.patch.object(wg_common, "APP_CONF_DIR", wg_dir), \
+                 mock.patch.object(wg_core, "WG_DIR", wg_dir), \
+                 mock.patch.object(wg_core, "WG_JSON", wg_dir / "wireguard.json"), \
+                 mock.patch.object(wg_core, "derive_wg_pubkey", return_value="PUBKEY_A="), \
+                 mock.patch.object(wg_core, "_sync_wg_autostart"), \
+                 mock.patch.object(fw_nft, "apply_firewall_config"):
+                res = wg_core.upsert_wg_interface({
                     "name": "wg0",
                     "address": "10.10.0.2/24",
                     "private_key": "PRIVKEY_A=",
@@ -452,13 +468,13 @@ class TestWgFwMgr(unittest.TestCase):
                 self.assertEqual(os.stat(wg_dir / "wg0.conf").st_mode & 0o777, 0o600)
 
     def test_nftables_rfc1918_bgp_and_counters(self):
-        with mock.patch.object(wg_fw_mgr, "load_wg_config", return_value={"interfaces": []}):
-            cfg = wg_fw_mgr.default_fw_config()
+        with mock.patch.object(wg_core, "load_wg_config", return_value={"interfaces": []}):
+            cfg = fw_rules.default_fw_config()
             cfg["custom_rules"] = [
                 {"enabled": True, "chain": "input", "proto": "tcp", "dport": "443", "in_iface": "br-lan", "action": "accept", "comment": "https"},
                 {"enabled": True, "chain": "dnat", "proto": "tcp", "dport": "8443", "in_iface": "br-wan", "dnat_target": "192.168.88.10:443", "comment": "web"},
             ]
-            rendered = wg_fw_mgr.render_nftables_conf(cfg)
+            rendered = fw_nft.render_nftables_conf(cfg)
             self.assertIn("counter mgmt_in", rendered)
             self.assertIn("counter bgp_in", rendered)
             self.assertIn("counter rule_0 {}", rendered)
@@ -469,7 +485,7 @@ class TestWgFwMgr(unittest.TestCase):
             self.assertIn("10.0.0.0/8", rendered)
             self.assertIn("192.168.0.0/16", rendered)
             self.assertIn("drop-non-rfc1918-mgmt", rendered)
-            builtins = wg_fw_mgr.get_system_builtin_rules(cfg)
+            builtins = fw_rules.get_system_builtin_rules(cfg)
             self.assertTrue(any(r["counter"] == "bgp_in" for r in builtins))
             self.assertTrue(any(r["counter"] == "mgmt_in" for r in builtins))
 
@@ -482,32 +498,32 @@ class TestWgFwMgr(unittest.TestCase):
             nft_conf.write_text("# old nft\n", encoding="utf-8")
             fw_json.write_text('{"input_policy":"accept"}\n', encoding="utf-8")
 
-            with mock.patch.object(wg_fw_mgr, "APP_CONF_DIR", td_p), \
-                 mock.patch.object(wg_fw_mgr, "NFT_CONF", nft_conf), \
-                 mock.patch.object(wg_fw_mgr, "FW_JSON", fw_json), \
-                 mock.patch.object(wg_fw_mgr, "SYSCTL_FWD", sysctl_fwd), \
-                 mock.patch.object(wg_fw_mgr, "load_wg_config", return_value={"interfaces": []}), \
-                 mock.patch.object(wg_fw_mgr, "_run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
-                cfg = wg_fw_mgr.default_fw_config()
+            with mock.patch.object(wg_common, "APP_CONF_DIR", td_p), \
+                 mock.patch.object(fw_nft, "NFT_CONF", nft_conf), \
+                 mock.patch.object(fw_nft, "FW_JSON", fw_json), \
+                 mock.patch.object(fw_rollback, "SYSCTL_FWD", sysctl_fwd), \
+                 mock.patch.object(wg_core, "load_wg_config", return_value={"interfaces": []}), \
+                 mock.patch.object(wg_common, "_run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                cfg = fw_rules.default_fw_config()
                 cfg["input_policy"] = "drop"
-                res = wg_fw_mgr.apply_firewall_config(cfg, safe_mode=True, rollback_sec=60)
+                res = fw_nft.apply_firewall_config(cfg, safe_mode=True, rollback_sec=60)
                 self.assertTrue(res["ok"])
                 self.assertTrue(res["safe_mode"])
-                st = wg_fw_mgr.get_firewall_rollback_status()
+                st = fw_rollback.get_firewall_rollback_status()
                 self.assertTrue(st["pending"])
                 self.assertGreater(st["remaining_sec"], 0)
 
                 # Simulate rollback firing
-                wg_fw_mgr._perform_fw_rollback()
-                self.assertFalse(wg_fw_mgr.get_firewall_rollback_status()["pending"])
+                fw_rollback._perform_fw_rollback()
+                self.assertFalse(fw_rollback.get_firewall_rollback_status()["pending"])
                 self.assertEqual(nft_conf.read_text(encoding="utf-8"), "# old nft\n")
                 self.assertIn('"accept"', fw_json.read_text(encoding="utf-8"))
 
                 # Apply again and confirm to cancel timer
-                wg_fw_mgr.apply_firewall_config(cfg, safe_mode=True, rollback_sec=60)
-                self.assertTrue(wg_fw_mgr.get_firewall_rollback_status()["pending"])
-                wg_fw_mgr.confirm_firewall_changes()
-                self.assertFalse(wg_fw_mgr.get_firewall_rollback_status()["pending"])
+                fw_nft.apply_firewall_config(cfg, safe_mode=True, rollback_sec=60)
+                self.assertTrue(fw_rollback.get_firewall_rollback_status()["pending"])
+                fw_rollback.confirm_firewall_changes()
+                self.assertFalse(fw_rollback.get_firewall_rollback_status()["pending"])
 
         fake_nft_json = json.dumps({
             "nftables": [
@@ -515,14 +531,14 @@ class TestWgFwMgr(unittest.TestCase):
                 {"counter": {"name": "rule_0", "packets": 7, "bytes": 512}},
             ]
         })
-        with mock.patch.object(wg_fw_mgr, "_run", return_value=mock.Mock(returncode=0, stdout=fake_nft_json, stderr="")):
-            cnt = wg_fw_mgr._read_table_counters("appliance_fw")
+        with mock.patch.object(wg_common, "_run", return_value=mock.Mock(returncode=0, stdout=fake_nft_json, stderr="")):
+            cnt = fw_nft._read_table_counters("appliance_fw")
             self.assertEqual(cnt["mgmt_in"], {"packets": 42, "bytes": 4096})
             self.assertEqual(cnt["rule_0"], {"packets": 7, "bytes": 512})
 
     def test_nftables_pro_sets_subchains_vmap_flowtable_and_pipeline_parser(self):
-        with mock.patch.object(wg_fw_mgr, "load_wg_config", return_value={"interfaces": []}):
-            cfg = wg_fw_mgr.default_fw_config()
+        with mock.patch.object(wg_core, "load_wg_config", return_value={"interfaces": []}):
+            cfg = fw_rules.default_fw_config()
             cfg["sets"] = [
                 {"name": "trusted_lan", "type": "ipv4_addr", "flags": ["interval"], "elements": ["10.0.0.0/8", "192.168.0.0/16"]},
                 {"name": "banned_ips", "type": "ipv4_addr", "flags": ["dynamic", "timeout"], "timeout": "10m", "elements": []},
@@ -544,7 +560,7 @@ class TestWgFwMgr(unittest.TestCase):
                 {"enabled": True, "chain": "sub:zone_lan", "proto": "tcp", "dport": "443", "src": "@trusted_lan", "action": "accept", "comment": "https-lan"},
                 {"enabled": True, "chain": "input", "proto": "tcp", "dport": "22", "rate_mode": "over", "rate_limit": "5/minute", "action": "add_to_set", "target_set": "banned_ips", "set_timeout": "10m", "post_verdict": "drop", "log_prefix": "SSH-BAN"},
             ]
-            rendered = wg_fw_mgr.render_nftables_conf(cfg)
+            rendered = fw_nft.render_nftables_conf(cfg)
             self.assertIn("set trusted_lan {", rendered)
             self.assertIn("set banned_ips {", rendered)
             self.assertIn("flags dynamic, timeout", rendered)
@@ -573,7 +589,7 @@ class TestWgFwMgr(unittest.TestCase):
                 {"rule": {"family": "inet", "table": "appliance_fw", "chain": "input", "handle": 5, "expr": [{"counter": "mgmt_in"}, {"jump": {"target": "zone_lan"}}]}},
             ]
         })
-        parsed = wg_fw_mgr.parse_nft_json_ruleset(sample_ruleset_json)
+        parsed = fw_nft.parse_nft_json_ruleset(sample_ruleset_json)
         # Priority order in prerouting: appliance_proxy (-150) MUST precede appliance_fw (-100)
         pre = parsed["hooks"]["prerouting"]
         self.assertEqual([c["table"] for c in pre], ["appliance_proxy", "appliance_fw"])
@@ -584,8 +600,8 @@ class TestWgFwMgr(unittest.TestCase):
         self.assertEqual(in_ch["rules"][0]["jump_target"], "zone_lan")
 
     def test_nftables_v2_statements_ast_negation_and_custom_table_sets(self):
-        with mock.patch.object(wg_fw_mgr, "load_wg_config", return_value={"interfaces": []}):
-            cfg = wg_fw_mgr.default_fw_config()
+        with mock.patch.object(wg_core, "load_wg_config", return_value={"interfaces": []}):
+            cfg = fw_rules.default_fw_config()
             cfg["sets"] = [
                 {"name": "ssh_meter", "type": "ipv4_addr", "flags": ["dynamic", "timeout"], "timeout": "1m", "elements": []},
                 {"name": "ssh_banned", "type": "ipv4_addr", "flags": ["dynamic", "timeout"], "timeout": "10m", "elements": []},
@@ -629,7 +645,7 @@ class TestWgFwMgr(unittest.TestCase):
                     ],
                 }],
             }]
-            rendered = wg_fw_mgr.render_nftables_conf(cfg)
+            rendered = fw_nft.render_nftables_conf(cfg)
             self.assertIn('iifname != "lo" tcp dport 22 ct state new add @ssh_meter { ip saddr timeout 1m limit rate over 5/minute burst 3 packets } add @ssh_banned { ip saddr timeout 10m } limit rate 5/second log prefix "SSH-BAN " counter name rule_0 drop', rendered)
             self.assertIn("tcp flags syn / syn,rst tcp option maxseg size set rt mtu counter name rule_1", rendered)
             self.assertIn("ct status dnat counter name rule_2 accept", rendered)
@@ -639,8 +655,8 @@ class TestWgFwMgr(unittest.TestCase):
             self.assertIn("ip saddr @vip_clients ct state new meta mark set 0x10 ct mark set meta mark counter", rendered)
 
     def test_nftables_v2_custom_tproxy_subchain_and_daddr_set(self):
-        with mock.patch.object(wg_fw_mgr, "load_wg_config", return_value={"interfaces": []}):
-            cfg = wg_fw_mgr.default_fw_config()
+        with mock.patch.object(wg_core, "load_wg_config", return_value={"interfaces": []}):
+            cfg = fw_rules.default_fw_config()
             cfg["custom_tables"] = [{
                 "family": "inet", "name": "tproxy_user",
                 "sets": [
@@ -678,7 +694,7 @@ class TestWgFwMgr(unittest.TestCase):
                     },
                 ],
             }]
-            rendered = wg_fw_mgr.render_nftables_conf(cfg)
+            rendered = fw_nft.render_nftables_conf(cfg)
             self.assertIn("table inet tproxy_user {", rendered)
             self.assertIn("set direct_addr {\n        type ipv4_addr\n        flags dynamic\n    }", rendered)
             self.assertIn("ip daddr @private_addr counter return", rendered)
@@ -709,12 +725,12 @@ class TestWgFwMgr(unittest.TestCase):
                     ],
                 },
             ]
-            rendered2 = wg_fw_mgr.render_nftables_conf(cfg)
+            rendered2 = fw_nft.render_nftables_conf(cfg)
             self.assertIn('iifname { "br-lan", "wg0" } oifname != @wan_ifs meta mark 0x00000457 ip daddr != @private_addr counter add @direct_addr { ip daddr }', rendered2)
             self.assertIn('        iif "lo" oif != "lo" accept\n', rendered2)
             self.assertNotIn('iif "lo" oif != "lo" counter accept', rendered2)
             # Verify explicit comment block, named counter auto-declaration in core & custom tables, and counter removal in core table
-            cfg_cc = wg_fw_mgr.default_fw_config()
+            cfg_cc = fw_rules.default_fw_config()
             cfg_cc["custom_rules"] = [
                 {
                     "enabled": True, "chain": "input", "explicit_counter": True, "comment": "SSH named hit",
@@ -750,7 +766,7 @@ class TestWgFwMgr(unittest.TestCase):
                     }],
                 }],
             }]
-            rendered_cc = wg_fw_mgr.render_nftables_conf(cfg_cc)
+            rendered_cc = fw_nft.render_nftables_conf(cfg_cc)
             self.assertIn("    counter ssh_hit {}", rendered_cc)
             self.assertNotIn("    counter rule_0 {}", rendered_cc)
             self.assertNotIn("    counter rule_1 {}", rendered_cc)
@@ -783,7 +799,7 @@ class TestWgFwMgr(unittest.TestCase):
                     {"op": "drop"},
                 ],
             })
-            rendered_cc = wg_fw_mgr.render_nftables_conf(cfg_cc)
+            rendered_cc = fw_nft.render_nftables_conf(cfg_cc)
             self.assertIn("meta nfproto ipv4 meta pkttype != multicast meta l4proto { tcp, udp } meta l4proto != 53 counter accept", rendered_cc)
             self.assertIn("    counter ssh_pre {}\n    counter ssh_over {}", rendered_cc)
             self.assertIn("tcp dport 22 counter name ssh_pre limit rate over 5/minute counter name ssh_over drop", rendered_cc)
@@ -794,11 +810,11 @@ class TestWgFwMgr(unittest.TestCase):
                 {"enabled": True, "statements": [{"op": "iif", "val": "wg*"}, {"op": "accept"}]}
             ]
             with self.assertRaises(ValueError):
-                wg_fw_mgr.render_nftables_conf(bad_cfg)
+                fw_nft.render_nftables_conf(bad_cfg)
 
     def test_builtin_table_removal_decoupling_and_policy_routing(self):
-        with mock.patch.object(wg_fw_mgr, "load_wg_config", return_value={"interfaces": []}):
-            cfg = wg_fw_mgr.default_fw_config()
+        with mock.patch.object(wg_core, "load_wg_config", return_value={"interfaces": []}):
+            cfg = fw_rules.default_fw_config()
             cfg["enabled"] = False
             cfg["custom_tables"] = [{
                 "family": "inet", "name": "user_only",
@@ -808,7 +824,7 @@ class TestWgFwMgr(unittest.TestCase):
                     "rules": [{"enabled": True, "explicit_counter": True, "statements": [{"op": "meta_l4proto", "val": "{ tcp, udp }"}, {"op": "tproxy", "port": 12345}, {"op": "accept"}]}],
                 }],
             }]
-            rendered = wg_fw_mgr.render_nftables_conf(cfg)
+            rendered = fw_nft.render_nftables_conf(cfg)
             self.assertIn("delete table inet appliance_fw", rendered)
             self.assertNotIn("table inet appliance_fw {", rendered)
             self.assertIn("table inet user_only {", rendered)
@@ -816,11 +832,11 @@ class TestWgFwMgr(unittest.TestCase):
 
         # Policy routing validation guards
         with self.assertRaises(ValueError):
-            wg_fw_mgr._validate_pr_rule({"family": "4", "priority": 0, "fwmark": "0x64", "table": 100})
+            fw_routing._validate_pr_rule({"family": "4", "priority": 0, "fwmark": "0x64", "table": 100})
         with self.assertRaises(ValueError):
-            wg_fw_mgr._validate_pr_rule({"family": "4", "priority": 100, "fwmark": "0x64", "table": 254})
+            fw_routing._validate_pr_rule({"family": "4", "priority": 100, "fwmark": "0x64", "table": 254})
         with self.assertRaises(ValueError):
-            wg_fw_mgr._validate_pr_rule({"family": "4", "priority": 100, "table": 100})  # missing selector
+            fw_routing._validate_pr_rule({"family": "4", "priority": 100, "table": 100})  # missing selector
 
         with tempfile.TemporaryDirectory() as td:
             fw_json = Path(td) / "firewall.json"
@@ -834,10 +850,10 @@ class TestWgFwMgr(unittest.TestCase):
                 m.stderr = ""
                 return m
 
-            with mock.patch.object(wg_fw_mgr, "APP_CONF_DIR", Path(td)), \
-                 mock.patch.object(wg_fw_mgr, "FW_JSON", fw_json), \
-                 mock.patch.object(wg_fw_mgr, "_run", side_effect=fake_run):
-                res = wg_fw_mgr.apply_policy_routing_config({
+            with mock.patch.object(wg_common, "APP_CONF_DIR", Path(td)), \
+                 mock.patch.object(fw_nft, "FW_JSON", fw_json), \
+                 mock.patch.object(wg_common, "_run", side_effect=fake_run):
+                res = fw_routing.apply_policy_routing_config({
                     "rules": [{"family": "4", "priority": 100, "fwmark": "0x64", "table": 100, "comment": "TPROXY v2"}],
                     "routes": [{"family": "4", "table": 100, "route_type": "local", "dst": "0.0.0.0/0", "dev": "lo", "comment": "Loopback TPROXY"}],
                 })
@@ -1057,16 +1073,16 @@ class TestNetDiagMgr(unittest.TestCase):
 
 class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
     def test_version_aware_templates(self):
-        t14 = singbox_codec.build_default_singbox_template("sing-box version 1.14.4")
+        t14 = sb_compile.build_default_singbox_template("sing-box version 1.14.4")
         self.assertEqual(t14["dns"]["servers"][0]["type"], "udp")
         self.assertEqual(t14["route"]["default_domain_resolver"], "dns-local")
 
-        t11 = singbox_codec.build_default_singbox_template("sing-box version 1.11.4")
+        t11 = sb_compile.build_default_singbox_template("sing-box version 1.11.4")
         self.assertEqual(t11["inbounds"][0]["listen_port"], 7893)
         self.assertTrue(any(r.get("action") == "sniff" for r in t11["route"]["rules"]))
         self.assertTrue(any(r.get("action") == "hijack-dns" for r in t11["route"]["rules"]))
 
-        t10 = singbox_codec.build_default_singbox_template("sing-box version 1.10.7")
+        t10 = sb_compile.build_default_singbox_template("sing-box version 1.10.7")
         self.assertTrue(any(o.get("type") == "dns" for o in t10["outbounds"]))
 
     def test_share_uris_base64_and_clash_yaml_parsing(self):
@@ -1085,7 +1101,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             "hy2://hy2pass@eu.example.com:443?sni=eu.example.com&obfs=salamander&obfs-password=obfspw#EU-HY2",
             "tuic://11111111-1111-1111-1111-111111111111:tuicpw@kr.example.com:443?sni=kr.example.com&alpn=h3#KR-TUIC",
         ])
-        res = singbox_codec.parse_nodes_payload(raw_uris)
+        res = sb_nodes.parse_nodes_payload(raw_uris)
         self.assertTrue(res["ok"])
         self.assertEqual(res["count"], 6)
         types = [o["type"] for o in res["outbounds"]]
@@ -1094,7 +1110,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
 
         # Base64-wrapped subscription
         b64_sub = base64.b64encode(raw_uris.encode()).decode()
-        res_b64 = singbox_codec.parse_nodes_payload(b64_sub)
+        res_b64 = sb_nodes.parse_nodes_payload(b64_sub)
         self.assertEqual(res_b64["count"], 6)
 
         # Clash YAML inline proxies
@@ -1102,7 +1118,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
   - {name: "Clash-SS", type: ss, server: 1.2.3.4, port: 443, cipher: aes-256-gcm, password: "pw"}
   - {name: "Clash-HY2", type: hysteria2, server: 5.6.7.8, port: 8443, password: "pw2", sni: example.com}
 """
-        res_c = singbox_codec.parse_nodes_payload(clash_yaml)
+        res_c = sb_nodes.parse_nodes_payload(clash_yaml)
         self.assertEqual(res_c["format"], "clash-yaml")
         self.assertEqual(res_c["count"], 2)
 
@@ -1123,7 +1139,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
 
     def test_dual_engine_profile_compiler_mirage_uri_and_telemetry(self):
         # 1. mirage:// URI parsing
-        m_res = singbox_codec.parse_nodes_payload("mirage://my%21pass@1.2.3.4:443?sni=www.apple.com&pfs=1#Mirage-HK")
+        m_res = sb_nodes.parse_nodes_payload("mirage://my%21pass@1.2.3.4:443?sni=www.apple.com&pfs=1#Mirage-HK")
         self.assertTrue(m_res["ok"])
         self.assertEqual(m_res["count"], 1)
         m_node = m_res["outbounds"][0]
@@ -1134,7 +1150,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertTrue(m_node["pfs"])
 
         # 2. Unified profile with both sing-box & Mirage nodes + enabled LAN DNS toggle
-        prof = singbox_codec.default_gateway_profile("sing-box")
+        prof = sb_profile.default_gateway_profile("sing-box")
         prof["urltest_groups"][0]["match_mode"] = "all"
         prof["transparent"]["lan_dns_enabled"] = True  # Enable LAN DNS 53
         prof["nodes"] = [
@@ -1151,7 +1167,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         prof["route"]["rules"].append({"kind": "route", "geosite": ["cn"], "geoip": ["cn"], "outbound": "direct", "enabled": True})
 
         # Compile to sing-box 1.14
-        sb_cfg, sb_warn = singbox_codec.compile_to_singbox(prof, version_str="sing-box version 1.14.4")
+        sb_cfg, sb_warn = sb_compile.compile_to_singbox(prof, version_str="sing-box version 1.14.4")
         self.assertTrue(any("Mirage-HK" in w for w in sb_warn))
         self.assertEqual(sb_cfg["dns"]["servers"][0]["type"], "udp")
         self.assertEqual(sb_cfg["route"]["default_domain_resolver"], "dns-local")
@@ -1164,7 +1180,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertEqual(sb_cfg["experimental"]["clash_api"]["external_controller"], "127.0.0.1:9090")
 
         # Compile to Mirage-rs schema_version: 1
-        mr_cfg, mr_warn = singbox_codec.compile_to_mirage(prof)
+        mr_cfg, mr_warn = sb_compile.compile_to_mirage(prof)
         self.assertEqual(mr_cfg["schema_version"], 1)
         self.assertTrue(any("HK-VLESS" in w for w in mr_warn))
         self.assertTrue(any(ib["type"] == "transparent" and ib["port"] == 7893 for ib in mr_cfg["inbounds"]))
@@ -1206,7 +1222,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             "shadowtls://stlspw@jp.example.com:443?version=3&sni=www.apple.com#STLS-JP",
             f"ss://{ss_ui}@sg.example.com:443?plugin=shadow-tls%3Bhost%3Dwww.microsoft.com%3Bpassword%3Dmysec%3Bversion%3D3#SS-STLS-SG",
         ])
-        res = singbox_codec.parse_nodes_payload(uris)
+        res = sb_nodes.parse_nodes_payload(uris)
         self.assertEqual(res["count"], 4)
         by_tag = {o["tag"]: o for o in res["outbounds"]}
         self.assertEqual(by_tag["AnyTLS-HK"]["type"], "anytls")
@@ -1217,9 +1233,9 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertEqual(by_tag["SS-STLS-SG"]["detour"], "SS-STLS-SG-stls")
         self.assertEqual(by_tag["SS-STLS-SG-stls"]["type"], "shadowtls")
 
-        prof = singbox_codec.default_gateway_profile("sing-box")
+        prof = sb_profile.default_gateway_profile("sing-box")
         prof["nodes"] = res["outbounds"]
-        cfg, warns = singbox_codec.compile_to_singbox(prof, version_str="sing-box version 1.14.4")
+        cfg, warns = sb_compile.compile_to_singbox(prof, version_str="sing-box version 1.14.4")
         self.assertEqual(warns, [])
         sel = next(o for o in cfg["outbounds"] if o["type"] == "selector")
         self.assertIn("AnyTLS-HK", sel["outbounds"])
@@ -1251,7 +1267,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             prof_p = Path(td) / "profile.json"
             # Seed a manual node
-            base_prof = singbox_codec.default_gateway_profile("sing-box")
+            base_prof = sb_profile.default_gateway_profile("sing-box")
             base_prof["nodes"] = [
                 {"type": "anytls", "tag": "Manual-1", "server": "m.example.com", "server_port": 443, "password": "pw"}
             ]
@@ -1264,7 +1280,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                         {"type": "anytls", "tag": "Sub-JP", "server": "jp.ex", "server_port": 443, "password": "p2"},
                     ],
                 }
-                with mock.patch.object(singbox_codec, "fetch_and_parse_subscription", return_value=sub_res_v1):
+                with mock.patch.object(sb_nodes, "fetch_and_parse_subscription", return_value=sub_res_v1):
                     r1 = gw_subs.sync_subscription(name="AirportA", url="https://sub.example.com/a")
                 self.assertTrue(r1["ok"])
                 sid = r1["subscription"]["id"]
@@ -1284,7 +1300,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                         {"type": "anytls", "tag": "Sub-SG", "server": "sg.ex", "server_port": 443, "password": "p3"},
                     ],
                 }
-                with mock.patch.object(singbox_codec, "fetch_and_parse_subscription", return_value=sub_res_v2):
+                with mock.patch.object(sb_nodes, "fetch_and_parse_subscription", return_value=sub_res_v2):
                     r2 = gw_subs.sync_subscription(sub_id=sid)
                 tags = [n["tag"] for n in r2["profile"]["nodes"]]
                 self.assertEqual(tags, ["Manual-1", "Sub-JP", "Sub-SG"])
@@ -1296,16 +1312,16 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 self.assertEqual(r3["removed_nodes"], 2)
                 self.assertEqual([n["tag"] for n in r3["profile"]["nodes"]], ["Manual-1"])
                 # sub_id must never leak into compiled sing-box JSON
-                comp_sb, _ = singbox_codec.compile_to_singbox(r2["profile"], version_str="1.14.4")
+                comp_sb, _ = sb_compile.compile_to_singbox(r2["profile"], version_str="1.14.4")
                 self.assertTrue(all("sub_id" not in o for o in comp_sb["outbounds"]))
 
     def test_multi_urltest_groups_and_singbox_ebpf_custom_fakeip(self):
         # Legacy mirage-singbox profile migrates cleanly to native sing-box-ebpf
-        migrated = singbox_codec.normalize_gateway_profile({"engine": "mirage-singbox"})
+        migrated = sb_profile.normalize_gateway_profile({"engine": "mirage-singbox"})
         self.assertEqual(migrated["engine"], "sing-box-ebpf")
-        self.assertNotIn("mirage-singbox", singbox_codec.SUPPORTED_ENGINES)
+        self.assertNotIn("mirage-singbox", sb_profile.SUPPORTED_ENGINES)
 
-        prof = singbox_codec.default_gateway_profile("sing-box-ebpf")
+        prof = sb_profile.default_gateway_profile("sing-box-ebpf")
         prof["transparent"]["lan_dns_enabled"] = True
         prof["dns"]["fakeip_enabled"] = True
         prof["dns"]["fakeip_range"] = "10.128.0.5/16"  # non-canonical custom CIDR inside RFC1918!
@@ -1323,7 +1339,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         ]
         prof["route"]["rules"].append({"kind": "route", "domain_suffix": ["openai.com"], "outbound": "auto-jp", "enabled": True})
 
-        sb_cfg, warns = singbox_codec.compile_to_singbox(prof, version_str="sing-box version 1.14.4")
+        sb_cfg, warns = sb_compile.compile_to_singbox(prof, version_str="sing-box version 1.14.4")
         self.assertEqual(warns, [])
 
         # Native sing-box-ebpf binds IPv4 0.0.0.0:7893 TPROXY socket for AF_INET bpf_sk_lookup + optional DNS 53
@@ -1354,7 +1370,6 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         bpf_obj = REPO_ROOT / "config/includes.chroot/usr/local/lib/appliance-ebpf/sb_tproxy.bpf.o"
         self.assertTrue(bpf_obj.is_file() and bpf_obj.stat().st_size > 1024)
 
-        from importlib.machinery import SourceFileLoader
         loader = importlib.machinery.SourceFileLoader("appliance_sb_ebpf", str(SBIN_DIR / "appliance-sb-ebpf"))
         spec = importlib.util.spec_from_loader("appliance_sb_ebpf", loader)
         ebpf_ctl = importlib.util.module_from_spec(spec)
@@ -1424,7 +1439,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             "vless://11111111-1111-1111-1111-111111111111@2.3.4.5:443?publicKey=PUBKEY_VLESS&shortId=00ff&sni=www.microsoft.com#VLESS-Camel",
             "trojan://trpass@3.4.5.6:443?security=reality&pbk=PUBKEY_TR&sid=deadbeef&sni=cdn.example.com#Trojan-R",
         ])
-        parsed = singbox_codec.parse_nodes_payload(uris)
+        parsed = sb_nodes.parse_nodes_payload(uris)
         self.assertEqual(parsed["count"], 3)
         by_tag = {n["tag"]: n for n in parsed["outbounds"]}
         any_n = by_tag["AnyTLS-Reality"]
@@ -1453,7 +1468,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
       short-id: 00123456
   - {name: Flow-VLESS-R, type: vless, server: 9.8.7.6, port: 443, uuid: 22222222-2222-2222-2222-222222222222, tls: true, servername: www.bing.com, reality-opts: {public-key: FLOW_PBK_2, short-id: 00abcd}}
 """
-        yp = singbox_codec.parse_nodes_payload(clash_yaml)
+        yp = sb_nodes.parse_nodes_payload(clash_yaml)
         self.assertEqual(yp["format"], "clash-yaml")
         self.assertEqual(yp["count"], 2)
         y_by_tag = {n["tag"]: n for n in yp["outbounds"]}
@@ -1462,7 +1477,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertEqual(y_by_tag["Flow-VLESS-R"]["tls"]["reality"], {"enabled": True, "public_key": "FLOW_PBK_2", "short_id": "00abcd"})
 
     def test_urltest_group_manual_node_selection(self):
-        prof = singbox_codec.default_gateway_profile()
+        prof = sb_profile.default_gateway_profile()
         prof["nodes"] = [
             {"type": "anytls", "tag": "HK-1", "server": "1.1.1.1", "server_port": 443, "password": "p", "tls": {"enabled": True}},
             {"type": "vless", "tag": "JP-1", "server": "2.2.2.2", "server_port": 443, "uuid": "u", "tls": {"enabled": True}},
@@ -1473,7 +1488,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             {"tag": "auto", "match_mode": "all", "mode": "http", "url": "https://www.gstatic.com/generate_204", "interval": "5m", "tolerance": 50},
             {"tag": "manual-pick", "match_mode": "manual", "manual_nodes": ["US-1", "HK-1", "STLS-U", "DELETED-NODE"], "mode": "http", "url": "https://www.gstatic.com/generate_204", "interval": "3m", "tolerance": 30},
         ]
-        sb_cfg, _ = singbox_codec.compile_to_singbox(prof, version_str="1.14.4")
+        sb_cfg, _ = sb_compile.compile_to_singbox(prof, version_str="1.14.4")
         ut_by_tag = {o["tag"]: o for o in sb_cfg["outbounds"] if o["type"] == "urltest"}
         self.assertEqual(ut_by_tag["manual-pick"]["outbounds"], ["US-1", "HK-1"])
 
@@ -1494,7 +1509,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         any_node = {"type": "anytls", "tag": "AnyTLS-Test", "server": "1.2.3.4", "server_port": 443, "password": "pw", "tls": {"enabled": True}}
         fake_bin = mock.MagicMock()
         fake_bin.is_file.return_value = True
-        with mock.patch.object(gw_profile, "load_gateway_profile", return_value=singbox_codec.default_gateway_profile()), \
+        with mock.patch.object(gw_profile, "load_gateway_profile", return_value=sb_profile.default_gateway_profile()), \
              mock.patch.object(gw_telemetry.metrics_logs_mgr, "read_proxy_status", return_value={"running": False, "active_engine": "none"}), \
              mock.patch.object(gw_binaries, "resolve_engine_bin", return_value=fake_bin), \
              mock.patch.object(gw_telemetry, "_probe_via_ephemeral_singbox", return_value=({"AnyTLS-Test": 142}, "")) as mock_ephem, \
@@ -1507,12 +1522,12 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
 
     def test_wireguard_singbox_114_endpoint_and_shadowtls_v3_utls(self):
         # WireGuard compiles into top-level endpoints[] on sing-box >= 1.11
-        wg_res = singbox_codec.parse_nodes_payload(
+        wg_res = sb_nodes.parse_nodes_payload(
             "wireguard://cHVibGljS2V5VGVzdDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=@198.51.100.2:51820?publickey=cHVibGljS2V5VGVzdDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=&address=10.0.0.2/32&mtu=1280#WG-114"
         )
-        prof = singbox_codec.default_gateway_profile()
+        prof = sb_profile.default_gateway_profile()
         prof["nodes"] = wg_res["outbounds"]
-        cfg14, _ = singbox_codec.compile_to_singbox(prof, version_str="1.14.4")
+        cfg14, _ = sb_compile.compile_to_singbox(prof, version_str="1.14.4")
         self.assertIn("endpoints", cfg14)
         self.assertEqual(len(cfg14["endpoints"]), 1)
         ep = cfg14["endpoints"][0]
@@ -1526,7 +1541,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertIn("WG-114", sel["outbounds"])
 
         # ShadowTLS v3 SIP003 auto-injects uTLS fingerprint chrome
-        ss_stls = singbox_codec.parse_nodes_payload(
+        ss_stls = sb_nodes.parse_nodes_payload(
             "ss://YWVzLTI1Ni1nY206cHc=@1.2.3.4:443?plugin=shadow-tls%3Bversion%3D3%3Bpassword%3Dpw%3Bhost%3Dwww.apple.com#SS-STLS"
         )
         stls_ob = next(o for o in ss_stls["outbounds"] if o["type"] == "shadowtls")
@@ -1534,7 +1549,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
 
     def test_composite_urltest_batch_disable_reject_drop_and_oom_fixes(self):
         # 1. New profile defaults auto to manual (does NOT auto-dump all nodes into auto)
-        prof = singbox_codec.default_gateway_profile()
+        prof = sb_profile.default_gateway_profile()
         self.assertEqual(prof["urltest_groups"][0]["match_mode"], "manual")
         prof["nodes"] = [
             {"type": "vless", "tag": "HK-01", "server": "1.1.1.1", "server_port": 443, "uuid": "u", "enabled": True},
@@ -1552,7 +1567,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             {"kind": "reject", "reject_method": "drop", "domain_suffix": ["drop.example"], "enabled": True},
             {"kind": "route", "domain_suffix": ["blk.example"], "outbound": "block", "enabled": True},
         ]
-        cfg, _ = singbox_codec.compile_to_singbox(prof, version_str="1.14.4")
+        cfg, _ = sb_compile.compile_to_singbox(prof, version_str="1.14.4")
         ob_tags = {o["tag"] for o in cfg["outbounds"]}
         self.assertNotIn("US-Disabled", ob_tags)
         ut_map = {o["tag"]: o["outbounds"] for o in cfg["outbounds"] if o["type"] == "urltest"}
@@ -1590,7 +1605,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             self.assertEqual(dst.read_bytes()[:4], b"\x7fELF")
 
     def test_singbox_114_fakeip_default_server_domain_regex_and_dns_mirroring(self):
-        prof = singbox_codec.default_gateway_profile()
+        prof = sb_profile.default_gateway_profile()
         prof["dns"]["fakeip_enabled"] = True
         prof["dns"]["mirror_route_rules"] = True
         prof["nodes"] = [
@@ -1607,7 +1622,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             {"kind": "route", "rule_set": ["geosite-cn", "geoip-cn"], "domain_suffix": ["cn"], "outbound": "direct", "enabled": True},
             {"kind": "route", "domain": ["api.openai.com"], "domain_regex": [r"^.*\.claude\.ai$"], "outbound": "proxy", "enabled": True},
         ]
-        cfg, _ = singbox_codec.compile_to_singbox(prof, version_str="1.14.7")
+        cfg, _ = sb_compile.compile_to_singbox(prof, version_str="1.14.7")
 
         # 1. Default DNS server MUST NOT be fakeip (sing-box 1.14 forbids default server = fakeip)
         self.assertEqual(cfg["dns"]["final"], "dns-remote")
@@ -1627,13 +1642,13 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
 
     def test_tproxy_auto_nftables_and_ebpf_fw_cleanup(self):
         # 1. Profile defaults & normalization preserve auto_tproxy_nft and ebpf_clean_fw
-        prof = singbox_codec.default_gateway_profile()
+        prof = sb_profile.default_gateway_profile()
         self.assertTrue(prof["transparent"]["auto_tproxy_nft"])
         self.assertTrue(prof["transparent"]["ebpf_clean_fw"])
 
         prof["transparent"]["auto_tproxy_nft"] = False
         prof["transparent"]["ebpf_clean_fw"] = False
-        norm = singbox_codec.normalize_gateway_profile(prof)
+        norm = sb_profile.normalize_gateway_profile(prof)
         self.assertFalse(norm["transparent"]["auto_tproxy_nft"])
         self.assertFalse(norm["transparent"]["ebpf_clean_fw"])
 
@@ -1704,10 +1719,10 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
 
     def test_mirage_isolated_profile_and_singbox_114_schema(self):
         # 1. sing-box >= 1.14.0 injects official $schema; < 1.14 omits it
-        sb_prof = singbox_codec.default_gateway_profile("sing-box")
-        cfg114, _ = singbox_codec.compile_to_singbox(sb_prof, version_str="sing-box version 1.14.4")
+        sb_prof = sb_profile.default_gateway_profile("sing-box")
+        cfg114, _ = sb_compile.compile_to_singbox(sb_prof, version_str="sing-box version 1.14.4")
         self.assertEqual(cfg114.get("$schema"), "https://sing-box.sagernet.org/schema.json")
-        cfg112, _ = singbox_codec.compile_to_singbox(sb_prof, version_str="sing-box version 1.12.0")
+        cfg112, _ = sb_compile.compile_to_singbox(sb_prof, version_str="sing-box version 1.12.0")
         self.assertNotIn("$schema", cfg112)
 
         # 2. Mirage-rs profile is completely isolated from sing-box profile on disk
@@ -1734,7 +1749,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                     ],
                     "warnings": [],
                 }
-                with mock.patch.object(singbox_codec, "fetch_and_parse_subscription", return_value=fake_fetch):
+                with mock.patch.object(sb_nodes, "fetch_and_parse_subscription", return_value=fake_fetch):
                     res = gw_subs.sync_subscription(name="MyMirage", url="https://example.com/mirage-sub", engine="mirage-rs")
                 self.assertEqual(res["added_count"], 1)
                 self.assertTrue(any("Skipped 1 non-Mirage" in w for w in res["warnings"]))
@@ -1749,7 +1764,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 self.assertEqual(len(reloaded_mr["subscriptions"]), 1)
 
                 # Compile Mirage profile cleanly
-                mr_cfg, mr_warns = singbox_codec.compile_to_mirage(reloaded_mr)
+                mr_cfg, mr_warns = sb_compile.compile_to_mirage(reloaded_mr)
                 self.assertEqual(mr_warns, [])
                 self.assertEqual(mr_cfg["schema_version"], 1)
                 self.assertTrue(any(o.get("tag") == "Mirage-HK" and o.get("camouflage_host") == "www.apple.com" for o in mr_cfg["outbounds"]))
@@ -1765,14 +1780,14 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 {"ip": "2001:db8::1", "family": 6, "reason": "v6ban", "added_at": "2026-12-05"},
             ],
         }
-        sb_cfg, sb_w = singbox_codec.compile_to_singbox(singbox_codec.default_gateway_profile("sing-box"), version_str="1.14.4", ss_share=ss_cfg)
+        sb_cfg, sb_w = sb_compile.compile_to_singbox(sb_profile.default_gateway_profile("sing-box"), version_str="1.14.4", ss_share=ss_cfg)
         self.assertTrue(any(i.get("tag") == "ss-share-in" and i.get("type") == "shadowsocks" and i.get("listen_port") == 8388 for i in sb_cfg["inbounds"]))
-        mr_cfg, mr_w = singbox_codec.compile_to_mirage(singbox_codec.default_mirage_profile(), ss_share=ss_cfg)
+        mr_cfg, mr_w = sb_compile.compile_to_mirage(sb_profile.default_mirage_profile(), ss_share=ss_cfg)
         self.assertTrue(any(i.get("tag") == "ss-share-in" and i.get("type") == "shadowsocks" and i.get("port") == 8388 for i in mr_cfg["inbounds"]))
 
         # SIP022 on Mirage-rs emits explicit compatibility warning instead of invalid config
         ss_sip022 = dict(ss_cfg, method="2022-blake3-aes-128-gcm", password="AAAAAAAAAAAAAAAAAAAAAA==")
-        mr_cfg2, mr_w2 = singbox_codec.compile_to_mirage(singbox_codec.default_mirage_profile(), ss_share=ss_sip022)
+        mr_cfg2, mr_w2 = sb_compile.compile_to_mirage(sb_profile.default_mirage_profile(), ss_share=ss_sip022)
         self.assertFalse(any(i.get("tag") == "ss-share-in" for i in mr_cfg2["inbounds"]))
         self.assertTrue(any("SIP022" in w for w in mr_w2))
 
@@ -1947,25 +1962,25 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         import subprocess
         with tempfile.TemporaryDirectory() as td:
             ss_conf = Path(td) / "ss-share.json"
-            with mock.patch.object(wg_fw_mgr, "SS_SHARE_CONF", ss_conf):
-                fw_cfg = wg_fw_mgr.default_fw_config()
+            with mock.patch.object(fw_rules, "SS_SHARE_CONF", ss_conf):
+                fw_cfg = fw_rules.default_fw_config()
                 # Disabled / missing -> no ss_share_in
-                nft_off = wg_fw_mgr.render_nftables_conf(fw_cfg)
+                nft_off = fw_nft.render_nftables_conf(fw_cfg)
                 self.assertNotIn("ss_share_in", nft_off)
                 self.assertNotIn("ss-share-tcp", nft_off)
 
                 # Enabled on 0.0.0.0:8388 TCP+UDP -> both rules & counter injected into appliance_fw
                 ss_conf.write_text(json.dumps({"enabled": True, "listen": "0.0.0.0", "port": 8388, "udp": True}), encoding="utf-8")
-                nft_on = wg_fw_mgr.render_nftables_conf(fw_cfg)
+                nft_on = fw_nft.render_nftables_conf(fw_cfg)
                 self.assertIn("counter ss_share_in {}", nft_on)
                 self.assertIn('tcp dport 8388 counter name ss_share_in accept comment "ss-share-tcp"', nft_on)
                 self.assertIn('udp dport 8388 counter name ss_share_in accept comment "ss-share-udp"', nft_on)
-                builtins = wg_fw_mgr.get_system_builtin_rules(fw_cfg)
+                builtins = fw_rules.get_system_builtin_rules(fw_cfg)
                 self.assertTrue(any(r.get("counter") == "ss_share_in" and r.get("dport") == "8388" for r in builtins))
 
                 # Scoped listen IP + TCP only
                 ss_conf.write_text(json.dumps({"enabled": True, "listen": "172.16.0.148", "port": 9443, "udp": False}), encoding="utf-8")
-                nft_tcp = wg_fw_mgr.render_nftables_conf(fw_cfg)
+                nft_tcp = fw_nft.render_nftables_conf(fw_cfg)
                 self.assertIn('ip daddr 172.16.0.148 tcp dport 9443 counter name ss_share_in accept comment "ss-share-tcp"', nft_tcp)
                 self.assertNotIn("ss-share-udp", nft_tcp)
 
@@ -1977,7 +1992,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             with mock.patch.object(gw_profile, "PROFILE_CONF", sb_prof), \
                  mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mr_prof), \
                  mock.patch.object(gw_subs, "SUB_SYNC_TIMER_DROPIN", sub_dropin), \
-                 mock.patch.object(gw_subs.singbox_codec, "fetch_and_parse_subscription", return_value=fake_sub), \
+                 mock.patch.object(gw_subs.sb_nodes, "fetch_and_parse_subscription", return_value=fake_sub), \
                  mock.patch.object(gw_common, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
                 r1 = gw_subs.sync_subscription(name="Main", url="https://example.com/sub", engine="sing-box", update_schedule="weekly")
                 self.assertEqual(r1["subscription"]["update_schedule"], "weekly")
@@ -2018,15 +2033,15 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertIn("--", captured_cmds[0])
         self.assertEqual(captured_cmds[0][-4:], ["--", "tcp", "port", "443"])
 
-        # 2. wg_fw_mgr: WG config injection rejected + table 200 reserved + policy routing rollback + set sync
+        # 2. wg_*/fw_* modules: WG config injection rejected + table 200 reserved + policy routing rollback + set sync
         with tempfile.TemporaryDirectory() as td:
             wg_json = Path(td) / "wireguard.json"
             wg_dir = Path(td) / "wireguard"
             auto_json = Path(td) / "autostart.json"
-            with mock.patch.object(wg_fw_mgr, "WG_JSON", wg_json), \
-                 mock.patch.object(wg_fw_mgr, "WG_DIR", wg_dir), \
+            with mock.patch.object(wg_core, "WG_JSON", wg_json), \
+                 mock.patch.object(wg_core, "WG_DIR", wg_dir), \
                  mock.patch.object(persistence_mgr, "AUTOSTART_JSON", auto_json), \
-                 mock.patch.object(wg_fw_mgr, "derive_wg_pubkey", return_value="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="):
+                 mock.patch.object(wg_core, "derive_wg_pubkey", return_value="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="):
                 for bad_patch in (
                     {"fwmark": "0xca6c\nPostUp = id"},
                     {"dns": "1.1.1.1\nPostUp = id"},
@@ -2036,41 +2051,41 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                     base = {"name": "wg0", "address": "10.10.0.2/24", "private_key": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "bring_up": False}
                     base.update(bad_patch)
                     with self.assertRaises(ValueError):
-                        wg_fw_mgr.upsert_wg_interface(base)
+                        wg_core.upsert_wg_interface(base)
 
         with self.assertRaises(ValueError):
-            wg_fw_mgr._validate_pr_rule({"family": "4", "priority": 100, "table": 200, "fwmark": "0x1"})
+            fw_routing._validate_pr_rule({"family": "4", "priority": 100, "table": 200, "fwmark": "0x1"})
         with self.assertRaises(ValueError):
-            wg_fw_mgr._validate_pr_route({"family": "4", "table": 200, "route_type": "local", "dst": "default"})
+            fw_routing._validate_pr_route({"family": "4", "table": 200, "route_type": "local", "dst": "default"})
 
         with tempfile.TemporaryDirectory() as td:
             fw_j = Path(td) / "firewall.json"
             nft_c = Path(td) / "nftables.conf"
-            init_cfg = wg_fw_mgr.default_fw_config()
+            init_cfg = fw_rules.default_fw_config()
             init_cfg["sets"] = [{"name": "blocklist", "type": "ipv4_addr", "flags": [], "elements": ["1.1.1.1"]}]
             init_cfg["policy_routing"] = {
                 "rules": [{"family": "4", "priority": 100, "fwmark": "0x64", "table": 100, "enabled": True}],
                 "routes": [{"family": "4", "table": 100, "route_type": "local", "dst": "default", "dev": "lo", "enabled": True}],
             }
             fw_j.write_text(json.dumps(init_cfg), encoding="utf-8")
-            with mock.patch.object(wg_fw_mgr, "FW_JSON", fw_j), \
-                 mock.patch.object(wg_fw_mgr, "NFT_CONF", nft_c), \
-                 mock.patch.object(wg_fw_mgr, "APP_CONF_DIR", Path(td)), \
-                 mock.patch.object(wg_fw_mgr, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
-                wg_fw_mgr.mutate_live_set_element("blocklist", "2.2.2.2", action="add")
+            with mock.patch.object(fw_nft, "FW_JSON", fw_j), \
+                 mock.patch.object(fw_nft, "NFT_CONF", nft_c), \
+                 mock.patch.object(wg_common, "APP_CONF_DIR", Path(td)), \
+                 mock.patch.object(wg_common, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                fw_nft.mutate_live_set_element("blocklist", "2.2.2.2", action="add")
                 self.assertIn("2.2.2.2", nft_c.read_text(encoding="utf-8"))
 
             # sync_ss_share_firewall preserves active 60s rollback timer
             dummy_timer = threading.Timer(60.0, lambda: None)
-            with mock.patch.object(wg_fw_mgr, "FW_JSON", fw_j), \
-                 mock.patch.object(wg_fw_mgr, "NFT_CONF", nft_c), \
-                 mock.patch.object(wg_fw_mgr, "APP_CONF_DIR", Path(td)), \
-                 mock.patch.object(wg_fw_mgr, "SYSCTL_FWD", Path(td) / "99-fwd.conf"), \
-                 mock.patch.object(wg_fw_mgr, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
-                 mock.patch.dict(wg_fw_mgr._FW_ROLLBACK_STATE, {"pending": True, "deadline": 999999.0, "timer": dummy_timer, "prev_nft": "x", "prev_json": "y"}):
-                wg_fw_mgr.sync_ss_share_firewall()
-                self.assertTrue(wg_fw_mgr._FW_ROLLBACK_STATE["pending"])
-                self.assertIs(wg_fw_mgr._FW_ROLLBACK_STATE["timer"], dummy_timer)
+            with mock.patch.object(fw_nft, "FW_JSON", fw_j), \
+                 mock.patch.object(fw_nft, "NFT_CONF", nft_c), \
+                 mock.patch.object(wg_common, "APP_CONF_DIR", Path(td)), \
+                 mock.patch.object(fw_rollback, "SYSCTL_FWD", Path(td) / "99-fwd.conf"), \
+                 mock.patch.object(wg_common, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+                 mock.patch.dict(fw_rollback._FW_ROLLBACK_STATE, {"pending": True, "deadline": 999999.0, "timer": dummy_timer, "prev_nft": "x", "prev_json": "y"}):
+                fw_rules.sync_ss_share_firewall()
+                self.assertTrue(fw_rollback._FW_ROLLBACK_STATE["pending"])
+                self.assertIs(fw_rollback._FW_ROLLBACK_STATE["timer"], dummy_timer)
 
             # apply_policy_routing_config restores prev_pr when a new route fails
             ran_cmds = []
@@ -2079,41 +2094,41 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 if "replace" in cmd and "192.0.2.99" in cmd:
                     return subprocess.CompletedProcess(cmd, 1, "", "Nexthop has invalid gateway")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            with mock.patch.object(wg_fw_mgr, "FW_JSON", fw_j), \
-                 mock.patch.object(wg_fw_mgr, "_run", side_effect=_pr_run):
+            with mock.patch.object(fw_nft, "FW_JSON", fw_j), \
+                 mock.patch.object(wg_common, "_run", side_effect=_pr_run):
                 with self.assertRaises(RuntimeError):
-                    wg_fw_mgr.apply_policy_routing_config({
+                    fw_routing.apply_policy_routing_config({
                         "rules": [{"family": "4", "priority": 100, "fwmark": "0x64", "table": 101, "enabled": True}],
                         "routes": [{"family": "4", "table": 101, "route_type": "unicast", "dst": "default", "via": "192.0.2.99", "enabled": True}],
                     })
                 self.assertTrue(any("replace" in c and "table" in c and "100" in c for c in ran_cmds))
 
-        # 3. singbox_codec: Mirage resolver dedup + __reject__/__drop__ -> block + 1.14 remote_server URL + hex default_mark + detour dedup
-        prof_mr = singbox_codec.default_mirage_profile()
+        # 3. sb_* codec: Mirage resolver dedup + __reject__/__drop__ -> block + 1.14 remote_server URL + hex default_mark + detour dedup
+        prof_mr = sb_profile.default_mirage_profile()
         prof_mr["nodes"] = [{"type": "mirage", "tag": "HK-M", "server": "1.2.3.4", "server_port": 443, "password": "pw", "camouflage_host": "www.apple.com"}]
         prof_mr["route"]["rules"] = [
             {"kind": "route", "domain_suffix": ["ads.example.com"], "outbound": "__reject__", "enabled": True},
             {"kind": "route", "domain_suffix": ["drop.example.com"], "outbound": "__drop__", "enabled": True},
         ]
         prof_mr["route"]["final"] = "__reject__"
-        mr_cfg, _ = singbox_codec.compile_to_mirage(prof_mr)
+        mr_cfg, _ = sb_compile.compile_to_mirage(prof_mr)
         res_tags = [r["tag"] for r in mr_cfg["advanced_dns"]["resolvers"]]
         self.assertEqual(len(res_tags), len(set(res_tags)))
         self.assertEqual(res_tags, ["direct", "direct-2", "remote"])
         self.assertTrue(all(r["outbound"] == "block" for r in mr_cfg["routing"]["rules"]))
         self.assertEqual(mr_cfg["routing"]["default_outbound"], "block")
 
-        prof_sb = singbox_codec.default_gateway_profile("sing-box")
+        prof_sb = sb_profile.default_gateway_profile("sing-box")
         prof_sb["dns"]["remote_server"] = "https://1.1.1.1:8443/custom-dns"
         prof_sb["route"]["default_mark"] = "0x200"
-        sb_cfg, _ = singbox_codec.compile_to_singbox(prof_sb, version_str="sing-box version 1.14.4")
+        sb_cfg, _ = sb_compile.compile_to_singbox(prof_sb, version_str="sing-box version 1.14.4")
         rem_srv = next(s for s in sb_cfg["dns"]["servers"] if s["tag"] == "dns-remote")
         self.assertEqual(rem_srv["server"], "1.1.1.1")
         self.assertEqual(rem_srv["server_port"], 8443)
         self.assertEqual(rem_srv["path"], "/custom-dns")
         self.assertEqual(sb_cfg["route"]["default_mark"], 0x200)
 
-        parsed_dup = singbox_codec.parse_nodes_payload(
+        parsed_dup = sb_nodes.parse_nodes_payload(
             "ss://YWVzLTEyOC1nY206cGFzcw@1.1.1.1:443?plugin=shadow-tls%3Bhost%3Dcdn1.com%3Bpassword%3Dp1#HK\n"
             "ss://YWVzLTEyOC1nY206cGFzcw@2.2.2.2:443?plugin=shadow-tls%3Bhost%3Dcdn2.com%3Bpassword%3Dp2#HK\n"
         )
@@ -2145,7 +2160,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             sb_conf = Path(td) / "sing-box" / "config.json"
             mr_prof = Path(td) / "mirage-rs" / "profile.json"
             sub_drop = Path(td) / "sub.conf"
-            p0 = singbox_codec.default_gateway_profile("sing-box")
+            p0 = sb_profile.default_gateway_profile("sing-box")
             p0["nodes"] = [{"type": "shadowsocks", "tag": "Manual-Node", "server": "9.9.9.9", "server_port": 443, "method": "aes-128-gcm", "password": "pw"}]
             sb_prof.parent.mkdir(parents=True, exist_ok=True)
             sb_prof.write_text(json.dumps(p0), encoding="utf-8")
@@ -2160,7 +2175,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                  mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mr_prof), \
                  mock.patch.object(gw_proxy, "SINGBOX_CONF", sb_conf), \
                  mock.patch.object(gw_subs, "SUB_SYNC_TIMER_DROPIN", sub_drop), \
-                 mock.patch.object(gw_subs.singbox_codec, "fetch_and_parse_subscription", side_effect=_fetch_and_mutate_concurrent), \
+                 mock.patch.object(gw_subs.sb_nodes, "fetch_and_parse_subscription", side_effect=_fetch_and_mutate_concurrent), \
                  mock.patch.object(gw_common, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
                 r_sub = gw_subs.sync_subscription(name="S1", url="https://example.com/s", engine="sing-box", reconcile_timer=False)
                 tags_after = {n["tag"] for n in r_sub["profile"]["nodes"]}
@@ -2189,7 +2204,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             s = Path(td) / "state.tar.gz.sha256"
             f.write_bytes(b"abc")
             s.write_text("", encoding="utf-8")
-            self.assertFalse(persistence_mgr._verify_file_sha256(f))
+            self.assertFalse(pm_boot._verify_file_sha256(f))
         with persistence_mgr.config_lock():
             with persistence_mgr.config_lock():
                 pass
@@ -2593,7 +2608,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                     self.assertEqual([x["name"] for x in l_res["items"]], [p_res["filename"]])
 
                     # Restore calls import_state_bytes with exact downloaded bytes
-                    with mock.patch.object(persistence_mgr, "import_state_bytes", return_value={"ok": True, "device": "/dev/sda2", "file_count": 1}) as imp_m:
+                    with mock.patch.object(pm_backup_stream, "import_state_bytes", return_value={"ok": True, "device": "/dev/sda2", "file_count": 1}) as imp_m:
                         r_res = remote_backup_mgr.restore_remote_backup(p_res["filename"])
                         self.assertTrue(r_res["ok"])
                         imp_m.assert_called_once_with(b"\x1f\x8bFAKE_TAR")
@@ -2721,7 +2736,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                  mock.patch.object(persistence_mgr, "find_persistence_device", return_value="/dev/fakeusb2"), \
                  mock.patch.object(persistence_mgr, "mount_persistence", side_effect=_fake_mount), \
                  mock.patch.object(persistence_mgr, "appliance_lock", side_effect=_fake_lock):
-                hyd = persistence_mgr.hydrate_boot_tier2_tier3()
+                hyd = pm_boot.hydrate_boot_tier2_tier3()
             self.assertIn("chr.img", hyd["images"])
             self.assertTrue(any(".prev" in w for w in hyd["warnings"]))
             self.assertEqual((ram_vm / "chr.img").read_bytes(), good_img)
@@ -2773,7 +2788,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         app_mod = _load_appliance_web()
         ver_file = REPO_ROOT / "config/includes.chroot/etc/appliance/version"
         expected_ver = ver_file.read_text(encoding="utf-8").strip().lstrip("vV")
-        with mock.patch.object(app_mod.appinfo, "VERSION_FILE", ver_file):
+        with mock.patch.object(appinfo, "VERSION_FILE", ver_file):
             self.assertEqual(app_mod.get_appliance_version(), expected_ver)
         handler_cls = app_mod.make_handler(8080)
 
@@ -2835,7 +2850,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertIn("policy drop;", nft_txt)
         self.assertIn("udp dport { 5353, 5355, 18899 }", nft_txt)
         self.assertIn("ip6 saddr fe80::/10 udp dport { 5353, 5355 }", nft_txt)
-        self.assertEqual(wg_fw_mgr.default_fw_config()["input_policy"], "drop")
+        self.assertEqual(fw_rules.default_fw_config()["input_policy"], "drop")
         fb_txt = (REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-fallback-ip.sh").read_text(encoding="utf-8")
         self.assertIn("10.254.1.2/24", fb_txt)
         self.assertIn("ip monitor link address", fb_txt)
@@ -3091,14 +3106,14 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                  mock.patch.object(persistence_mgr, "find_persistence_device", return_value="/dev/fakeusb3"), \
                  mock.patch.object(persistence_mgr, "RAM_VM_DIR", ram_vm), \
                  mock.patch.object(persistence_mgr, "MANIFEST_FILE", Path(td) / "no-manifest"):
-                listed = persistence_mgr.list_exportable_vm_images()
+                listed = pm_backup_stream.list_exportable_vm_images()
                 self.assertEqual(listed["count"], 1)
                 self.assertEqual(listed["images"][0]["name"], "chr.qcow2")
                 self.assertEqual(listed["images"][0]["size"], len(img_payload))
 
                 # 1. Stream full backup bundle (config + VM image)
                 bundle_buf = io.BytesIO()
-                meta = persistence_mgr.stream_backup_export(bundle_buf, include_images=True, root_dir=root)
+                meta = pm_backup_stream.stream_backup_export(bundle_buf, include_images=True, root_dir=root)
                 self.assertTrue(meta["includes_images"])
                 self.assertEqual(meta["image_count"], 1)
                 bundle_bytes = bundle_buf.getvalue()
@@ -3121,7 +3136,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
 
                 with mock.patch.object(persistence_mgr, "mount_persistence", side_effect=_fake_mount_new), \
                      mock.patch.object(persistence_mgr, "RAM_VM_DIR", ram_vm_new):
-                    res = persistence_mgr.import_backup_stream(io.BytesIO(bundle_bytes), len(bundle_bytes))
+                    res = pm_backup_stream.import_backup_stream(io.BytesIO(bundle_bytes), len(bundle_bytes))
                     self.assertTrue(res["ok"])
                     self.assertEqual(res["image_count"], 1)
                     self.assertEqual(res["images"][0]["name"], "chr.qcow2")
@@ -3144,7 +3159,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                         btf.addfile(ti, io.BytesIO(b"evil"))
                     bad_raw = bad_buf.getvalue()
                     with self.assertRaises(ValueError):
-                        persistence_mgr.import_backup_stream(io.BytesIO(bad_raw), len(bad_raw))
+                        pm_backup_stream.import_backup_stream(io.BytesIO(bad_raw), len(bad_raw))
 
     def test_v472_multinic_bootstrap_bridge_antilockout_and_vfio(self):
         # 4-port blank-USB bootstrap br-lan: ONLY enp2s0 has cable (up), enp1s0/enp3s0/enp4s0 are down
@@ -3231,8 +3246,8 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             ak = Path(td) / ".ssh" / "authorized_keys"
             sshd_cf = Path(td) / "10-appliance-init.conf"
             sshd_cf.write_text("PermitRootLogin yes\nPasswordAuthentication yes\n", encoding="utf-8")
-            with mock.patch.object(app_mod, "SSH_AUTH_KEYS", ak), \
-                 mock.patch.object(app_mod, "SSHD_CONF", sshd_cf):
+            with mock.patch.object(web_common, "SSH_AUTH_KEYS", ak), \
+                 mock.patch.object(web_common, "SSHD_CONF", sshd_cf):
                 # 1. Add key + duplicate skip + file mode 0600
                 r1 = app_mod.add_ssh_keys(valid_key + "\n" + valid_key + "\n")
                 self.assertEqual(r1["added"], 1)
@@ -3313,7 +3328,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             def _fake_mount(_mode="ro"):
                 yield usb_mnt, "/dev/sda3"
 
-            with mock.patch.object(persistence_mgr, "discover_usb_boot_pm", return_value=fake_hw), \
+            with mock.patch.object(pm_usb_pm, "discover_usb_boot_pm", return_value=fake_hw), \
                  mock.patch.object(persistence_mgr, "USB_PM_JSON", usb_pm_json), \
                  mock.patch.object(persistence_mgr, "APP_CONF_DIR", td_p), \
                  mock.patch.object(persistence_mgr, "appliance_lock", side_effect=_fake_lock), \
@@ -3323,11 +3338,11 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                  mock.patch.object(persistence_mgr.time, "sleep", return_value=None):
                 # 1. Cannot enable before passing compatibility test
                 with self.assertRaises(ValueError):
-                    persistence_mgr.set_usb_pm_config(True, delay_ms=5000)
+                    pm_usb_pm.set_usb_pm_config(True, delay_ms=5000)
 
                 # 2. Failed test (drive never suspends) -> marks unsupported + reboot_recommended + reverts to 'on'
-                with mock.patch.object(persistence_mgr, "_dmesg_lines", return_value=[]):
-                    res_fail = persistence_mgr.test_usb_pm_suspend_wake(delay_ms=5000)
+                with mock.patch.object(pm_usb_pm, "_dmesg_lines", return_value=[]):
+                    res_fail = pm_usb_pm.test_usb_pm_suspend_wake(delay_ms=5000)
                 self.assertFalse(res_fail["passed"])
                 self.assertTrue(res_fail["reboot_recommended"])
                 self.assertTrue(res_fail["status"]["unsupported"])
@@ -3335,12 +3350,12 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 self.assertEqual((usb_dir / "power/control").read_text(encoding="utf-8").strip(), "on")
                 self.assertEqual(poll_p.read_text(encoding="utf-8").strip(), "-1")
                 with self.assertRaises(ValueError):
-                    persistence_mgr.set_usb_pm_config(True, delay_ms=5000)
+                    pm_usb_pm.set_usb_pm_config(True, delay_ms=5000)
 
                 # 3. Passing test -> marks verified, allows enabling, boot apply honors exact device fingerprint
                 (usb_dir / "power/runtime_status").write_text("suspended\n", encoding="utf-8")
                 (usb_dir / "power/runtime_suspended_time").write_text("4200\n", encoding="utf-8")
-                orig_apply = persistence_mgr.apply_usb_pm_runtime
+                orig_apply = pm_usb_pm.apply_usb_pm_runtime
 
                 def _sim_apply(hw, enabled, delay_ms=5000):
                     r = orig_apply(hw, enabled, delay_ms=delay_ms)
@@ -3351,34 +3366,34 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                         (usb_dir / "power/runtime_status").write_text("active\n", encoding="utf-8")
                     return r
 
-                with mock.patch.object(persistence_mgr, "apply_usb_pm_runtime", side_effect=_sim_apply), \
-                     mock.patch.object(persistence_mgr, "_dmesg_lines", return_value=["[1.0] EXT4-fs mounted"]):
-                    res_ok = persistence_mgr.test_usb_pm_suspend_wake(delay_ms=10000)
+                with mock.patch.object(pm_usb_pm, "apply_usb_pm_runtime", side_effect=_sim_apply), \
+                     mock.patch.object(pm_usb_pm, "_dmesg_lines", return_value=["[1.0] EXT4-fs mounted"]):
+                    res_ok = pm_usb_pm.test_usb_pm_suspend_wake(delay_ms=10000)
                     self.assertTrue(res_ok["passed"])
                     self.assertFalse(res_ok["reboot_recommended"])
                     self.assertTrue(res_ok["status"]["verified"])
                     self.assertFalse(res_ok["status"]["unsupported"])
 
-                    en = persistence_mgr.set_usb_pm_config(True, delay_ms=10000)
+                    en = pm_usb_pm.set_usb_pm_config(True, delay_ms=10000)
                     self.assertTrue(en["status"]["enabled"])
                     self.assertEqual((usb_dir / "power/control").read_text(encoding="utf-8").strip(), "auto")
                     self.assertEqual((scsi_dir / "power/control").read_text(encoding="utf-8").strip(), "auto")
                     self.assertEqual(poll_p.read_text(encoding="utf-8").strip(), "0")
 
-                    boot_ok = persistence_mgr.apply_saved_usb_pm_on_boot()
+                    boot_ok = pm_usb_pm.apply_saved_usb_pm_on_boot()
                     self.assertTrue(boot_ok["applied"])
 
                 # 4. Different USB drive swapped in -> boot apply refuses until re-verified
                 other_hw = dict(fake_hw, device_fp="0951:1666:OTHER")
-                with mock.patch.object(persistence_mgr, "discover_usb_boot_pm", return_value=other_hw):
-                    boot_skip = persistence_mgr.apply_saved_usb_pm_on_boot()
+                with mock.patch.object(pm_usb_pm, "discover_usb_boot_pm", return_value=other_hw):
+                    boot_skip = pm_usb_pm.apply_saved_usb_pm_on_boot()
                     self.assertFalse(boot_skip["applied"])
 
                 # 5. dmesg USB reset error during wake -> fails & marks unsupported + reboot_recommended
                 dmesg_seq = [["[1.0] boot"], ["[1.0] boot", "[2.0] usb 2-1: reset SuperSpeed USB device number 2 using xhci_hcd"]]
-                with mock.patch.object(persistence_mgr, "apply_usb_pm_runtime", side_effect=_sim_apply), \
-                     mock.patch.object(persistence_mgr, "_dmesg_lines", side_effect=dmesg_seq):
-                    res_err = persistence_mgr.test_usb_pm_suspend_wake(delay_ms=5000)
+                with mock.patch.object(pm_usb_pm, "apply_usb_pm_runtime", side_effect=_sim_apply), \
+                     mock.patch.object(pm_usb_pm, "_dmesg_lines", side_effect=dmesg_seq):
+                    res_err = pm_usb_pm.test_usb_pm_suspend_wake(delay_ms=5000)
                 self.assertFalse(res_err["passed"])
                 self.assertTrue(res_err["reboot_recommended"])
                 self.assertTrue(res_err["status"]["unsupported"])
@@ -3419,14 +3434,14 @@ class TestBatch1SecurityHardening(unittest.TestCase):
             port = httpd.server_address[1]
             th = threading.Thread(target=httpd.serve_forever, daemon=True)
             th.start()
-            saved = (web.INIT_MARKER, web.SESSION_STORE, web._PREINIT_REBOOT_ARMED,
-                     dict(web.SESSIONS), dict(web.FAILED_ATTEMPTS))
+            saved = (web.INIT_MARKER, web_auth.SESSION_STORE, web._PREINIT_REBOOT_ARMED,
+                     dict(web_auth.SESSIONS), dict(web_auth.FAILED_ATTEMPTS))
             try:
                 web.INIT_MARKER = marker
-                web.SESSION_STORE = store
+                web_auth.SESSION_STORE = store
                 web._PREINIT_REBOOT_ARMED = False
-                web.SESSIONS.clear()
-                web.FAILED_ATTEMPTS.clear()
+                web_auth.SESSIONS.clear()
+                web_auth.FAILED_ATTEMPTS.clear()
 
                 # --- pre-init matrix ---
                 for m, p in (("PUT", "/api/images/upload?name=test.img"),
@@ -3489,69 +3504,67 @@ class TestBatch1SecurityHardening(unittest.TestCase):
                 self.assertTrue(web.check_session(new_tok))
 
                 # --- login backoff ---
-                web.FAILED_ATTEMPTS.clear()
+                web_auth.FAILED_ATTEMPTS.clear()
                 with mock.patch.object(web, "verify_root_password", return_value=False), \
                      mock.patch.object(web.time, "sleep"):
                     for _ in range(5):
                         st, _ = self._req(port, "POST", "/api/auth/login", body={"password": "x"})
                         self.assertEqual(st, 401)
                     ip = "127.0.0.1"
-                    cnt, until = web.FAILED_ATTEMPTS[ip]
+                    cnt, until = web_auth.FAILED_ATTEMPTS[ip]
                     self.assertEqual(cnt, 5)
                     self.assertGreater(until - __import__("time").monotonic(), 10)
                     st, _ = self._req(port, "POST", "/api/auth/login", body={"password": "x"})
                     self.assertEqual(st, 429)
-                    web.FAILED_ATTEMPTS[ip] = (cnt, 0.0)  # lockout expired
+                    web_auth.FAILED_ATTEMPTS[ip] = (cnt, 0.0)  # lockout expired
                     st, _ = self._req(port, "POST", "/api/auth/login", body={"password": "x"})
                     self.assertEqual(st, 401)
-                    cnt2, until2 = web.FAILED_ATTEMPTS[ip]
+                    cnt2, until2 = web_auth.FAILED_ATTEMPTS[ip]
                     self.assertEqual(cnt2, 6)
                     self.assertGreater(until2 - __import__("time").monotonic(), 20)
             finally:
                 httpd.shutdown()
                 httpd.server_close()
-                web.INIT_MARKER, web.SESSION_STORE, web._PREINIT_REBOOT_ARMED = saved[:3]
-                web.SESSIONS.clear()
-                web.SESSIONS.update(saved[3])
-                web.FAILED_ATTEMPTS.clear()
-                web.FAILED_ATTEMPTS.update(saved[4])
+                web.INIT_MARKER, web_auth.SESSION_STORE, web._PREINIT_REBOOT_ARMED = saved[:3]
+                web_auth.SESSIONS.clear()
+                web_auth.SESSIONS.update(saved[3])
+                web_auth.FAILED_ATTEMPTS.clear()
+                web_auth.FAILED_ATTEMPTS.update(saved[4])
 
             # --- session TTL / legacy / cap ---
             time_mod = __import__("time")
-            saved = (web.SESSION_STORE, dict(web.SESSIONS), web.SESSION_TTL_SEC,
-                     web.SESSION_ABS_TTL_SEC, web.MAX_SESSIONS)
+            saved = (web_auth.SESSION_STORE, dict(web_auth.SESSIONS), web_auth.SESSION_TTL_SEC,
+                     web_auth.SESSION_ABS_TTL_SEC, web_auth.MAX_SESSIONS)
             try:
-                web.SESSION_STORE = td / "s2" / "sessions.json"
-                web.SESSIONS.clear()
+                web_auth.SESSION_STORE = td / "s2" / "sessions.json"
+                web_auth.SESSIONS.clear()
                 t = web.create_session()
                 self.assertTrue(web.check_session(t))
-                web.SESSIONS[t]["abs"] = time_mod.time() - 1
+                web_auth.SESSIONS[t]["abs"] = time_mod.time() - 1
                 self.assertFalse(web.check_session(t))
                 t = web.create_session()
-                web.SESSIONS[t]["idle"] = time_mod.time() - 1
+                web_auth.SESSIONS[t]["idle"] = time_mod.time() - 1
                 self.assertFalse(web.check_session(t))
-                web.SESSIONS.clear()
-                web.SESSION_STORE.write_text(json.dumps({"legacy": time_mod.time() + 100,
+                web_auth.SESSIONS.clear()
+                web_auth.SESSION_STORE.write_text(json.dumps({"legacy": time_mod.time() + 100,
                                                          "dead": time_mod.time() - 5}))
                 self.assertTrue(web.check_session("legacy"))
                 self.assertFalse(web.check_session("dead"))
-                self.assertIn("abs", web.SESSIONS["legacy"])
-                web.SESSIONS.clear()
-                web.MAX_SESSIONS = 3
+                self.assertIn("abs", web_auth.SESSIONS["legacy"])
+                web_auth.SESSIONS.clear()
+                web_auth.MAX_SESSIONS = 3
                 for _ in range(8):
                     web.create_session()
-                self.assertLessEqual(len(web.SESSIONS), 3)
+                self.assertLessEqual(len(web_auth.SESSIONS), 3)
                 web.revoke_all_sessions()
-                self.assertEqual(len(web.SESSIONS), 0)
+                self.assertEqual(len(web_auth.SESSIONS), 0)
             finally:
-                web.SESSION_STORE = saved[0]
-                web.SESSIONS.clear()
-                web.SESSIONS.update(saved[1])
-                web.SESSION_TTL_SEC, web.SESSION_ABS_TTL_SEC, web.MAX_SESSIONS = saved[2:]
+                web_auth.SESSION_STORE = saved[0]
+                web_auth.SESSIONS.clear()
+                web_auth.SESSIONS.update(saved[1])
+                web_auth.SESSION_TTL_SEC, web_auth.SESSION_ABS_TTL_SEC, web_auth.MAX_SESSIONS = saved[2:]
 
             # --- websocket frames ---
-            import struct
-
             def _frame(fin, op, payload, mask=True):
                 b0 = (0x80 if fin else 0) | op
                 if not mask:
@@ -3606,7 +3619,7 @@ class TestBatch1SecurityHardening(unittest.TestCase):
                  mock.patch.object(persistence_mgr, "appliance_lock", side_effect=_fake_lock), \
                  mock.patch.object(persistence_mgr, "MANIFEST_FILE", td / "no-manifest"), \
                  mock.patch.object(persistence_mgr, "RAM_VM_DIR", td / "ramvm"):
-                persistence_mgr.import_backup_stream(io.BytesIO(raw), len(raw))
+                pm_backup_stream.import_backup_stream(io.BytesIO(raw), len(raw))
             with tarfile.open(usb / "v2/state.tar.gz", "r:gz") as tf:
                 mem = tf.getmember("etc/appliance/network.json")
                 self.assertEqual(mem.mode, 0o755)
@@ -3650,10 +3663,10 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
 
     def test_fw_rollback_state_persists_and_confirm_cleans(self):
         def reset():
-            wg_fw_mgr._FW_ROLLBACK_STATE.update({"pending": False, "deadline": 0.0, "timer": None})
-        self._rollback_roundtrip(wg_fw_mgr, "FW_ROLLBACK_STATE_FILE",
-                                 wg_fw_mgr.get_firewall_rollback_status, wg_fw_mgr.confirm_firewall_changes, reset)
-        self.assertEqual(str(wg_fw_mgr.FW_ROLLBACK_STATE_FILE), "/run/appliance-web/rollback-fw.json")
+            fw_rollback._FW_ROLLBACK_STATE.update({"pending": False, "deadline": 0.0, "timer": None})
+        self._rollback_roundtrip(fw_rollback, "FW_ROLLBACK_STATE_FILE",
+                                 fw_rollback.get_firewall_rollback_status, fw_rollback.confirm_firewall_changes, reset)
+        self.assertEqual(str(fw_rollback.FW_ROLLBACK_STATE_FILE), "/run/appliance-web/rollback-fw.json")
 
     def test_rollback_state_write_is_0600_atomic(self):
         with tempfile.TemporaryDirectory() as td:
@@ -3737,11 +3750,11 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
             f = Path(td) / "s.json"
             f.write_text(json.dumps({"tier2": "ok", "warnings": ["w1"]}))
             with mock.patch.object(persistence_mgr, "PRELOAD_STATUS_FILE", f):
-                st = persistence_mgr.get_preload_status()
+                st = pm_boot.get_preload_status()
                 self.assertEqual(st["warnings"], ["w1"])
                 self.assertEqual(st["images"], [])
             with mock.patch.object(persistence_mgr, "PRELOAD_STATUS_FILE", Path(td) / "none.json"):
-                self.assertEqual(persistence_mgr.get_preload_status()["tier2"], "unknown")
+                self.assertEqual(pm_boot.get_preload_status()["tier2"], "unknown")
 
     def test_small_import_validates_before_lock(self):
         buf = io.BytesIO()
@@ -3753,17 +3766,17 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
         raw = buf.getvalue()
         with mock.patch.object(persistence_mgr, "appliance_lock", side_effect=AssertionError("lock taken")) as lk:
             with self.assertRaises(ValueError):
-                persistence_mgr.import_backup_stream(io.BytesIO(raw), len(raw))
+                pm_backup_stream.import_backup_stream(io.BytesIO(raw), len(raw))
             junk = b"not a tarball" * 10
             with self.assertRaises((ValueError, tarfile.ReadError)):
-                persistence_mgr.import_backup_stream(io.BytesIO(junk), len(junk))
+                pm_backup_stream.import_backup_stream(io.BytesIO(junk), len(junk))
             lk.assert_not_called()
 
     # ---- appliance-web ----
     def test_status_cache_ttl_and_invalidate(self):
         mod = _load_appliance_web()
         mod.invalidate_status_cache()
-        with mock.patch.object(mod, "_compute_system_status", side_effect=[{"n": 1}, {"n": 2}]) as c:
+        with mock.patch.object(web_system, "_compute_system_status", side_effect=[{"n": 1}, {"n": 2}]) as c:
             self.assertEqual(mod.get_system_status()["n"], 1)
             self.assertEqual(mod.get_system_status()["n"], 1)
             self.assertEqual(c.call_count, 1)
@@ -4084,6 +4097,94 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
     def test_no_bytecode_in_includes(self):
         root = REPO_ROOT / "config/includes.chroot"
         self.assertEqual([p for p in root.rglob("*") if p.name == "__pycache__" or p.suffix == ".pyc"], [])
+
+
+class TestSplitRules(unittest.TestCase):
+    """Split-tunneling rules (分流规则): validation, presets, compile merge, API wiring."""
+
+    def test_split_rule_validation(self):
+        norm = gw_splitrules.validate_rule(
+            {"id": "c-1", "name": "test", "match": {"domain_suffix": ["Example.COM", ".foo.org"]}, "target": "direct"},
+            set(),
+        )
+        self.assertEqual(norm["match"]["domain_suffix"], ["example.com", "foo.org"])
+        with self.assertRaises(ValueError):
+            gw_splitrules.validate_rule({"id": "c-2", "name": "x", "match": {"domain": ["not a domain!"]}, "target": "direct"}, set())
+        with self.assertRaises(ValueError):
+            gw_splitrules.validate_rule({"id": "c-3", "name": "x", "match": {"domain": ["a.com"]}, "target": "ghost-node"}, {"node-a"})
+        norm = gw_splitrules.validate_rule({"id": "c-4", "name": "x", "match": {"domain_keyword": ["ad"]}, "target": "node-a"}, {"node-a"})
+        self.assertEqual(norm["target"], "node-a")
+        with self.assertRaises(ValueError):
+            gw_splitrules.validate_rule({"id": "c-5", "name": "x", "match": {}, "target": "direct"}, set())
+        norm = gw_splitrules.validate_rule({"id": "c-6", "name": "x", "match": {"ip_cidr": ["10.0.0.0/8", "10.0.0.0/9"]}, "target": "direct"}, set())
+        self.assertEqual(norm["match"]["ip_cidr"], ["10.0.0.0/8", "10.0.0.0/9"])
+        with self.assertRaises(ValueError):
+            gw_splitrules.validate_rule({"id": "c-7", "name": "x", "match": {"ip_cidr": ["999.0.0.0/8"]}, "target": "direct"}, set())
+
+    def test_split_preset_roundtrip_and_expand(self):
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", Path(td) / "split-rules.json"):
+                profile = {"nodes": [{"tag": "node-a", "name": "A"}]}
+                cfg = gw_splitrules.set_preset("adblock", "block", True, profile)
+                self.assertEqual(len(cfg["rules"]), 1)
+                self.assertEqual(cfg["rules"][0]["target"], "block")
+                entries = gw_splitrules.expand_split_rules(profile)
+                self.assertEqual(len(entries), 1)
+                self.assertEqual(entries[0]["kind"], "reject")
+                self.assertIn("doubleclick.net", entries[0]["domain_suffix"])
+                cfg = gw_splitrules.set_preset("adblock", "block", False, profile)
+                self.assertEqual(gw_splitrules.expand_split_rules(profile), [])
+                with self.assertRaises(ValueError):
+                    gw_splitrules.set_preset("ai", "", True, profile)
+                gw_splitrules.set_preset("ai", "node-a", True, profile)
+                entries = gw_splitrules.expand_split_rules(profile)
+                self.assertEqual(entries[0]["outbound"], "node-a")
+                gw_splitrules.upsert_split_rule({"id": "c-x", "name": "custom", "match": {"domain": ["a.com"]}, "target": "direct"}, profile)
+                cfg = gw_splitrules.delete_split_rule("c-x", profile)
+                ids = [r["id"] for r in cfg["rules"]]
+                self.assertIn("preset-ai", ids)
+                adblock = next(r for r in cfg["rules"] if r["id"] == "preset-adblock")
+                self.assertFalse(adblock["enabled"])
+                self.assertEqual(len(gw_splitrules.expand_split_rules(profile)), 1)
+                Path(td, "split-rules.json").write_text("{not json")
+                self.assertEqual(gw_splitrules.expand_split_rules(profile), [])
+
+    def test_compile_gateway_profile_merges_split_rules(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "split-rules.json"
+            path.write_text(json.dumps({"schema_version": 1, "rules": [
+                {"id": "c-1", "name": "ai", "enabled": True, "preset": "", "match": {"domain_suffix": ["chatgpt.com"]}, "target": "direct"},
+                {"id": "c-2", "name": "ads", "enabled": True, "preset": "", "match": {"domain": ["doubleclick.net"]}, "target": "block"},
+            ]}))
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
+                profile = sb_profile.default_gateway_profile("sing-box")
+                profile["route"]["rules"].append({"kind": "route", "geosite": ["cn"], "geoip": ["cn"], "outbound": "direct", "enabled": True})
+                comp = gw_profile.compile_gateway_profile(profile, engine="sing-box")
+                content = comp["content"]
+                self.assertIn("chatgpt.com", content)
+                self.assertIn("doubleclick.net", content)
+                self.assertNotIn("_split", content)
+                self.assertTrue(any("geosite/geoip" in w for w in comp["warnings"]))
+
+    def test_singbox_geosite_only_rule_not_catchall(self):
+        profile = sb_profile.default_gateway_profile("sing-box")
+        profile = sb_profile.normalize_gateway_profile(profile)
+        profile["route"]["rules"].append({"kind": "route", "geosite": ["cn"], "geoip": ["cn"], "outbound": "direct", "enabled": True})
+        compiled, warnings = sb_compile.compile_to_singbox(profile, version_str="1.12.0", ss_share={})
+        rules = compiled["route"]["rules"]
+        catchalls = [r for r in rules if set(r.keys()) == {"outbound"}]
+        self.assertEqual(catchalls, [])
+        self.assertTrue(any("geosite/geoip" in w for w in warnings))
+
+    def test_split_api_wiring_and_manifest(self):
+        src = (SBIN_DIR / "appliance-web").read_text()
+        self.assertIn("/api/proxy/split-rules", src)
+        self.assertIn("gw_splitrules.get_split_overview", src)
+        self.assertIn("gw_splitrules.apply_split_action", src)
+        idx = src.find('if path == "/api/proxy/split-rules":')
+        self.assertIn("_require_auth", src[idx:idx + 400])
+        manifest = (REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest").read_text()
+        self.assertIn("etc/appliance/proxy/split-rules.json", manifest)
 
 
 if __name__ == "__main__":

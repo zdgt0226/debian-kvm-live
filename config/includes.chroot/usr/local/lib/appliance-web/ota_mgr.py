@@ -12,7 +12,6 @@ Unified Single-Image A/B Slot OTA Upgrade Manager (v4.7).
 
 import contextlib
 import hashlib
-import io
 import json
 import lzma
 import os
@@ -25,7 +24,6 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from datetime import datetime, timezone
 from pathlib import Path
 
 import appinfo

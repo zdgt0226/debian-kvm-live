@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """
 Debian KVM Live Appliance (v4) - Single-Process Web Management, Auth PTY Terminal & LAN Discovery.
 Routes:
@@ -13,15 +12,9 @@ Routes:
   - Three-Tier Manifest Persistence: Tier 1 state.tar.gz export/import, Tier 3 streaming image upload/download
   - Rate-limited UDP LAN Discovery Responder (--mode discovery/both, UDP 18899)
 """
-
 import argparse
-import base64
-import copy
-import ctypes
 import glob
 import gzip
-import hashlib
-import hmac
 import http
 import http.client
 import http.cookies
@@ -30,13 +23,10 @@ import io
 import json
 import os
 import re
-import secrets
-import shutil
 import signal
 import socket
 import socketserver
 import ssl
-import struct
 import subprocess
 import sys
 import tempfile
@@ -45,12 +35,9 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
-
 LIB_DIR = "/usr/local/lib/appliance-web"
 if LIB_DIR not in sys.path:
     sys.path.insert(0, LIB_DIR)
-
-import appinfo
 import gw_binaries
 import gw_profile
 import gw_subs
@@ -58,71 +45,56 @@ import gw_telemetry
 import gw_bird
 import gw_proxy
 import gw_ssshare
+import gw_splitrules
 import metrics_logs_mgr
 import net_diag_mgr
 import network_mgr
 import ota_mgr
 import persistence_mgr
+import pm_backup_stream
+import pm_boot
+import pm_usb_pm
 import pty_ws
 import remote_backup_mgr
 import vm_mgr
-import wg_fw_mgr
+import wg_core
+import fw_rollback
+import fw_nft
+import fw_routing
+
+from web_common import INIT_MARKER, get_appliance_version, get_host_ips, run_cmd
+from web_auth import (
+    AUTH_LOCK, FAILED_ATTEMPTS, MAX_FAILED_ATTEMPT_IPS, LOGIN_BACKOFF_STEPS,
+    verify_root_password, create_session, check_session, revoke_session, revoke_all_sessions,
+)
+from web_sshkeys import (
+    parse_ssh_pubkeys_text,
+    list_ssh_keys, add_ssh_keys, delete_ssh_key, get_ssh_status,
+)
+from web_system import (
+    NOAUTOLOGIN_CONF, invalidate_status_cache, get_system_status, apply_hostname,
+    write_sshd_policy, update_console_issue, _start_boot_issue_refresher,
+)
 
 STATIC_DIR = Path("/usr/local/share/appliance-web")
 XTERM_DIR = Path("/usr/share/javascript/xterm")
-INIT_MARKER = Path("/etc/appliance/initialized")
-SSHD_CONF = Path("/etc/ssh/sshd_config.d/10-appliance-init.conf")
-SSH_AUTH_KEYS = Path("/root/.ssh/authorized_keys")
-ALLOWED_SSH_KEY_TYPES = {
-    "ssh-ed25519",
-    "ssh-rsa",
-    "ecdsa-sha2-nistp256",
-    "ecdsa-sha2-nistp384",
-    "ecdsa-sha2-nistp521",
-    "sk-ssh-ed25519@openssh.com",
-    "sk-ecdsa-sha2-nistp256@openssh.com",
-}
-NOAUTOLOGIN_CONF = Path("/etc/live/config.conf.d/99-appliance-noautologin.conf")
 RUN_VM_DIR = Path("/run/vm")
 DISCOVER_MAGIC = b"DEBIAN-KVM-DISCOVER"
-
 MAX_STATE_UPLOAD_BYTES = 16 * 1024 * 1024  # 16 MiB cap for Tier 1 state.tar.gz in RAM
 MAX_BACKUP_BUNDLE_UPLOAD_BYTES = persistence_mgr.MAX_BACKUP_BUNDLE_UPLOAD_BYTES
 MAX_CONCURRENT_CONNS = 32
 REQUEST_SOCKET_TIMEOUT = 30.0
 HEADER_READ_TIMEOUT = REQUEST_SOCKET_TIMEOUT
-SESSION_TTL_SEC = 4 * 3600
-SESSION_ABS_TTL_SEC = 24 * 3600
-MAX_SESSIONS = 64
-SESSION_STORE = Path("/run/appliance-web/sessions.json")
-SESSION_LOCK = threading.Lock()
-SESSIONS = {}
-_LAST_SESSION_FLUSH = 0.0
-
-AUTH_LOCK = threading.Lock()
-FAILED_ATTEMPTS = {}
-MAX_FAILED_ATTEMPT_IPS = 1024
-LOGIN_BACKOFF_STEPS = (15.0, 30.0, 60.0, 120.0, 300.0)
 WS_CONN_SEM = threading.BoundedSemaphore(8)
 _PREINIT_REBOOT_ARMED = False
 http.client._MAXHEADERS = 100
-
-
 def _arm_preinit_reboot():
     global _PREINIT_REBOOT_ARMED
     with AUTH_LOCK:
         _PREINIT_REBOOT_ARMED = True
-
-
 def _preinit_reboot_armed() -> bool:
     with AUTH_LOCK:
         return _PREINIT_REBOOT_ARMED
-
-
-def get_appliance_version() -> str:
-    """Single source of truth: /etc/appliance/version (see appinfo.py)."""
-    return appinfo.get_version()
-
 STATIC_MIME = {
     ".html": "text/html; charset=utf-8",
     ".css": "text/css; charset=utf-8",
@@ -130,598 +102,6 @@ STATIC_MIME = {
     ".svg": "image/svg+xml",
     ".json": "application/json; charset=utf-8",
 }
-
-try:
-    _LIBCRYPT = ctypes.CDLL("libcrypt.so.1")
-    _LIBCRYPT.crypt.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
-    _LIBCRYPT.crypt.restype = ctypes.c_char_p
-except OSError:
-    _LIBCRYPT = None
-
-
-def run_cmd(cmd, *, input_text=None, timeout=60):
-    return subprocess.run(cmd, input=input_text, text=True, capture_output=True, timeout=timeout)
-
-
-def verify_root_password(password: str) -> bool:
-    if not password or _LIBCRYPT is None:
-        return False
-    shadow_hash = ""
-    try:
-        for line in Path("/etc/shadow").read_text(encoding="utf-8").splitlines():
-            parts = line.split(":")
-            if parts and parts[0] == "root" and len(parts) > 1:
-                shadow_hash = parts[1]
-                break
-    except OSError:
-        return False
-    if not shadow_hash or shadow_hash in ("*", "!", "!*", "!!"):
-        return False
-    with AUTH_LOCK:
-        computed = _LIBCRYPT.crypt(password.encode("utf-8"), shadow_hash.encode("utf-8"))
-    if not computed:
-        return False
-    return hmac.compare_digest(computed.decode("utf-8", errors="ignore"), shadow_hash)
-
-
-def _load_sessions_unlocked():
-    if SESSIONS or not SESSION_STORE.is_file():
-        return
-    try:
-        data = json.loads(SESSION_STORE.read_text(encoding="utf-8"))
-        now = time.time()
-        if isinstance(data, dict):
-            for tok, exp in data.items():
-                if not isinstance(tok, str):
-                    continue
-                if isinstance(exp, (int, float)) and not isinstance(exp, bool):
-                    # legacy format: single idle expiry; absolute cap derived from now
-                    idle = float(exp)
-                    absolute = min(idle, now + SESSION_ABS_TTL_SEC)
-                elif isinstance(exp, dict):
-                    try:
-                        idle = float(exp.get("idle"))
-                        absolute = float(exp.get("abs"))
-                    except (TypeError, ValueError):
-                        continue
-                else:
-                    continue
-                if idle > now and absolute > now:
-                    SESSIONS[tok] = {"idle": idle, "abs": absolute}
-    except Exception:
-        pass
-
-
-def _save_sessions_unlocked(force: bool = True):
-    global _LAST_SESSION_FLUSH
-    now = time.time()
-    if not force and (now - _LAST_SESSION_FLUSH) < 30.0:
-        return
-    try:
-        SESSION_STORE.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(SESSION_STORE.parent, 0o700)
-        tmp = SESSION_STORE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(SESSIONS), encoding="utf-8")
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, SESSION_STORE)
-        _LAST_SESSION_FLUSH = now
-    except OSError:
-        pass
-
-
-def create_session() -> str:
-    token = secrets.token_urlsafe(32)
-    now = time.time()
-    with SESSION_LOCK:
-        _load_sessions_unlocked()
-        for k in [k for k, e in SESSIONS.items() if e["idle"] <= now or e["abs"] <= now]:
-            SESSIONS.pop(k, None)
-        while len(SESSIONS) >= MAX_SESSIONS:
-            oldest = min(SESSIONS, key=lambda k: SESSIONS[k]["idle"])
-            SESSIONS.pop(oldest, None)
-        SESSIONS[token] = {"idle": now + SESSION_TTL_SEC, "abs": now + SESSION_ABS_TTL_SEC}
-        _save_sessions_unlocked(force=True)
-    return token
-
-
-def check_session(token: str) -> bool:
-    if not token:
-        return False
-    now = time.time()
-    with SESSION_LOCK:
-        _load_sessions_unlocked()
-        ent = SESSIONS.get(token)
-        if ent is None:
-            return False
-        if now >= ent["abs"] or now >= ent["idle"]:
-            SESSIONS.pop(token, None)
-            _save_sessions_unlocked(force=True)
-            return False
-        ent["idle"] = min(now + SESSION_TTL_SEC, ent["abs"])
-        _save_sessions_unlocked(force=False)
-        return True
-
-
-def revoke_session(token: str):
-    if token:
-        with SESSION_LOCK:
-            _load_sessions_unlocked()
-            SESSIONS.pop(token, None)
-            _save_sessions_unlocked(force=True)
-
-
-def revoke_all_sessions():
-    with SESSION_LOCK:
-        _load_sessions_unlocked()
-        SESSIONS.clear()
-        _save_sessions_unlocked(force=True)
-
-
-def get_host_ips():
-    global_ips = []
-    link_local_ips = []
-    try:
-        res = run_cmd(["ip", "-j", "-4", "addr", "show"])
-        if res.returncode == 0 and res.stdout.strip():
-            for entry in json.loads(res.stdout):
-                if entry.get("ifname") == "lo":
-                    continue
-                for a in entry.get("addr_info", []):
-                    if a.get("family") != "inet":
-                        continue
-                    ip = a.get("local", "")
-                    if not ip:
-                        continue
-                    if ip.startswith("169.254."):
-                        link_local_ips.append(ip)
-                    else:
-                        global_ips.append(ip)
-    except Exception:
-        pass
-    return global_ips or link_local_ips
-
-
-def parse_ssh_pubkey_line(line: str) -> dict:
-    """Strictly validate a single OpenSSH public key line (rejects authorized_keys options/injection)."""
-    s = str(line or "").strip()
-    if not s or s.startswith("#"):
-        return None
-    if any(ord(ch) < 32 or ord(ch) == 127 for ch in s):
-        raise ValueError("SSH public key contains disallowed control characters.")
-    if len(s) > 16384:
-        raise ValueError("SSH public key line is too long.")
-    parts = s.split(None, 2)
-    if len(parts) < 2:
-        raise ValueError("Invalid SSH public key format (expected '<type> <base64> [comment]').")
-    ktype, kb64 = parts[0], parts[1]
-    comment = re.sub(r"\s+", " ", parts[2].strip())[:128] if len(parts) > 2 else ""
-    if ktype not in ALLOWED_SSH_KEY_TYPES:
-        raise ValueError(
-            f"Unsupported or unsafe SSH key type/prefix '{ktype}'. "
-            "Paste the raw public key starting with ssh-ed25519 / ssh-rsa / ecdsa-sha2-*."
-        )
-    try:
-        blob = base64.b64decode(kb64.encode("ascii"), validate=True)
-    except Exception:
-        raise ValueError("SSH public key contains invalid base64 payload.")
-    if len(blob) < 16:
-        raise ValueError("SSH public key blob is too short.")
-    # RFC 4253 wire-format header: uint32be length + ASCII key type matching ktype
-    try:
-        (tlen,) = struct.unpack(">I", blob[:4])
-        wire_type = blob[4 : 4 + tlen].decode("ascii")
-    except Exception:
-        raise ValueError("Malformed SSH public key binary header.")
-    if wire_type != ktype:
-        raise ValueError(f"SSH key header type mismatch ('{wire_type}' != '{ktype}').")
-    if ktype == "ssh-ed25519" and len(blob) != (4 + len(ktype) + 4 + 32):
-        raise ValueError("Invalid ssh-ed25519 key payload length.")
-
-    canonical = f"{ktype} {kb64}" + (f" {comment}" if comment else "")
-    fp_b64 = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii").rstrip("=")
-    fp = f"SHA256:{fp_b64}"
-
-    # Additional verification via ssh-keygen when available on host
-    if shutil.which("ssh-keygen"):
-        fd, tmp_pub = tempfile.mkstemp(prefix="appliance-sshkey-", suffix=".pub")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(canonical + "\n")
-            chk = run_cmd(["ssh-keygen", "-lf", tmp_pub], timeout=10)
-            if chk.returncode != 0:
-                raise ValueError(f"ssh-keygen rejected public key: {chk.stderr.strip() or 'invalid key'}")
-        finally:
-            try:
-                os.unlink(tmp_pub)
-            except OSError:
-                pass
-
-    return {
-        "type": ktype,
-        "b64": kb64,
-        "fingerprint": fp,
-        "comment": comment,
-        "preview": (kb64[:14] + "…" + kb64[-10:]) if len(kb64) > 28 else kb64,
-        "line": canonical,
-    }
-
-
-def parse_ssh_pubkeys_text(raw_text: str) -> list:
-    if len(str(raw_text or "")) > 64 * 1024:
-        raise ValueError("SSH public key payload exceeds 64 KiB limit.")
-    parsed = []
-    seen = set()
-    for idx, ln in enumerate(str(raw_text or "").splitlines(), start=1):
-        s = ln.strip()
-        if not s or s.startswith("#"):
-            continue
-        try:
-            item = parse_ssh_pubkey_line(s)
-        except ValueError as exc:
-            raise ValueError(f"Line {idx}: {exc}")
-        if item and item["fingerprint"] not in seen:
-            seen.add(item["fingerprint"])
-            parsed.append(item)
-    if not parsed:
-        raise ValueError("No valid SSH public keys found in input.")
-    return parsed
-
-
-def _write_authorized_keys_atomic(lines: list):
-    SSH_AUTH_KEYS.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(SSH_AUTH_KEYS.parent, 0o700)
-    tmp = SSH_AUTH_KEYS.with_name(f".{SSH_AUTH_KEYS.name}.tmp")
-    fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            if lines:
-                f.write("\n".join(lines) + "\n")
-            f.flush()
-            os.fsync(f.fileno())
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, SSH_AUTH_KEYS)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
-def list_ssh_keys() -> list:
-    items = []
-    if not SSH_AUTH_KEYS.is_file():
-        return items
-    seen = set()
-    for ln in SSH_AUTH_KEYS.read_text(encoding="utf-8", errors="ignore").splitlines():
-        s = ln.strip()
-        if not s or s.startswith("#"):
-            continue
-        try:
-            p = parse_ssh_pubkey_line(s)
-        except ValueError:
-            # Surface legacy/unparsed line safely so admin can inspect/remove it
-            fp = "RAW:" + hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()[:16]
-            p = {"type": "custom", "fingerprint": fp, "comment": s[:64], "preview": s[:24], "line": s}
-        if p and p["fingerprint"] not in seen:
-            seen.add(p["fingerprint"])
-            items.append({
-                "type": p["type"],
-                "fingerprint": p["fingerprint"],
-                "comment": p["comment"],
-                "preview": p["preview"],
-            })
-    return items
-
-
-def add_ssh_keys(raw_text: str) -> dict:
-    incoming = parse_ssh_pubkeys_text(raw_text)
-    with persistence_mgr.config_lock():
-        existing_lines = []
-        existing_fps = set()
-        if SSH_AUTH_KEYS.is_file():
-            for ln in SSH_AUTH_KEYS.read_text(encoding="utf-8", errors="ignore").splitlines():
-                s = ln.strip()
-                if not s or s.startswith("#"):
-                    continue
-                existing_lines.append(s)
-                try:
-                    p = parse_ssh_pubkey_line(s)
-                    if p:
-                        existing_fps.add(p["fingerprint"])
-                except ValueError:
-                    pass
-        added = 0
-        skipped = 0
-        for item in incoming:
-            if item["fingerprint"] in existing_fps:
-                skipped += 1
-                continue
-            existing_lines.append(item["line"])
-            existing_fps.add(item["fingerprint"])
-            added += 1
-        if added > 0 or not SSH_AUTH_KEYS.is_file():
-            _write_authorized_keys_atomic(existing_lines)
-    return {
-        "ok": True,
-        "added": added,
-        "skipped": skipped,
-        "keys": list_ssh_keys(),
-        "message": (
-            f"Added {added} SSH public key(s)"
-            + (f" ({skipped} duplicate skipped)" if skipped else "")
-            + ". Click Save to USB to persist."
-        ),
-    }
-
-
-def delete_ssh_key(fingerprint: str) -> dict:
-    target = str(fingerprint or "").strip()
-    if not target:
-        raise ValueError("Missing SSH key fingerprint.")
-    with persistence_mgr.config_lock():
-        if not SSH_AUTH_KEYS.is_file():
-            raise ValueError("No authorized_keys file found.")
-        kept = []
-        removed = 0
-        for ln in SSH_AUTH_KEYS.read_text(encoding="utf-8", errors="ignore").splitlines():
-            s = ln.strip()
-            if not s or s.startswith("#"):
-                continue
-            try:
-                p = parse_ssh_pubkey_line(s)
-                fp = p["fingerprint"] if p else ""
-            except ValueError:
-                fp = "RAW:" + hashlib.sha256(s.encode("utf-8", errors="ignore")).hexdigest()[:16]
-            if fp == target:
-                removed += 1
-            else:
-                kept.append(s)
-        if removed == 0:
-            raise ValueError("SSH public key not found.")
-        st = get_ssh_status()
-        if st.get("password_authentication") == "no" and len(kept) == 0:
-            raise ValueError("Cannot delete the last SSH public key while SSH password authentication is disabled.")
-        _write_authorized_keys_atomic(kept)
-    return {
-        "ok": True,
-        "removed": removed,
-        "keys": list_ssh_keys(),
-        "message": "SSH public key removed. Click Save to USB to persist.",
-    }
-
-
-def get_ssh_status():
-    permit_root = "unknown"
-    pw_auth = "unknown"
-    if SSHD_CONF.exists():
-        for line in SSHD_CONF.read_text(encoding="utf-8", errors="ignore").splitlines():
-            s = line.strip()
-            if s.startswith("PermitRootLogin "):
-                permit_root = s.split(None, 1)[1].strip()
-            elif s.startswith("PasswordAuthentication "):
-                pw_auth = s.split(None, 1)[1].strip()
-    key_count = 0
-    if SSH_AUTH_KEYS.exists():
-        key_count = sum(
-            1
-            for ln in SSH_AUTH_KEYS.read_text(encoding="utf-8", errors="ignore").splitlines()
-            if ln.strip() and not ln.strip().startswith("#")
-        )
-    return {
-        "permit_root_login": permit_root,
-        "password_authentication": pw_auth,
-        "authorized_key_count": key_count,
-    }
-
-
-def _read_loadavg():
-    try:
-        parts = Path("/proc/loadavg").read_text(encoding="utf-8").split()
-        return f"{parts[0]} / {parts[1]} / {parts[2]}"
-    except Exception:
-        return "-"
-
-
-_STATUS_CACHE = {}
-_STATUS_CACHE_LOCK = threading.Lock()
-STATUS_CACHE_TTL_SEC = 3.0
-
-
-def invalidate_status_cache():
-    with _STATUS_CACHE_LOCK:
-        _STATUS_CACHE.clear()
-
-
-def get_system_status(web_port=8080, force_refresh: bool = False):
-    """Return system status; cached for STATUS_CACHE_TTL_SEC to avoid redundant virsh/blkid/nft forks."""
-    now = time.monotonic()
-    if not force_refresh:
-        with _STATUS_CACHE_LOCK:
-            ent = _STATUS_CACHE.get(web_port)
-            if ent is not None and (now - ent[0]) < STATUS_CACHE_TTL_SEC:
-                return copy.deepcopy(ent[1])
-    fresh = _compute_system_status(web_port=web_port)
-    with _STATUS_CACHE_LOCK:
-        _STATUS_CACHE[web_port] = (time.monotonic(), fresh)
-    return copy.deepcopy(fresh)
-
-
-def _compute_system_status(web_port=8080):
-    hostname = socket.gethostname()
-    kernel = os.uname().release
-    cpu_count = os.cpu_count() or 1
-    cpu_model = ""
-    try:
-        for ln in Path("/proc/cpuinfo").read_text(encoding="utf-8").splitlines():
-            if ln.lower().startswith("model name"):
-                cpu_model = ln.split(":", 1)[1].strip()
-                break
-    except Exception:
-        pass
-    mem_total_mb = 0
-    mem_avail_mb = 0
-    try:
-        for line in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            if line.startswith("MemTotal:"):
-                mem_total_mb = int(line.split()[1]) // 1024
-            elif line.startswith("MemAvailable:"):
-                mem_avail_mb = int(line.split()[1]) // 1024
-    except Exception:
-        pass
-
-    nics = network_mgr.list_interfaces()
-    ips = get_host_ips()
-    initialized = INIT_MARKER.exists()
-    vm_data = vm_mgr.list_vms()
-    vms_list = vm_data.get("vms", [])
-    wg_data = wg_fw_mgr.get_wg_overview()
-    wg_list = wg_data.get("interfaces", [])
-    pipeline = metrics_logs_mgr.get_pipeline_status()
-    persist_dev = persistence_mgr.find_persistence_device()
-
-    return {
-        "magic": "DEBIAN-KVM-APPLIANCE",
-        "version": get_appliance_version(),
-        "hostname": hostname,
-        "mdns_host": f"{hostname}.local",
-        "kernel": kernel,
-        "cpu_model": cpu_model or "x86_64 CPU",
-        "cpu_count": cpu_count,
-        "load_avg": _read_loadavg(),
-        "cpu_temp_c": pipeline["cpu_temp_c"],
-        "uptime_sec": pipeline["uptime_sec"],
-        "mem_total_mb": mem_total_mb,
-        "mem_avail_mb": mem_avail_mb,
-        "mem_used_mb": max(0, mem_total_mb - mem_avail_mb),
-        "mem_used_pct": round((max(0, mem_total_mb - mem_avail_mb) / mem_total_mb) * 100.0, 1) if mem_total_mb > 0 else 0.0,
-        "storage": pipeline["storage"],
-        "pipeline": pipeline,
-        "nics": nics,
-        "vms": [
-            {
-                "name": v["name"],
-                "state": v["state"],
-                "nics": v.get("nics", []),
-                "pci_devices": v.get("pci_devices", []),
-            }
-            for v in vms_list
-        ],
-        "vms_running": sum(1 for v in vms_list if v.get("state") == "running"),
-        "vms_total": len(vms_list),
-        "wg_up": sum(1 for w in wg_list if w.get("up")),
-        "wg_total": len(wg_list),
-        "ips": ips,
-        "macs": [n["mac"] for n in nics if n["kind"] == "physical" and n["mac"]],
-        "persistence_dev": persist_dev,
-        "initialized": initialized,
-        "ssh": get_ssh_status(),
-        "network_config": network_mgr.load_network_config(),
-        "network_rollback": network_mgr.get_rollback_status(),
-        "firewall_rollback": wg_fw_mgr.get_firewall_rollback_status(),
-        "preload_status": persistence_mgr.get_preload_status(),
-        "ssh_port": 22,
-        "web_port": web_port,
-        "web_url": f"http://{ips[0]}:{web_port}" if ips else f"http://10.254.1.2:{web_port}",
-    }
-
-
-def apply_hostname(new_hostname: str):
-    old_hostname = socket.gethostname()
-    if not new_hostname or new_hostname == old_hostname:
-        return
-    run_cmd(["hostnamectl", "set-hostname", new_hostname])
-    Path("/etc/hostname").write_text(new_hostname + "\n", encoding="utf-8")
-    hosts_path = Path("/etc/hosts")
-    if hosts_path.exists():
-        lines = hosts_path.read_text(encoding="utf-8").splitlines()
-        updated = False
-        new_lines = []
-        for ln in lines:
-            if re.match(r"^\s*127\.0\.1\.1\s+", ln):
-                new_lines.append(f"127.0.1.1\t{new_hostname}")
-                updated = True
-            else:
-                new_lines.append(ln)
-        if not updated:
-            new_lines.append(f"127.0.1.1\t{new_hostname}")
-        hosts_path.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
-
-
-def write_sshd_policy(permit_root: str, pw_auth: str, reason: str):
-    old_sshd = SSHD_CONF.read_text(encoding="utf-8") if SSHD_CONF.exists() else None
-    SSHD_CONF.parent.mkdir(parents=True, exist_ok=True)
-    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    SSHD_CONF.write_text(
-        f"# Managed by appliance-web ({reason} at {now_utc})\n"
-        f"PermitRootLogin {permit_root}\n"
-        f"PasswordAuthentication {pw_auth}\n"
-        "PubkeyAuthentication yes\n"
-        "AllowUsers root\n",
-        encoding="utf-8",
-    )
-    chk = run_cmd(["sshd", "-t"])
-    if chk.returncode != 0:
-        if old_sshd is not None:
-            SSHD_CONF.write_text(old_sshd, encoding="utf-8")
-        raise RuntimeError(f"sshd -t failed: {chk.stderr.strip()}")
-    if run_cmd(["systemctl", "reload", "ssh"]).returncode != 0:
-        run_cmd(["systemctl", "restart", "ssh"])
-
-
-def update_console_issue(web_port=8080):
-    try:
-        issue_dir = Path("/run/issue.d")
-        issue_dir.mkdir(parents=True, exist_ok=True)
-        ips = get_host_ips()
-        hostname = socket.gethostname()
-        ver = get_appliance_version()
-        lines = [
-            "",
-            "==============================================================",
-            f"  Debian KVM Live Appliance v{ver} ({hostname})",
-        ]
-        initialized = INIT_MARKER.exists()
-        if ips:
-            for ip in ips:
-                tag = " (Fallback)" if ip == "10.254.1.2" else ""
-                lines.append(f"  Web Management : http://{ip}:{web_port}{tag}")
-                if initialized:
-                    lines.append(f"  SSH Login      : ssh root@{ip}")
-            if not initialized:
-                lines.append("  SSH Login      : disabled until Web/TTY1 setup completes")
-        else:
-            lines.append(f"  Fallback URL   : http://10.254.1.2:{web_port}")
-            if not initialized:
-                lines.append("  SSH Login      : disabled until Web/TTY1 setup completes")
-        lines.append(f"  mDNS URL       : http://{hostname}.local:{web_port}")
-        lines.append("==============================================================")
-        lines.append("")
-        issue_file = issue_dir / "50-appliance.issue"
-        content = "\n".join(lines)
-        prev = issue_file.read_text(encoding="utf-8") if issue_file.is_file() else ""
-        if content != prev:
-            issue_file.write_text(content, encoding="utf-8")
-            run_cmd(["agetty", "--reload"], timeout=5)
-    except Exception:
-        pass
-
-
-def _start_boot_issue_refresher(web_port, stop_event):
-    """Refresh /run/issue.d/50-appliance.issue during the first 45s after boot as DHCP leases arrive."""
-    def _watch():
-        last_ips = None
-        for _ in range(15):
-            if stop_event.is_set():
-                return
-            ips = tuple(get_host_ips())
-            if ips != last_ips:
-                update_console_issue(web_port=web_port)
-                last_ips = ips
-            stop_event.wait(3.0)
-    threading.Thread(target=_watch, daemon=True).start()
-
-
 def parse_ws_terminal_route(path: str):
     """
     Map authenticated WebSocket terminal routes:
@@ -737,8 +117,6 @@ def parse_ws_terminal_route(path: str):
             raise ValueError("Invalid VM name")
         return ("vm", vm_name)
     return None
-
-
 def find_xterm_asset(filename: str):
     """Locate xterm.js, xterm.css, or xterm-addon-fit.js inside Debian's libjs-xterm package."""
     if filename not in ("xterm.js", "xterm.css", "xterm-addon-fit.js"):
@@ -755,8 +133,6 @@ def find_xterm_asset(filename: str):
         if p.is_file():
             return p
     return None
-
-
 def ensure_self_signed_tls_cert(cert_dir: Path, hostname: str = ""):
     """Create (if missing) a self-signed EC P-256 server.crt/server.key pair via openssl."""
     cert_dir = Path(cert_dir)
@@ -793,8 +169,6 @@ def ensure_self_signed_tls_cert(cert_dir: Path, hostname: str = ""):
         tmp_key.unlink(missing_ok=True)
         tmp_crt.unlink(missing_ok=True)
     return crt, key
-
-
 class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -833,8 +207,6 @@ class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPS
             super().process_request_thread(request, client_address)
         finally:
             self._conn_sem.release()
-
-
 def make_handler(web_port):
     class _DeadlineSocketIO(io.RawIOBase):
         """Wraps unbuffered socket I/O so every underlying recv() enforces a hard monotonic deadline."""
@@ -1202,7 +574,7 @@ def make_handler(web_port):
             except OSError:
                 pass
             try:
-                res = persistence_mgr.import_backup_stream(self.rfile, length)
+                res = pm_backup_stream.import_backup_stream(self.rfile, length)
                 if was_preinit:
                     _arm_preinit_reboot()
                 self._send_json(200, res)
@@ -1225,7 +597,7 @@ def make_handler(web_port):
                 self._send_json(400, {"error": str(exc)})
                 return
             try:
-                res = persistence_mgr.stream_image_upload(raw_name, self.rfile, length)
+                res = pm_backup_stream.stream_image_upload(raw_name, self.rfile, length)
                 self._send_json(200, res)
             except ValueError as exc:
                 self.close_connection = True
@@ -1258,7 +630,7 @@ def make_handler(web_port):
                 self.connection.settimeout(300.0)
             except OSError:
                 pass
-            bounded = persistence_mgr._BoundedReader(self.rfile, length)
+            bounded = pm_backup_stream._BoundedReader(self.rfile, length)
             try:
                 res = ota_mgr.install_ota_from_stream(bounded, total_bytes=length, source_label=fname)
                 # Drain exact remaining trailing bytes from HTTP body so browser XHR never receives TCP RST
@@ -1424,7 +796,7 @@ def make_handler(web_port):
                         "interfaces": network_mgr.list_interfaces(),
                         "config": network_mgr.load_network_config(),
                         "rollback": network_mgr.get_rollback_status(),
-                        "wireguard": wg_fw_mgr.get_wg_overview().get("interfaces", []),
+                        "wireguard": wg_core.get_wg_overview().get("interfaces", []),
                     },
                 )
                 return
@@ -1494,19 +866,19 @@ def make_handler(web_port):
             if path == "/api/wg/state":
                 if not self._require_auth():
                     return
-                self._send_json(200, wg_fw_mgr.get_wg_overview())
+                self._send_json(200, wg_core.get_wg_overview())
                 return
 
             if path == "/api/firewall/state":
                 if not self._require_auth():
                     return
-                self._send_json(200, wg_fw_mgr.get_firewall_overview())
+                self._send_json(200, fw_nft.get_firewall_overview())
                 return
 
             if path == "/api/firewall/routing":
                 if not self._require_auth():
                     return
-                self._send_json(200, wg_fw_mgr.get_policy_routing_state())
+                self._send_json(200, fw_routing.get_policy_routing_state())
                 return
 
             if path == "/api/net/sysctl":
@@ -1609,6 +981,16 @@ def make_handler(web_port):
                     self._send_json(500, {"error": str(exc)})
                 return
 
+            if path == "/api/proxy/split-rules":
+                if not self._require_auth():
+                    return
+                eng = (qs.get("engine") or [""])[0].strip()
+                try:
+                    self._send_json(200, gw_splitrules.get_split_overview(engine=eng))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
             if path == "/api/proxy/telemetry":
                 if not self._require_auth():
                     return
@@ -1633,7 +1015,7 @@ def make_handler(web_port):
                 if not self._require_auth():
                     return
                 try:
-                    self._send_json(200, persistence_mgr.list_exportable_vm_images())
+                    self._send_json(200, pm_backup_stream.list_exportable_vm_images())
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
@@ -1664,7 +1046,7 @@ def make_handler(web_port):
                         self.send_header("Connection", "close")
                         headers_sent = True
                         self.end_headers()
-                        persistence_mgr.stream_backup_export(self.wfile, include_images=True)
+                        pm_backup_stream.stream_backup_export(self.wfile, include_images=True)
                         self.wfile.flush()
                 except Exception as exc:
                     if headers_sent:
@@ -1709,7 +1091,7 @@ def make_handler(web_port):
                 if not self._require_auth():
                     return
                 try:
-                    self._send_json(200, persistence_mgr.get_usb_pm_status())
+                    self._send_json(200, pm_usb_pm.get_usb_pm_status())
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
@@ -1746,7 +1128,7 @@ def make_handler(web_port):
                     return
                 raw_name = (qs.get("name") or [""])[0].strip()
                 try:
-                    name = persistence_mgr._validate_image_name(raw_name)
+                    name = pm_backup_stream._validate_image_name(raw_name)
                     target = RUN_VM_DIR / name
                     if not target.is_file():
                         self._send_json(404, {"error": f"Image '{name}' not found in /run/vm."})
@@ -2110,7 +1492,7 @@ def make_handler(web_port):
 
             if path == "/api/system/firstboot":
                 try:
-                    res = persistence_mgr.mark_factory_reset()
+                    res = pm_boot.mark_factory_reset()
                     self._send_json(200, {"ok": True, "message": res["message"] + " Rebooting in 1s..."})
                     threading.Thread(
                         target=lambda: (time.sleep(1.0), run_cmd(["systemctl", "reboot"])),
@@ -2268,7 +1650,7 @@ def make_handler(web_port):
             # --- WireGuard & Firewall ---
             if path == "/api/wg/genkey":
                 try:
-                    self._send_json(200, wg_fw_mgr.generate_wg_keypair())
+                    self._send_json(200, wg_core.generate_wg_keypair())
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
@@ -2278,21 +1660,21 @@ def make_handler(web_port):
                     priv = str(data.get("private_key", "")).strip()
                     if not priv or len(priv) > 128:
                         raise ValueError("private_key required (max 128 chars)")
-                    self._send_json(200, {"public_key": wg_fw_mgr.derive_wg_pubkey(priv)})
+                    self._send_json(200, {"public_key": wg_core.derive_wg_pubkey(priv)})
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
             if path == "/api/wg/upsert":
                 try:
-                    self._send_json(200, wg_fw_mgr.upsert_wg_interface(data))
+                    self._send_json(200, wg_core.upsert_wg_interface(data))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
             if path == "/api/wg/action":
                 try:
-                    res = wg_fw_mgr.wg_action(str(data.get("name", "")).strip(), str(data.get("action", "")).strip())
+                    res = wg_core.wg_action(str(data.get("name", "")).strip(), str(data.get("action", "")).strip())
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -2300,7 +1682,7 @@ def make_handler(web_port):
 
             if path == "/api/wg/client-conf":
                 try:
-                    res = wg_fw_mgr.build_peer_client_conf(
+                    res = wg_core.build_peer_client_conf(
                         str(data.get("iface", "")).strip(),
                         int(data.get("peer_index", 0)),
                         str(data.get("endpoint_host", "")).strip(),
@@ -2314,25 +1696,25 @@ def make_handler(web_port):
             if path == "/api/firewall/apply":
                 try:
                     safe_mode = bool(data.get("safe_mode", True))
-                    self._send_json(200, wg_fw_mgr.apply_firewall_config(data, safe_mode=safe_mode, rollback_sec=60))
+                    self._send_json(200, fw_nft.apply_firewall_config(data, safe_mode=safe_mode, rollback_sec=60))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
             if path == "/api/firewall/confirm":
-                self._send_json(200, wg_fw_mgr.confirm_firewall_changes())
+                self._send_json(200, fw_rollback.confirm_firewall_changes())
                 return
 
             if path == "/api/firewall/preview":
                 try:
-                    self._send_json(200, wg_fw_mgr.preview_firewall_diff(data))
+                    self._send_json(200, fw_nft.preview_firewall_diff(data))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
             if path == "/api/firewall/set-element":
                 try:
-                    res = wg_fw_mgr.mutate_live_set_element(
+                    res = fw_nft.mutate_live_set_element(
                         set_name=str(data.get("set_name", "")),
                         element=str(data.get("element", "")),
                         action=str(data.get("action", "add")),
@@ -2347,7 +1729,7 @@ def make_handler(web_port):
 
             if path == "/api/firewall/trace":
                 try:
-                    res = wg_fw_mgr.run_bounded_nftrace(
+                    res = fw_nft.run_bounded_nftrace(
                         src_ip=str(data.get("src_ip", "")),
                         dst_ip=str(data.get("dst_ip", "")),
                         proto=str(data.get("proto", "any")),
@@ -2361,14 +1743,14 @@ def make_handler(web_port):
 
             if path == "/api/firewall/routing/apply":
                 try:
-                    self._send_json(200, wg_fw_mgr.apply_policy_routing_config(data))
+                    self._send_json(200, fw_routing.apply_policy_routing_config(data))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
             if path == "/api/firewall/table/delete-live":
                 try:
-                    res = wg_fw_mgr.delete_live_nft_table(
+                    res = fw_nft.delete_live_nft_table(
                         family=str(data.get("family", "inet")),
                         name=str(data.get("name", "")),
                     )
@@ -2544,6 +1926,16 @@ def make_handler(web_port):
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            if path == "/api/proxy/split-rules":
+                try:
+                    activate = bool(data.get("activate", True))
+                    self._send_json(200, gw_splitrules.apply_split_action(data, activate=activate))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
             if path == "/api/proxy/test-delay":
                 try:
                     nodes = data.get("nodes") if isinstance(data.get("nodes"), list) else []
@@ -2673,7 +2065,7 @@ def make_handler(web_port):
 
             if path == "/api/cache/sync":
                 try:
-                    self._send_json(200, persistence_mgr.sync_cache(force=bool(data.get("force", False))))
+                    self._send_json(200, pm_boot.sync_cache(force=bool(data.get("force", False))))
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
@@ -2737,7 +2129,7 @@ def make_handler(web_port):
                     except OSError:
                         pass
                     dly = int(data.get("delay_ms", 5000) or 5000)
-                    res = persistence_mgr.test_usb_pm_suspend_wake(delay_ms=dly)
+                    res = pm_usb_pm.test_usb_pm_suspend_wake(delay_ms=dly)
                     self._send_json(200, res)
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -2749,7 +2141,7 @@ def make_handler(web_port):
                 try:
                     enabled = bool(data.get("enabled", False))
                     dly = int(data.get("delay_ms", 5000) or 5000)
-                    res = persistence_mgr.set_usb_pm_config(enabled=enabled, delay_ms=dly)
+                    res = pm_usb_pm.set_usb_pm_config(enabled=enabled, delay_ms=dly)
                     self._send_json(200, res)
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -2806,8 +2198,6 @@ def make_handler(web_port):
             sys.stdout.flush()
 
     return WebHandler
-
-
 def run_discovery_responder(udp_port=18899, web_port=8080, stop_event=None):
     """Lightweight rate-limited UDP LAN discovery responder (no virsh/blkid per packet)."""
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -2860,8 +2250,6 @@ def run_discovery_responder(udp_port=18899, web_port=8080, stop_event=None):
         except Exception as exc:
             print(f"[appliance-discovery] Reply error to {addr}: {exc}", file=sys.stderr, flush=True)
     sock.close()
-
-
 def main():
     parser = argparse.ArgumentParser(description="Debian KVM Live Appliance v4 Web & Discovery")
     parser.add_argument("--mode", choices=["web", "discovery", "both"], default="both")
@@ -2892,7 +2280,7 @@ def main():
 
         RUN_VM_DIR.mkdir(parents=True, exist_ok=True)
         try:
-            wg_fw_mgr.restore_policy_routing_from_config()
+            fw_routing.restore_policy_routing_from_config()
         except Exception as exc:
             print(f"[appliance-web] Policy routing restore warning: {exc}", file=sys.stderr, flush=True)
         try:
@@ -2930,7 +2318,5 @@ def main():
         stop_event.set()
         if httpd is not None:
             httpd.server_close()
-
-
 if __name__ == "__main__":
     main()

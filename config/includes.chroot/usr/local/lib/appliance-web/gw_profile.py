@@ -6,14 +6,20 @@ import json
 import os
 from pathlib import Path
 
+import applog
 import gw_common
 import gw_binaries
 import gw_proxy
 import gw_ssshare
+import gw_splitrules
 import metrics_logs_mgr
 import persistence_mgr
-import singbox_codec
+import sb_profile
+import sb_compile
 
+
+
+log = applog.get_logger(__name__)
 
 PROFILE_CONF = Path("/etc/appliance/proxy/profile.json")
 
@@ -33,20 +39,20 @@ def load_gateway_profile(engine: str = "") -> dict:
     path = _profile_path_for(eng)
     if path.is_file():
         try:
-            norm = singbox_codec.normalize_gateway_profile(json.loads(path.read_text(encoding="utf-8")))
+            norm = sb_profile.normalize_gateway_profile(json.loads(path.read_text(encoding="utf-8")))
             if eng == "mirage-rs":
                 norm["engine"] = "mirage-rs"
             elif norm.get("engine") == "mirage-rs":
                 norm["engine"] = "sing-box"
             return norm
-        except Exception:
-            pass
+        except Exception as exc:
+            log.warning("Corrupt gateway profile (%s), falling back to defaults: %s", eng, exc)
     if eng == "mirage-rs":
-        return singbox_codec.default_mirage_profile()
-    return singbox_codec.default_gateway_profile("sing-box")
+        return sb_profile.default_mirage_profile()
+    return sb_profile.default_gateway_profile("sing-box")
 
 def save_gateway_profile(profile: dict, engine: str = "") -> dict:
-    norm = singbox_codec.normalize_gateway_profile(profile)
+    norm = sb_profile.normalize_gateway_profile(profile)
     eng = str(engine or norm.get("engine") or "sing-box").strip()
     if eng == "mirage-rs":
         norm["engine"] = "mirage-rs"
@@ -62,15 +68,22 @@ def save_gateway_profile(profile: dict, engine: str = "") -> dict:
     return norm
 
 def compile_gateway_profile(profile: dict, engine: str = "") -> dict:
-    norm = singbox_codec.normalize_gateway_profile(profile)
-    eng = engine if engine in singbox_codec.SUPPORTED_ENGINES else norm["engine"]
+    norm = sb_profile.normalize_gateway_profile(profile)
+    eng = engine if engine in sb_profile.SUPPORTED_ENGINES else norm["engine"]
     norm["engine"] = eng
+    # Merge user-managed split-tunnel rules (分流规则) behind manual route rules.
+    try:
+        extra = gw_splitrules.expand_split_rules(norm)
+        if extra:
+            norm.setdefault("route", {}).setdefault("rules", []).extend(extra)
+    except Exception as exc:
+        log.warning("split-rule merge failed (%s); compiling without split rules", exc)
     ss_share = gw_ssshare.load_ss_share_config()
     if eng in ("sing-box", "sing-box-ebpf"):
         ver = gw_binaries.get_binary_info("sing-box").get("version", "")
-        compiled, warnings = singbox_codec.compile_to_singbox(norm, version_str=ver, ss_share=ss_share)
+        compiled, warnings = sb_compile.compile_to_singbox(norm, version_str=ver, ss_share=ss_share)
     else:
-        compiled, warnings = singbox_codec.compile_to_mirage(norm, ss_share=ss_share)
+        compiled, warnings = sb_compile.compile_to_mirage(norm, ss_share=ss_share)
     return {
         "ok": True,
         "engine": eng,
@@ -143,11 +156,11 @@ def get_gateway_profile_overview(engine: str = "") -> dict:
     st = metrics_logs_mgr.read_proxy_status()
     autostart_eng = persistence_mgr.load_autostart().get("proxy_engine", "")
     req = str(engine or "").strip()
-    if req in singbox_codec.SUPPORTED_ENGINES:
+    if req in sb_profile.SUPPORTED_ENGINES:
         eng = req
-    elif st.get("running") and st.get("active_engine") in singbox_codec.SUPPORTED_ENGINES:
+    elif st.get("running") and st.get("active_engine") in sb_profile.SUPPORTED_ENGINES:
         eng = st["active_engine"]
-    elif autostart_eng in singbox_codec.SUPPORTED_ENGINES:
+    elif autostart_eng in sb_profile.SUPPORTED_ENGINES:
         eng = autostart_eng
     else:
         eng = load_gateway_profile("sing-box")["engine"]
@@ -171,8 +184,8 @@ def get_gateway_profile_overview(engine: str = "") -> dict:
     }
 
 def apply_gateway_profile(profile: dict, engine: str = "", activate: bool = False) -> dict:
-    norm = singbox_codec.normalize_gateway_profile(profile)
-    eng = engine if engine in singbox_codec.SUPPORTED_ENGINES else norm["engine"]
+    norm = sb_profile.normalize_gateway_profile(profile)
+    eng = engine if engine in sb_profile.SUPPORTED_ENGINES else norm["engine"]
     norm["engine"] = eng
     save_gateway_profile(norm, engine=eng)
 

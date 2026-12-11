@@ -3,7 +3,8 @@ import json
 import sys
 
 sys.path.insert(0, "/usr/local/lib/appliance-web")
-import persistence_mgr
+import pm_usb_pm
 
-res = persistence_mgr.apply_saved_usb_pm_on_boot()
+
+res = pm_usb_pm.apply_saved_usb_pm_on_boot()
 print(f"[appliance-usb-pm] {json.dumps(res, ensure_ascii=False)}")

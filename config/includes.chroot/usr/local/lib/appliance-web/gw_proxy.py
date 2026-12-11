@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import applog
 import gw_common
 import gw_binaries
 import gw_profile
@@ -20,8 +21,12 @@ import gw_telemetry
 import gw_ssshare
 import metrics_logs_mgr
 import persistence_mgr
-import singbox_codec
+import sb_compile
+import sb_nodes
 
+
+
+log = applog.get_logger(__name__)
 
 SINGBOX_CONF = Path("/etc/appliance/proxy/sing-box/config.json")
 
@@ -132,8 +137,8 @@ def switch_proxy_engine(engine: str) -> dict:
                             patched = True
                     if patched:
                         save_proxy_config("sing-box", json.dumps(sb_doc, indent=2, ensure_ascii=False) + "\n")
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning("Failed to patch sing-box TPROXY listen port during engine switch: %s", exc)
 
         check_proxy_config(svc_eng)
         gw_common._run(["systemctl", "stop", f"{other}.service"], timeout=20)
@@ -171,7 +176,7 @@ def get_singbox_template(version_override: str = "") -> dict:
     ver = str(version_override or "").strip()
     if not ver:
         ver = gw_binaries.get_binary_info("sing-box").get("version", "")
-    tpl = singbox_codec.build_default_singbox_template(ver)
+    tpl = sb_compile.build_default_singbox_template(ver)
     return {
         "ok": True,
         "version": ver,
@@ -181,8 +186,8 @@ def get_singbox_template(version_override: str = "") -> dict:
 
 def parse_proxy_nodes(text: str = "", url: str = "") -> dict:
     if str(url or "").strip():
-        return singbox_codec.fetch_and_parse_subscription(url)
-    return singbox_codec.parse_nodes_payload(text)
+        return sb_nodes.fetch_and_parse_subscription(url)
+    return sb_nodes.parse_nodes_payload(text)
 
 def parse_github_repo_spec(raw: str) -> dict:
     """

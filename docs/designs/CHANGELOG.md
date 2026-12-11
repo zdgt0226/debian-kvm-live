@@ -12,6 +12,33 @@
 
 ## 2026-12-10 (`v4.7.6` · 未提交工作区)
 
+### 功能：透明网关分流规则（Split-Tunneling Rules）
+- **原因**：用户需要在 Web 面板以简洁界面选择节点并自动生成分流规则，覆盖广告过滤、AI 专用节点、大流量应用等常见场景，而无需手工编辑 sing-box/mirage-rs 路由 JSON。
+- **变更**：
+  - 新增 `gw_splitrules.py`：分流规则管理模块（存储 `/etc/appliance/proxy/split-rules.json`，Tier 1 持久化，原子写入 + 64 KiB 上限 + 严格验证，损坏文件 fail-open 降级）；
+  - 四个一键预设（域名后缀列表内置，零运行时下载依赖，sing-box 与 mirage-rs 双引擎兼容）：广告过滤（默认拦截）、AI 专用节点（ChatGPT/Claude/Gemini/Copilot/DeepSeek 等 29 域）、海外流媒体（Netflix/Disney+/YouTube 等 23 域）、国内视频（哔哩哔哩/爱奇艺/优酷等 18 域，默认直连）；
+  - 自定义规则：域名后缀 / 完整域名 / 关键字 / IP CIDR 四种匹配，目标可选任意节点、`direct` 或 `block`；规则在 `gw_profile.compile_gateway_profile` 编译时自动并入 `route.rules`（手工规则之后）；
+  - 修复 sing-box 编译缺陷：仅含 `geosite`/`geoip` 匹配器的路由规则在 sing-box 下会被静默编译成无匹配器的 catch-all 规则（导致后续所有规则失效），现改为跳过并输出显式警告（mirage-rs 原生支持不受影响）；
+  - API：`GET /api/proxy/split-rules`（概览：规则/预设/节点列表）与 `POST /api/proxy/split-rules`（upsert/delete/preset/replace_all，保存后自动重编译并激活，`activate=false` 可仅保存）；
+  - UI：网关页新增「分流规则」子页（预设卡片 + 目标节点选择 + 启用/停用 + 自定义规则列表 + 添加表单，en/zh i18n 键 36 组对齐）；
+  - `persist.manifest` 与 `persistence_mgr.DEFAULT_MANIFEST` 同步新增 `etc/appliance/proxy/split-rules.json`；
+  - 新增 5 项回归测试（验证正/反例、预设往返与展开、编译并入、geosite catch-all 回归、API/清单接线）。
+- **关键文件**：`usr/local/lib/appliance-web/gw_splitrules.py`（新增）、`gw_profile.py`、`sb_compile.py`、`persistence_mgr.py`、`usr/local/sbin/appliance-web`、`usr/local/share/appliance-web/{index.html,app.js,i18n.js}`、`etc/appliance/persist.manifest`、`tests/test_v4_appliance.py`、`docs/COLLABORATION_DESIGN.md`。
+- **验证**：77/77 单测通过；`bash tools/verify-release.sh --pre-build` 全门禁通过；`node --check` 前端语法通过；无 `__pycache__` 残留。
+
+### 重构：后端可维护性治理批次（日志封装 / 静默异常清理 / 四大巨物拆分 / 静态门禁）
+- **原因**：可维护性评估发现四个超 2000 行巨物文件、109 处静默异常与零日志基础设施，多 Agent 并行开发冲突风险高、故障不可观测。
+- **变更**：
+  - 新增 `applog.py`：仅标准库 `logging` 的统一日志封装（`get_logger(name)` 输出 `appliance.<leaf>` 命名空间，`APPLIANCE_LOG_LEVEL` 可调级，stderr handler 由 systemd/journald 捕获）；
+  - 清理 9 处包裹写操作/配置变更的高危静默 `except Exception: pass`（`gw_bird`×2、`gw_proxy`、`gw_ssshare`、`gw_profile`、`gw_subs`、`persistence_mgr`×3），改为 `log.warning` 可观测；
+  - `singbox_codec.py`（2129 行）→ `sb_{common,profile,compile,nodes}` 四模块；`wg_fw_mgr.py`（2704 行）→ `wg_{common,core}` + `fw_{rollback,rules,nft,routing}` 六模块；`persistence_mgr.py`（2125 行）→ 核心（756 行）+ `pm_{backup_stream,boot,usb_pm}`；`sbin/appliance-web`（~2900 行）→ 拆出 `web_{common,auth,sshkeys,system}` 四模块（脚本本体降至 2301 行）；四个原文件删除，全部调用方（含 systemd 单元、shell 内嵌 Python、测试集）同步迁移；
+  - `appliance-web` 拆分后以 `from web_x import ...` 重导出，路由契约与测试 `patch.object(appliance_web_mod, X)` 兼容性不变；
+  - 拆分过程修复 5 处 Python 3.11 f-string 盲区缺陷（`pm_backup_stream` 4 处、`web_sshkeys` 1 处未限定的跨模块名称，运行时会 NameError）；
+  - `tools/verify-release.sh` 新增门禁 5c：全树 `pyflakes` 静态检查（未定义名称/未用导入/重定义零容忍；未安装 `python3-pyflakes` 时跳过并提示）；清理全树 10 处未用导入（含门禁上线即拦截的 `appliance-usb-pm` 陈旧导入）；
+  - 文档同步：`COLLABORATION_DESIGN.md` 所有权矩阵更新域 1/2/5/6 模块清单与函数归属，§6.3 新增第 3 条治理批次完成记录；`AGENTS.md` 防火墙模块名更新。
+- **关键文件**：`usr/local/lib/appliance-web/{applog,web_common,web_auth,web_sshkeys,web_system,sb_common,sb_profile,sb_compile,sb_nodes,wg_common,wg_core,fw_rollback,fw_rules,fw_nft,fw_routing,pm_backup_stream,pm_boot,pm_usb_pm}.py`（新增）、`usr/local/sbin/appliance-web`、`tools/verify-release.sh`、`tests/test_v4_appliance.py`、`docs/COLLABORATION_DESIGN.md`、`AGENTS.md`。
+- **验证**：72/72 单测通过；`bash tools/verify-release.sh --pre-build` 全门禁通过（含新 pyflakes 门禁）；全树无 `__pycache__`；f-string 盲区全树扫描零残留。
+
 ### 重构：`gateway_mgr.py`（3502 行）按域拆分为八个 `gw_*` 模块
 - **原因**：单文件 3.5k 行、七个职责域复合，多 Agent/多人并行修改时合并冲突与审阅成本极高（Batch 3 路线图第 2 条）。
 - **变更**：

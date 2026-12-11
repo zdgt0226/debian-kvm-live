@@ -14,8 +14,8 @@ def main():
         import network_mgr
         network_mgr.run_persisted_rollback()
     else:
-        import wg_fw_mgr
-        wg_fw_mgr.run_persisted_fw_rollback()
+        import fw_rollback
+        fw_rollback.run_persisted_fw_rollback()
     return 0
 
 

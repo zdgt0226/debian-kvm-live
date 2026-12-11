@@ -543,7 +543,7 @@
     });
     const map = {
       netsec: ["net-ifaces", "net-fw", "net-diag"],
-      gateway: ["gw-proxy", "gw-ss", "gw-bird"],
+      gateway: ["gw-proxy", "gw-ss", "gw-bird", "gw-split"],
       vms: ["vm-list", "vm-create", "vm-pci"],
       console: ["con-term", "con-logs"],
       system: ["sys-maint", "sys-ota", "sys-sysctl"]
@@ -556,6 +556,7 @@
     else if (subId === "gw-proxy") { loadGateway(gwProfileDirty); startGwTelemetryPoller(); }
     else if (subId === "gw-ss") { loadSsShare(false); startSsSharePoller(); }
     else if (subId === "gw-bird") loadGateway(gwProfileDirty);
+    else if (subId === "gw-split") loadSplitRules();
     else if (subId === "sys-maint") { refreshOverview(); loadSystemBackupTab(); }
     else if (subId === "sys-ota") loadOtaTab();
     else if (subId === "sys-sysctl") loadSysctlTab();
@@ -578,7 +579,7 @@
 
   const SUBTAB_MAP = {
     netsec: ["net-ifaces", "net-fw", "net-diag"],
-    gateway: ["gw-proxy", "gw-ss", "gw-bird"],
+    gateway: ["gw-proxy", "gw-ss", "gw-bird", "gw-split"],
     vms: ["vm-list", "vm-create", "vm-pci"],
     console: ["con-term", "con-logs"],
     system: ["sys-maint", "sys-ota", "sys-sysctl"]
@@ -7378,6 +7379,208 @@
   }
 
   // --- Load Gateway Profile & BIRD 2 ---
+  // ===== Split-Tunneling Rules (分流规则) =====
+  let splitState = { engine: "", rules: [], nodes: [], presets: [] };
+
+  function splitBuildTargetSelect(selected, onChange) {
+    const el = document.createElement("select");
+    el.style.maxWidth = "180px";
+    const mkOpt = (value, label) => {
+      const op = document.createElement("option");
+      op.value = value;
+      op.textContent = label;
+      if (value === selected) op.selected = true;
+      el.appendChild(op);
+    };
+    splitState.nodes.filter((n) => n.enabled !== false).forEach((n) => mkOpt(n.tag, n.name || n.tag));
+    mkOpt("direct", t("split_target_direct"));
+    mkOpt("block", t("split_target_block"));
+    if (selected && selected !== "direct" && selected !== "block" && !splitState.nodes.some((n) => n.tag === selected)) {
+      mkOpt(selected, selected);
+    }
+    if (onChange) el.addEventListener("change", () => onChange(el.value));
+    return el;
+  }
+
+  function splitMatchSummary(rule) {
+    const m = rule.match || {};
+    const parts = [];
+    if (m.domain_suffix && m.domain_suffix.length) parts.push(`${t("split_match_suffix")}: ${m.domain_suffix.length}`);
+    if (m.domain && m.domain.length) parts.push(`${t("split_match_domain")}: ${m.domain.length}`);
+    if (m.domain_keyword && m.domain_keyword.length) parts.push(`${t("split_match_keyword")}: ${m.domain_keyword.length}`);
+    if (m.ip_cidr && m.ip_cidr.length) parts.push(`${t("split_match_cidr")}: ${m.ip_cidr.length}`);
+    return parts.join(" · ");
+  }
+
+  async function splitPost(payload) {
+    try {
+      const res = await api("/api/proxy/split-rules", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.assign({ activate: true }, payload)),
+      });
+      const warns = (res.warnings || []).filter((w) => w);
+      if (res.applied) showToast("ok", t("split_applied"));
+      else showToast("warn", t("split_saved_not_applied"));
+      warns.forEach((w) => showToast("warn", w, 8000));
+      await loadSplitRules();
+    } catch (e) {
+      showToast("err", e.message || String(e));
+    }
+  }
+
+  function renderSplitPresetGrid() {
+    const grid = $("splitPresetGrid");
+    if (!grid) return;
+    grid.textContent = "";
+    splitState.presets.forEach((p) => {
+      const existing = splitState.rules.find((r) => r.preset === p.key);
+      const card = document.createElement("div");
+      card.className = "sub-card";
+      const head = document.createElement("div");
+      head.className = "row";
+      head.style.cssText = "justify-content:space-between; align-items:center; gap:8px;";
+      const title = document.createElement("strong");
+      title.textContent = t(`split_preset_${p.key}`);
+      head.appendChild(title);
+      if (existing && existing.enabled) {
+        const dot = document.createElement("span");
+        dot.className = "badge";
+        dot.textContent = t("split_active");
+        head.appendChild(dot);
+      }
+      card.appendChild(head);
+      const desc = document.createElement("p");
+      desc.className = "muted";
+      desc.style.cssText = "margin:6px 0 8px;";
+      desc.textContent = `${t(`split_preset_${p.key}_desc`)} (${p.domain_count})`;
+      card.appendChild(desc);
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.cssText = "gap:8px; flex-wrap:wrap; align-items:center;";
+      const sel = splitBuildTargetSelect(existing ? existing.target : p.default_target, null);
+      row.appendChild(sel);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-sm " + (existing && existing.enabled ? "btn-secondary" : "btn-primary");
+      btn.textContent = existing && existing.enabled ? t("split_preset_disable") : t("split_preset_enable");
+      btn.addEventListener("click", () => {
+        const enabled = !(existing && existing.enabled);
+        const target = sel.value;
+        if (enabled && !target) { showToast("warn", t("split_target_required")); return; }
+        splitPost({ action: "preset", key: p.key, target, enabled });
+      });
+      row.appendChild(btn);
+      card.appendChild(row);
+      grid.appendChild(card);
+    });
+  }
+
+  function renderSplitRulesList() {
+    const box = $("splitRulesList");
+    if (!box) return;
+    box.textContent = "";
+    const custom = splitState.rules.filter((r) => !r.preset);
+    if (!custom.length) {
+      const empty = document.createElement("p");
+      empty.className = "muted";
+      empty.textContent = t("split_empty");
+      box.appendChild(empty);
+      return;
+    }
+    custom.forEach((rule) => {
+      const row = document.createElement("div");
+      row.className = "row";
+      row.style.cssText = "justify-content:space-between; align-items:center; gap:8px; padding:8px 0; border-bottom:1px solid var(--border); flex-wrap:wrap;";
+      const info = document.createElement("div");
+      info.style.minWidth = "0";
+      const name = document.createElement("strong");
+      name.textContent = rule.name;
+      const meta = document.createElement("div");
+      meta.className = "muted";
+      meta.textContent = splitMatchSummary(rule);
+      info.appendChild(name);
+      info.appendChild(meta);
+      row.appendChild(info);
+      const ctl = document.createElement("div");
+      ctl.className = "row";
+      ctl.style.cssText = "gap:8px; align-items:center;";
+      const en = document.createElement("input");
+      en.type = "checkbox";
+      en.checked = rule.enabled !== false;
+      en.title = t("split_rule_enable");
+      en.addEventListener("change", () => splitPost({ action: "upsert", rule: Object.assign({}, rule, { enabled: en.checked }) }));
+      ctl.appendChild(en);
+      const sel = splitBuildTargetSelect(rule.target, (v) => splitPost({ action: "upsert", rule: Object.assign({}, rule, { target: v }) }));
+      ctl.appendChild(sel);
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "btn btn-sm btn-danger";
+      del.textContent = t("split_rule_delete");
+      del.addEventListener("click", async () => {
+        const okDel = await confirmAction({ title: t("split_rule_delete"), message: rule.name, danger: true });
+        if (okDel) splitPost({ action: "delete", id: rule.id });
+      });
+      ctl.appendChild(del);
+      row.appendChild(ctl);
+      box.appendChild(row);
+    });
+  }
+
+  async function loadSplitRules() {
+    try {
+      const data = await api("/api/proxy/split-rules");
+      splitState = { engine: data.engine || "", rules: data.rules || [], nodes: data.nodes || [], presets: data.presets || [] };
+      const badge = $("splitEngineBadge");
+      if (badge) badge.textContent = splitState.engine;
+      const nt = $("splitNewTarget");
+      if (nt) {
+        nt.textContent = "";
+        splitState.nodes.filter((n) => n.enabled !== false).forEach((n) => {
+          const op = document.createElement("option");
+          op.value = n.tag;
+          op.textContent = n.name || n.tag;
+          nt.appendChild(op);
+        });
+        const od = document.createElement("option");
+        od.value = "direct";
+        od.textContent = t("split_target_direct");
+        nt.appendChild(od);
+        const ob = document.createElement("option");
+        ob.value = "block";
+        ob.textContent = t("split_target_block");
+        nt.appendChild(ob);
+      }
+      renderSplitPresetGrid();
+      renderSplitRulesList();
+    } catch (e) {
+      showToast("err", e.message || String(e));
+    }
+  }
+
+  async function submitSplitRule() {
+    const name = ($("splitNewName").value || "").trim();
+    const type = $("splitNewType").value;
+    const target = $("splitNewTarget").value;
+    const values = ($("splitNewValues").value || "").split("\n").map((s) => s.trim()).filter(Boolean);
+    if (!name) { showToast("warn", t("split_rule_name_required")); return; }
+    if (!values.length) { showToast("warn", t("split_values_required")); return; }
+    if (!target) { showToast("warn", t("split_target_required")); return; }
+    const rid = "c-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const match = {};
+    match[type] = values;
+    await splitPost({ action: "upsert", rule: { id: rid, name, enabled: true, preset: "", match, target } });
+    $("splitNewName").value = "";
+    $("splitNewValues").value = "";
+  }
+
+  document.addEventListener("DOMContentLoaded", () => {
+    const refreshBtn = $("btnSplitRefresh");
+    if (refreshBtn) refreshBtn.addEventListener("click", () => loadSplitRules());
+    const addBtn = $("btnSplitAdd");
+    if (addBtn) addBtn.addEventListener("click", () => submitSplitRule());
+  });
+
   async function loadGateway(preserveDraft, explicitEngine) {
     hideAlert("gwProxyMsg"); hideAlert("gwBirdMsg");
     const reqEng = explicitEngine || ((gwLoadedOnce && $("gwEngineSel")) ? $("gwEngineSel").value : "");
