@@ -5,12 +5,12 @@ import json
 import sys
 
 sys.path.insert(0, "/usr/local/lib/appliance-web")
-import gateway_mgr
+import gw_bird
 
 
 def main() -> int:
     try:
-        res = gateway_mgr.run_scheduled_bird_route_sync()
+        res = gw_bird.run_scheduled_bird_route_sync()
         print(json.dumps(res, ensure_ascii=False))
         return 0
     except Exception as exc:

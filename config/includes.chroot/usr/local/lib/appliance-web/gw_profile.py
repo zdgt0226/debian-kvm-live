@@ -1,0 +1,213 @@
+"""
+Unified 5-layer gateway profile (/etc/appliance/proxy/profile.json): load/save/compile, live proxy-firewall reconciliation and profile application.
+"""
+
+import json
+import os
+from pathlib import Path
+
+import gw_common
+import gw_binaries
+import gw_proxy
+import gw_ssshare
+import metrics_logs_mgr
+import persistence_mgr
+import singbox_codec
+
+
+PROFILE_CONF = Path("/etc/appliance/proxy/profile.json")
+
+MIRAGE_PROFILE_CONF = Path("/etc/appliance/proxy/mirage-rs/profile.json")
+
+SB_EBPF_STATE = Path("/run/appliance-sb-ebpf.json")
+
+EBPF_FW_HELPER = Path("/usr/local/sbin/appliance-ebpf-fw")
+
+EBPF_FW_STATE = Path("/run/appliance-ebpf-fw.json")
+
+def _profile_path_for(engine: str = "") -> Path:
+    return MIRAGE_PROFILE_CONF if str(engine or "").strip() == "mirage-rs" else PROFILE_CONF
+
+def load_gateway_profile(engine: str = "") -> dict:
+    eng = str(engine or "").strip()
+    path = _profile_path_for(eng)
+    if path.is_file():
+        try:
+            norm = singbox_codec.normalize_gateway_profile(json.loads(path.read_text(encoding="utf-8")))
+            if eng == "mirage-rs":
+                norm["engine"] = "mirage-rs"
+            elif norm.get("engine") == "mirage-rs":
+                norm["engine"] = "sing-box"
+            return norm
+        except Exception:
+            pass
+    if eng == "mirage-rs":
+        return singbox_codec.default_mirage_profile()
+    return singbox_codec.default_gateway_profile("sing-box")
+
+def save_gateway_profile(profile: dict, engine: str = "") -> dict:
+    norm = singbox_codec.normalize_gateway_profile(profile)
+    eng = str(engine or norm.get("engine") or "sing-box").strip()
+    if eng == "mirage-rs":
+        norm["engine"] = "mirage-rs"
+    elif norm.get("engine") == "mirage-rs":
+        norm["engine"] = "sing-box"
+    path = _profile_path_for(eng)
+    with gw_common._config_lock():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(norm, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, path)
+    return norm
+
+def compile_gateway_profile(profile: dict, engine: str = "") -> dict:
+    norm = singbox_codec.normalize_gateway_profile(profile)
+    eng = engine if engine in singbox_codec.SUPPORTED_ENGINES else norm["engine"]
+    norm["engine"] = eng
+    ss_share = gw_ssshare.load_ss_share_config()
+    if eng in ("sing-box", "sing-box-ebpf"):
+        ver = gw_binaries.get_binary_info("sing-box").get("version", "")
+        compiled, warnings = singbox_codec.compile_to_singbox(norm, version_str=ver, ss_share=ss_share)
+    else:
+        compiled, warnings = singbox_codec.compile_to_mirage(norm, ss_share=ss_share)
+    return {
+        "ok": True,
+        "engine": eng,
+        "compiled": compiled,
+        "content": json.dumps(compiled, indent=2, ensure_ascii=False) + "\n",
+        "warnings": warnings,
+    }
+
+def _read_proxy_firewall_state() -> dict:
+    """Return live TPROXY nftables, sing-box eBPF datapath, & eBPF redundant-firewall trim status."""
+    tproxy_active = gw_common._run(["nft", "list", "table", "inet", "appliance_proxy"], timeout=5).returncode == 0
+    ebpf_st = {"active": False, "removed_tables": [], "removed_chains": [], "removed_rules": []}
+    if EBPF_FW_STATE.is_file():
+        try:
+            raw = json.loads(EBPF_FW_STATE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                ebpf_st.update(raw)
+        except Exception:
+            pass
+    sb_ebpf_active = Path("/sys/fs/bpf/appliance_sb_ebpf/tc_tproxy_ingress").exists()
+    sb_ebpf_st = {"ifaces": [], "fakeip_range": "", "fakeip_enabled": False}
+    if SB_EBPF_STATE.is_file():
+        try:
+            raw2 = json.loads(SB_EBPF_STATE.read_text(encoding="utf-8"))
+            if isinstance(raw2, dict):
+                sb_ebpf_st.update(raw2)
+        except Exception:
+            pass
+    return {
+        "tproxy_table_active": tproxy_active,
+        "sb_ebpf_active": sb_ebpf_active,
+        "sb_ebpf_ifaces": list(sb_ebpf_st.get("ifaces") or []),
+        "sb_ebpf_fakeip_range": str(sb_ebpf_st.get("fakeip_range") or "") if sb_ebpf_st.get("fakeip_enabled") else "",
+        "ebpf_fw_trimmed": bool(ebpf_st.get("active")),
+        "ebpf_removed_tables": list(ebpf_st.get("removed_tables") or []),
+        "ebpf_removed_chains": list(ebpf_st.get("removed_chains") or []),
+        "ebpf_removed_rules": list(ebpf_st.get("removed_rules") or []),
+    }
+
+def _reconcile_live_proxy_firewall(engine: str) -> str:
+    """Live-sync TPROXY nftables, sing-box eBPF LPM maps (custom FakeIP CIDR), or eBPF FW trim."""
+    st = metrics_logs_mgr.read_proxy_status()
+    if not st.get("running"):
+        return ""
+    active = str(st.get("active_engine") or "")
+    if engine == "sing-box" and active == "sing-box":
+        if EBPF_FW_HELPER.is_file():
+            gw_common._run([str(EBPF_FW_HELPER), "restore"], timeout=10)
+        if gw_common.TPROXY_HELPER.is_file():
+            gw_common._run([str(gw_common.TPROXY_HELPER), "up"], timeout=10)
+        fw = _read_proxy_firewall_state()
+        return "TPROXY nftables active" if fw["tproxy_table_active"] else "TPROXY nftables disabled (manual mode)"
+    if engine == "sing-box-ebpf" and active == "sing-box-ebpf":
+        if EBPF_FW_HELPER.is_file():
+            gw_common._run([str(EBPF_FW_HELPER), "apply", "--engine", "sing-box-ebpf"], timeout=10)
+        if gw_common.SB_EBPF_HELPER.is_file():
+            gw_common._run([str(gw_common.SB_EBPF_HELPER), "reload-maps"], timeout=10)
+        fw = _read_proxy_firewall_state()
+        fk = f" (FakeIP {fw['sb_ebpf_fakeip_range']})" if fw["sb_ebpf_fakeip_range"] else ""
+        return f"sing-box eBPF maps synced{fk}"
+    if engine == "mirage-rs" and active == "mirage-rs":
+        if EBPF_FW_HELPER.is_file():
+            gw_common._run([str(EBPF_FW_HELPER), "apply", "--engine", "mirage-rs"], timeout=10)
+        fw = _read_proxy_firewall_state()
+        n_trimmed = len(fw["ebpf_removed_tables"]) + len(fw["ebpf_removed_chains"]) + len(fw["ebpf_removed_rules"])
+        return f"eBPF trimmed {n_trimmed} redundant FW items" if n_trimmed else "eBPF zero-TPROXY FW synced"
+    return ""
+
+def get_gateway_profile_overview(engine: str = "") -> dict:
+    st = metrics_logs_mgr.read_proxy_status()
+    autostart_eng = persistence_mgr.load_autostart().get("proxy_engine", "")
+    req = str(engine or "").strip()
+    if req in singbox_codec.SUPPORTED_ENGINES:
+        eng = req
+    elif st.get("running") and st.get("active_engine") in singbox_codec.SUPPORTED_ENGINES:
+        eng = st["active_engine"]
+    elif autostart_eng in singbox_codec.SUPPORTED_ENGINES:
+        eng = autostart_eng
+    else:
+        eng = load_gateway_profile("sing-box")["engine"]
+    prof = load_gateway_profile(eng)
+    prof["engine"] = eng
+    comp = compile_gateway_profile(prof, engine=eng)
+    bins = {
+        "sing-box": gw_binaries.get_binary_info("sing-box"),
+        "mirage-rs": gw_binaries.get_binary_info("mirage-rs"),
+    }
+    return {
+        "profile": prof,
+        "engine": eng,
+        "status": st,
+        "fw_state": _read_proxy_firewall_state(),
+        "binary": bins["sing-box"] if eng in ("sing-box", "sing-box-ebpf") else bins["mirage-rs"],
+        "binaries": bins,
+        "compiled_content": comp["content"],
+        "compiled_warnings": comp["warnings"],
+        "configured_autostart": autostart_eng,
+    }
+
+def apply_gateway_profile(profile: dict, engine: str = "", activate: bool = False) -> dict:
+    norm = singbox_codec.normalize_gateway_profile(profile)
+    eng = engine if engine in singbox_codec.SUPPORTED_ENGINES else norm["engine"]
+    norm["engine"] = eng
+    save_gateway_profile(norm, engine=eng)
+
+    comp = compile_gateway_profile(norm, engine=eng)
+    check_msgs = []
+    bin_eng = "sing-box" if eng in ("sing-box", "sing-box-ebpf") else "mirage-rs"
+    gw_proxy.save_proxy_config(bin_eng, comp["content"])
+    bin_info = gw_binaries.get_binary_info(bin_eng)
+    if bin_info["installed"]:
+        check_msgs.append(gw_proxy.check_proxy_config(bin_eng).get("message", "ok"))
+    elif activate:
+        raise ValueError(f"{bin_eng} binary is not installed. Click Manage Binary to download or upload it first.")
+
+    if activate:
+        sw = gw_proxy.switch_proxy_engine(eng)
+        return {
+            "ok": True,
+            "engine": eng,
+            "profile": norm,
+            "fw_state": _read_proxy_firewall_state(),
+            "compiled_content": comp["content"],
+            "warnings": comp["warnings"],
+            "message": sw.get("message", f"Compiled and activated {eng}."),
+        }
+
+    fw_note = _reconcile_live_proxy_firewall(eng)
+    if fw_note:
+        check_msgs.append(fw_note)
+    chk_str = " | ".join(m for m in check_msgs if m)
+    return {
+        "ok": True,
+        "engine": eng,
+        "profile": norm,
+        "fw_state": _read_proxy_firewall_state(),
+        "compiled_content": comp["content"],
+        "warnings": comp["warnings"],
+        "message": f"Saved profile & compiled {eng} config" + (f" ({chk_str})" if chk_str else "."),
+    }

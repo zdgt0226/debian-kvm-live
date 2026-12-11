@@ -44,6 +44,7 @@ systemd-timesyncd
 user-setup
 sudo
 openssh-server
+rsync
 python3
 libjs-xterm
 curl

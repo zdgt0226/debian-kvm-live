@@ -5,12 +5,12 @@ import json
 import sys
 
 sys.path.insert(0, "/usr/local/lib/appliance-web")
-import gateway_mgr
+import gw_subs
 
 
 def main() -> int:
     try:
-        res = gateway_mgr.run_scheduled_subscription_sync()
+        res = gw_subs.run_scheduled_subscription_sync()
         print(json.dumps(res, ensure_ascii=False))
         return 0
     except Exception as exc:

@@ -51,7 +51,13 @@ if LIB_DIR not in sys.path:
     sys.path.insert(0, LIB_DIR)
 
 import appinfo
-import gateway_mgr
+import gw_binaries
+import gw_profile
+import gw_subs
+import gw_telemetry
+import gw_bird
+import gw_proxy
+import gw_ssshare
 import metrics_logs_mgr
 import net_diag_mgr
 import network_mgr
@@ -1571,14 +1577,14 @@ def make_handler(web_port):
             if path == "/api/bird/status":
                 if not self._require_auth():
                     return
-                self._send_json(200, gateway_mgr.get_bird_overview())
+                self._send_json(200, gw_bird.get_bird_overview())
                 return
 
             if path == "/api/proxy/config":
                 if not self._require_auth():
                     return
                 eng = (qs.get("engine") or ["sing-box"])[0]
-                self._send_json(200, gateway_mgr.get_proxy_overview(eng))
+                self._send_json(200, gw_proxy.get_proxy_overview(eng))
                 return
 
             if path == "/api/proxy/releases":
@@ -1588,7 +1594,7 @@ def make_handler(web_port):
                 mirror = (qs.get("mirror") or [""])[0].strip()
                 pre = (qs.get("prerelease") or ["0"])[0].strip() in ("1", "true", "yes")
                 try:
-                    self._send_json(200, gateway_mgr.list_engine_releases(engine=eng, mirror_prefix=mirror, include_prerelease=pre))
+                    self._send_json(200, gw_binaries.list_engine_releases(engine=eng, mirror_prefix=mirror, include_prerelease=pre))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -1598,7 +1604,7 @@ def make_handler(web_port):
                     return
                 eng = (qs.get("engine") or [""])[0].strip()
                 try:
-                    self._send_json(200, gateway_mgr.get_gateway_profile_overview(engine=eng))
+                    self._send_json(200, gw_profile.get_gateway_profile_overview(engine=eng))
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
@@ -1608,7 +1614,7 @@ def make_handler(web_port):
                     return
                 eng = (qs.get("engine") or [""])[0].strip()
                 try:
-                    self._send_json(200, gateway_mgr.get_proxy_telemetry(engine=eng))
+                    self._send_json(200, gw_telemetry.get_proxy_telemetry(engine=eng))
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
@@ -1618,7 +1624,7 @@ def make_handler(web_port):
                     return
                 refresh_ip = (qs.get("refresh_ip") or ["0"])[0].strip().lower() in ("1", "true", "yes")
                 try:
-                    self._send_json(200, gateway_mgr.get_ss_share_overview(refresh_ip=refresh_ip))
+                    self._send_json(200, gw_ssshare.get_ss_share_overview(refresh_ip=refresh_ip))
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
@@ -1807,7 +1813,7 @@ def make_handler(web_port):
                         if not isinstance(parsed_body, dict):
                             raise ValueError("JSON body must be an object.")
                         raw = str(parsed_body.get("content", ""))
-                    self._send_json(200, gateway_mgr.update_nchnroutes(raw))
+                    self._send_json(200, gw_bird.update_nchnroutes(raw))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -1819,7 +1825,7 @@ def make_handler(web_port):
                     data = self._read_json()
                     self._send_json(
                         200,
-                        gateway_mgr.save_proxy_config(
+                        gw_proxy.save_proxy_config(
                             str(data.get("engine", "sing-box")).strip(),
                             str(data.get("content", "")),
                         ),
@@ -1843,7 +1849,7 @@ def make_handler(web_port):
                     self.close_connection = True
                     self._send_json(400, {"error": str(exc)})
                     return
-                if length <= 0 or length > gateway_mgr.MAX_BINARY_UPLOAD_BYTES:
+                if length <= 0 or length > gw_binaries.MAX_BINARY_UPLOAD_BYTES:
                     self.close_connection = True
                     self._send_json(413, {"error": "Binary upload exceeds 120 MiB limit."})
                     return
@@ -1867,7 +1873,7 @@ def make_handler(web_port):
                         return
                     self._send_json(
                         200,
-                        gateway_mgr.install_engine_binary_file(eng, fname, tmp_p, persist_usb=persist),
+                        gw_binaries.install_engine_binary_file(eng, fname, tmp_p, persist_usb=persist),
                     )
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -2267,6 +2273,16 @@ def make_handler(web_port):
                     self._send_json(500, {"error": str(exc)})
                 return
 
+            if path == "/api/wg/derive":
+                try:
+                    priv = str(data.get("private_key", "")).strip()
+                    if not priv or len(priv) > 128:
+                        raise ValueError("private_key required (max 128 chars)")
+                    self._send_json(200, {"public_key": wg_fw_mgr.derive_wg_pubkey(priv)})
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             if path == "/api/wg/upsert":
                 try:
                     self._send_json(200, wg_fw_mgr.upsert_wg_interface(data))
@@ -2423,14 +2439,14 @@ def make_handler(web_port):
             # --- Phase 2: BIRD eBGP, Proxy Engine & Tier 2 Cache Sync ---
             if path == "/api/bird/nchnroutes":
                 try:
-                    self._send_json(200, gateway_mgr.update_nchnroutes(str(data.get("content", ""))))
+                    self._send_json(200, gw_bird.update_nchnroutes(str(data.get("content", ""))))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
             if path == "/api/bird/generate":
                 try:
-                    res = gateway_mgr.generate_and_apply_bird_routes(
+                    res = gw_bird.generate_and_apply_bird_routes(
                         source=str(data.get("source", "china-operator-ip")).strip(),
                         custom_url=str(data.get("custom_url", "")).strip(),
                         mirror_prefix=str(data.get("mirror", "")).strip(),
@@ -2445,7 +2461,7 @@ def make_handler(web_port):
 
             if path == "/api/bird/schedule":
                 try:
-                    self._send_json(200, gateway_mgr.save_and_apply_bird_schedule(data))
+                    self._send_json(200, gw_bird.save_and_apply_bird_schedule(data))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -2454,7 +2470,7 @@ def make_handler(web_port):
                 try:
                     self._send_json(
                         200,
-                        gateway_mgr.save_proxy_config(
+                        gw_proxy.save_proxy_config(
                             str(data.get("engine", "sing-box")).strip(),
                             str(data.get("content", "")),
                         ),
@@ -2465,7 +2481,7 @@ def make_handler(web_port):
 
             if path == "/api/bird/ros-script":
                 try:
-                    res = gateway_mgr.generate_routeros_bgp_script(
+                    res = gw_bird.generate_routeros_bgp_script(
                         mode=str(data.get("mode", "lan-direct")).strip(),
                         lan_ip=str(data.get("lan_ip", "")).strip(),
                         transit_ros_cidr=str(data.get("transit_ros_cidr", "10.254.0.1/30")).strip(),
@@ -2483,14 +2499,14 @@ def make_handler(web_port):
 
             if path == "/api/proxy/check":
                 try:
-                    self._send_json(200, gateway_mgr.check_proxy_config(str(data.get("engine", "sing-box")).strip()))
+                    self._send_json(200, gw_proxy.check_proxy_config(str(data.get("engine", "sing-box")).strip()))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
             if path == "/api/proxy/switch":
                 try:
-                    self._send_json(200, gateway_mgr.switch_proxy_engine(str(data.get("engine", "none")).strip()))
+                    self._send_json(200, gw_proxy.switch_proxy_engine(str(data.get("engine", "none")).strip()))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -2498,7 +2514,7 @@ def make_handler(web_port):
             if path == "/api/proxy/install":
                 try:
                     eng = str(data.get("engine", "sing-box")).strip()
-                    res = gateway_mgr.install_engine_from_github(
+                    res = gw_binaries.install_engine_from_github(
                         engine=eng,
                         version=str(data.get("version", "latest")).strip(),
                         mirror_prefix=str(data.get("mirror", "")).strip(),
@@ -2513,7 +2529,7 @@ def make_handler(web_port):
                 try:
                     prof = data.get("profile") if isinstance(data.get("profile"), dict) else {}
                     eng = str(data.get("engine", "")).strip()
-                    self._send_json(200, gateway_mgr.compile_gateway_profile(prof, engine=eng))
+                    self._send_json(200, gw_profile.compile_gateway_profile(prof, engine=eng))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -2523,7 +2539,7 @@ def make_handler(web_port):
                     prof = data.get("profile") if isinstance(data.get("profile"), dict) else {}
                     eng = str(data.get("engine", "")).strip()
                     activate = bool(data.get("activate", False))
-                    self._send_json(200, gateway_mgr.apply_gateway_profile(prof, engine=eng, activate=activate))
+                    self._send_json(200, gw_profile.apply_gateway_profile(prof, engine=eng, activate=activate))
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -2531,7 +2547,7 @@ def make_handler(web_port):
             if path == "/api/proxy/test-delay":
                 try:
                     nodes = data.get("nodes") if isinstance(data.get("nodes"), list) else []
-                    res = gateway_mgr.test_nodes_delay(
+                    res = gw_telemetry.test_nodes_delay(
                         nodes=nodes,
                         mode=str(data.get("mode", "http")).strip(),
                         test_url=str(data.get("url", "https://www.gstatic.com/generate_204")).strip(),
@@ -2546,7 +2562,7 @@ def make_handler(web_port):
 
             if path == "/api/proxy/select":
                 try:
-                    res = gateway_mgr.select_proxy_node(
+                    res = gw_telemetry.select_proxy_node(
                         group_tag=str(data.get("group", "")).strip(),
                         node_tag=str(data.get("node", "")).strip(),
                         engine=str(data.get("engine", "")).strip(),
@@ -2558,7 +2574,7 @@ def make_handler(web_port):
 
             if path == "/api/proxy/uninstall":
                 try:
-                    res = gateway_mgr.uninstall_engine_binary(
+                    res = gw_binaries.uninstall_engine_binary(
                         str(data.get("engine", "sing-box")).strip(),
                         remove_usb=bool(data.get("remove_usb", True)),
                     )
@@ -2569,7 +2585,7 @@ def make_handler(web_port):
 
             if path == "/api/proxy/template":
                 try:
-                    res = gateway_mgr.get_singbox_template(str(data.get("version", "")).strip())
+                    res = gw_proxy.get_singbox_template(str(data.get("version", "")).strip())
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -2577,7 +2593,7 @@ def make_handler(web_port):
 
             if path == "/api/proxy/parse-nodes":
                 try:
-                    res = gateway_mgr.parse_proxy_nodes(
+                    res = gw_proxy.parse_proxy_nodes(
                         text=str(data.get("text", "")),
                         url=str(data.get("url", "")),
                     )
@@ -2588,7 +2604,7 @@ def make_handler(web_port):
 
             if path == "/api/proxy/subscriptions/sync":
                 try:
-                    res = gateway_mgr.sync_subscription(
+                    res = gw_subs.sync_subscription(
                         sub_id=str(data.get("id", "")).strip(),
                         name=str(data.get("name", "")).strip(),
                         url=str(data.get("url", "")).strip(),
@@ -2602,7 +2618,7 @@ def make_handler(web_port):
 
             if path == "/api/proxy/subscriptions/delete":
                 try:
-                    res = gateway_mgr.delete_subscription(
+                    res = gw_subs.delete_subscription(
                         str(data.get("id", "")).strip(),
                         engine=str(data.get("engine", "")).strip(),
                     )
@@ -2613,7 +2629,7 @@ def make_handler(web_port):
 
             if path == "/api/proxy/ruleset-repo/index":
                 try:
-                    res = gateway_mgr.fetch_ruleset_repo_index(
+                    res = gw_proxy.fetch_ruleset_repo_index(
                         repo_url=str(data.get("repo", "")).strip(),
                         mirror_prefix=str(data.get("mirror", "")).strip(),
                         force_refresh=bool(data.get("force", False)),
@@ -2625,7 +2641,7 @@ def make_handler(web_port):
 
             if path == "/api/proxy/ss-share":
                 try:
-                    res = gateway_mgr.update_ss_share_config(
+                    res = gw_ssshare.update_ss_share_config(
                         data if isinstance(data, dict) else {},
                         apply_live=bool(data.get("apply_live", True)),
                     )
@@ -2636,7 +2652,7 @@ def make_handler(web_port):
 
             if path == "/api/proxy/ss-share/blacklist":
                 try:
-                    res = gateway_mgr.ban_ss_share_client(
+                    res = gw_ssshare.ban_ss_share_client(
                         ip=str(data.get("ip", "")).strip(),
                         reason=str(data.get("reason", "")).strip(),
                     )
@@ -2647,7 +2663,7 @@ def make_handler(web_port):
 
             if path == "/api/proxy/ss-share/unban":
                 try:
-                    res = gateway_mgr.unban_ss_share_client(
+                    res = gw_ssshare.unban_ss_share_client(
                         ip=str(data.get("ip", "")).strip(),
                     )
                     self._send_json(200, res)

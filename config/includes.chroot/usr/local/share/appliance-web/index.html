@@ -438,9 +438,11 @@
               <div class="card-head">
                 <h2 data-i18n="wg_editor_title">Add / Edit WireGuard VPN Interface</h2>
                 <div class="row">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnWgImportConf" data-i18n="wg_import_conf">Import wg-quick Config</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btnWgGenKey" data-i18n="wg_genkey">Generate Keypair</button>
                   <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeNetDrawers()">Close</button>
                 </div>
+                <input type="file" id="wgConfFile" accept=".conf,.txt" class="hidden" aria-hidden="true">
               </div>
               <p class="muted" style="margin:0 0 12px;">Client-mode default: sets <span class="mono">FwMark = 0xca6c</span> (TPROXY bypass) and relies on peer <span class="mono">AllowedIPs</span> routing.</p>
               <div class="grid-3">
@@ -448,6 +450,7 @@
                 <div class="field"><label class="lbl">Address CIDR</label><input type="text" id="wgAddr" placeholder="10.10.0.2/24"></div>
                 <div class="field"><label class="lbl">ListenPort (0 = client)</label><input type="number" id="wgPort" value="0" min="0" max="65535"></div>
                 <div class="field"><label class="lbl">MTU (Optional)</label><input type="number" id="wgMtu" placeholder="1420"></div>
+                <div class="field"><label class="lbl">DNS (Optional)</label><input type="text" id="wgDns" class="mono" placeholder="1.1.1.1, 2606:4700::1111"></div>
                 <div class="field"><label class="lbl">NAT Egress (Optional)</label><input type="text" id="wgEgress" placeholder="blank = none"></div>
                 <div class="field"><label class="lbl">Public Key (Derived)</label><input type="text" id="wgPub" readonly class="mono"></div>
               </div>
@@ -2948,6 +2951,7 @@
                 <option value="webdav">WebDAV</option>
                 <option value="s3">Cloudflare R2 / S3</option>
                 <option value="http" data-i18n="rb_prov_http">Custom HTTP Storage</option>
+                <option value="rsync" data-i18n="rb_prov_rsync">rsync (SSH / Daemon)</option>
               </select>
             </div>
             <div class="field" style="margin:0;">
@@ -3082,6 +3086,28 @@
                 <input type="password" id="rbHttpHVal" class="mono" autocomplete="new-password">
               </div>
             </div>
+          </div>
+
+          <!-- Provider 4: rsync (SSH remote-shell / rsync daemon) -->
+          <div id="rbPaneRsync" class="sub-card hidden" style="margin-bottom:10px;">
+            <div class="field">
+              <label class="lbl" data-i18n="rb_rsync_target">rsync Target</label>
+              <input type="text" id="rbRsyncTarget" class="mono" placeholder="user@host:/backup/kvm/ · user@host::module/kvm · rsync://host/module/kvm/">
+            </div>
+            <div class="grid-3" style="margin-bottom:10px;">
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="rb_rsync_ssh_port">SSH Port (SSH transport only)</label>
+                <input type="number" id="rbRsyncSshPort" class="mono" value="22" min="1" max="65535">
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="rb_rsync_ssh_key">SSH Private Key Path (Optional)</label>
+                <input type="text" id="rbRsyncSshKey" class="mono" placeholder="/root/.ssh/id_ed25519">
+              </div>
+              <div class="field" style="margin:0; display:flex; align-items:flex-end;">
+                <label class="check-row" style="margin:0;"><input type="checkbox" id="rbRsyncCompress" checked><span data-i18n="rb_rsync_compress">Compress transfer (-z, SSH only)</span></label>
+              </div>
+            </div>
+            <p class="muted" style="margin:0; font-size:12px;" data-i18n="rb_rsync_note">Remote side needs the rsync binary (SSH) or an rsync daemon module. First SSH connection is trusted-on-first-use (TOFU); unattended runs never prompt for passwords. Retention pruning is not supported for rsync — delete old snapshots manually.</p>
           </div>
 
           <div class="row-between" style="gap:10px; flex-wrap:wrap; margin-bottom:8px;">

@@ -1812,6 +1812,93 @@
   });
 
   // --- WireGuard VPN Drawer (inside Interfaces tab) ---
+  // [WG-CONFPARSER-START] pure wg-quick .conf parser (unit-tested via node in tests/test_v4_appliance.py)
+  function parseWgQuickConf(text) {
+    const out = { iface: {}, peers: [], ignored: [], errors: [] };
+    const sectionRe = /^\[\s*([A-Za-z]+)\s*\]\s*$/;
+    const kvRe = /^([A-Za-z]+)\s*=\s*(.*)$/;
+    let section = "";
+    let peer = null;
+    String(text || "").split(/\r?\n/).forEach((raw, idx) => {
+      const line = raw.trim();
+      if (!line || line.startsWith("#") || line.startsWith(";")) return;
+      const sec = line.match(sectionRe);
+      if (sec) {
+        const s = sec[1].toLowerCase();
+        if (s === "interface") { section = "interface"; peer = null; }
+        else if (s === "peer") {
+          section = "peer";
+          peer = { name: "", public_key: "", preshared_key: "", allowed_ips: "", endpoint: "", keepalive: 25, enabled: true };
+          out.peers.push(peer);
+        } else {
+          section = ""; peer = null;
+          out.ignored.push(L(`未知段 [${sec[1]}]（第 ${idx + 1} 行）`, `Unknown section [${sec[1]}] (line ${idx + 1})`));
+        }
+        return;
+      }
+      const kv = line.match(kvRe);
+      if (!kv) {
+        out.errors.push(L(`无法解析第 ${idx + 1} 行：${line}`, `Unparseable line ${idx + 1}: ${line}`));
+        return;
+      }
+      const key = kv[1].toLowerCase();
+      const val = kv[2].trim();
+      if (section === "interface") {
+        switch (key) {
+          case "address": out.iface.address = val; break;
+          case "listenport": out.iface.listen_port = val; break;
+          case "privatekey": out.iface.private_key = val; break;
+          case "mtu": out.iface.mtu = val; break;
+          case "dns": out.iface.dns = val; break;
+          case "fwmark": out.iface.fwmark = val; break;
+          default: out.ignored.push(L(`忽略接口配置项 ${kv[1]}（第 ${idx + 1} 行）`, `Ignored interface key ${kv[1]} (line ${idx + 1})`));
+        }
+      } else if (section === "peer" && peer) {
+        switch (key) {
+          case "publickey": peer.public_key = val; break;
+          case "presharedkey": peer.preshared_key = val; break;
+          case "allowedips": peer.allowed_ips = val; break;
+          case "endpoint": peer.endpoint = val; break;
+          case "persistentkeepalive": {
+            const ka = Number(val);
+            peer.keepalive = Number.isFinite(ka) && ka >= 0 && ka <= 65535 ? ka : 25;
+            break;
+          }
+          default: out.ignored.push(L(`忽略 Peer 配置项 ${kv[1]}（第 ${idx + 1} 行）`, `Ignored peer key ${kv[1]} (line ${idx + 1})`));
+        }
+      } else {
+        out.ignored.push(L(`忽略游离配置项 ${kv[1]}（第 ${idx + 1} 行）`, `Ignored stray key ${kv[1]} (line ${idx + 1})`));
+      }
+    });
+    // Normalize & validate interface fields
+    if (out.iface.listen_port !== undefined) {
+      const lp = Number(out.iface.listen_port);
+      if (!/^\d+$/.test(out.iface.listen_port) || lp < 0 || lp > 65535) {
+        out.errors.push(L(`ListenPort 无效：${out.iface.listen_port}`, `Invalid ListenPort: ${out.iface.listen_port}`));
+        delete out.iface.listen_port;
+      }
+    }
+    if (out.iface.mtu !== undefined) {
+      const mtu = Number(out.iface.mtu);
+      if (!/^\d+$/.test(out.iface.mtu) || mtu < 576 || mtu > 9000) {
+        out.errors.push(L(`MTU 无效：${out.iface.mtu}`, `Invalid MTU: ${out.iface.mtu}`));
+        delete out.iface.mtu;
+      }
+    }
+    if (out.iface.fwmark !== undefined) {
+      if (/^off$/i.test(out.iface.fwmark)) {
+        out.ignored.push(L("FwMark = off 不适用于本面板（TPROXY 默认 0xca6c），已忽略", "FwMark = off is not applicable here (TPROXY default 0xca6c kept); ignored"));
+        delete out.iface.fwmark;
+      } else if (!/^(0x[0-9a-f]+|\d+)$/i.test(out.iface.fwmark)) {
+        out.errors.push(L(`FwMark 无效：${out.iface.fwmark}`, `Invalid FwMark: ${out.iface.fwmark}`));
+        delete out.iface.fwmark;
+      }
+    }
+    return out;
+  }
+  // [WG-CONFPARSER-END]
+  window._parseWgQuickConf = parseWgQuickConf;
+
   function renderWgPeersDraft() {
     $("wgPeerList").innerHTML = wgPeersDraft.length ? wgPeersDraft.map((p, i) => `
       <div class="sub-card">
@@ -1839,7 +1926,9 @@
   $("btnOpenWgDrawer").addEventListener("click", () => {
     hideAlert("wgSaveMsg");
     $("wgName").value = "wg0"; $("wgAddr").value = ""; $("wgPort").value = 0; $("wgMtu").value = "";
+    $("wgDns").value = "";
     $("wgEgress").value = ""; $("wgPriv").value = ""; $("wgPub").value = "";
+    wgImportedFwmark = "";
     $("wgFwPort").checked = false; $("wgFwFwd").checked = false; $("wgFwNat").checked = false; $("wgAutostart").checked = true;
     wgPeersDraft = [];
     renderWgPeersDraft();
@@ -1851,6 +1940,8 @@
     if (!w) return;
     $("wgName").value = w.name; $("wgAddr").value = w.address || ""; $("wgPort").value = w.listen_port || 0;
     $("wgMtu").value = w.mtu || ""; $("wgEgress").value = w.nat_egress_iface || "";
+    $("wgDns").value = w.dns || "";
+    wgImportedFwmark = w.fwmark || "";
     $("wgPriv").value = w.private_key || ""; $("wgPub").value = w.public_key || "";
     $("wgFwPort").checked = !!w.auto_fw_port; $("wgFwFwd").checked = !!w.auto_fw_forward;
     $("wgFwNat").checked = !!w.auto_fw_nat; $("wgAutostart").checked = !!w.autostart;
@@ -1858,6 +1949,53 @@
     renderWgPeersDraft();
     openNetDrawer("drawerWg");
   };
+
+  // --- Import legacy wg-quick .conf file into the drawer ---
+  let wgImportedFwmark = "";
+  async function applyWgConfImport(text, fileName) {
+    const parsed = parseWgQuickConf(text);
+    const applied = [];
+    if (parsed.iface.address) { $("wgAddr").value = parsed.iface.address; applied.push(L("Address", "Address")); }
+    if (parsed.iface.listen_port !== undefined) { $("wgPort").value = Number(parsed.iface.listen_port); applied.push(L("ListenPort", "ListenPort")); }
+    if (parsed.iface.mtu !== undefined) { $("wgMtu").value = Number(parsed.iface.mtu); applied.push("MTU"); }
+    if (parsed.iface.dns) { $("wgDns").value = parsed.iface.dns; applied.push("DNS"); }
+    wgImportedFwmark = parsed.iface.fwmark || "";
+    if (wgImportedFwmark) applied.push("FwMark");
+    if (parsed.iface.private_key) {
+      $("wgPriv").value = parsed.iface.private_key;
+      $("wgPub").value = "";
+      applied.push(L("PrivateKey（公钥推导中…）", "PrivateKey (deriving public key…)"));
+      try {
+        const r = await api("/api/wg/derive", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ private_key: parsed.iface.private_key })
+        });
+        $("wgPub").value = r.public_key || "";
+      } catch (e) {
+        applied.pop();
+        showAlert("wgSaveMsg", "err", L(`私钥推导公钥失败：${e.message}（可手动点击 Generate Keypair 替换）`, `Private key derivation failed: ${e.message} (you may click Generate Keypair to replace it)`));
+      }
+    }
+    if (parsed.peers.length) {
+      wgPeersDraft = parsed.peers;
+      renderWgPeersDraft();
+    }
+    const parts = [];
+    parts.push(L(`已从「${fileName}」导入：`, `Imported from "${fileName}": `) + (applied.length ? applied.join(", ") : L("（无接口字段）", "(no interface fields)")) + L(`，共 ${parsed.peers.length} 个 Peer。`, `${parsed.peers.length} peer(s).`));
+    if (parsed.ignored.length) parts.push(L("已忽略：", "Ignored: ") + parsed.ignored.join("; "));
+    const hasIssue = parsed.errors.length > 0 || parsed.ignored.length > 0 || applied.length === 0;
+    showAlert("wgSaveMsg", hasIssue ? "warn" : "ok", parts.join(" "));
+  }
+  $("btnWgImportConf").addEventListener("click", () => { $("wgConfFile").click(); });
+  $("wgConfFile").addEventListener("change", () => {
+    const f = $("wgConfFile").files && $("wgConfFile").files[0];
+    if (!f) return;
+    const reader = new FileReader();
+    reader.onload = () => applyWgConfImport(String(reader.result || ""), f.name);
+    reader.onerror = () => showAlert("wgSaveMsg", "err", L("读取配置文件失败。", "Failed to read config file."));
+    reader.readAsText(f);
+    $("wgConfFile").value = "";
+  });
   $("btnWgGenKey").addEventListener("click", async () => {
     try { const r = await api("/api/wg/genkey", { method: "POST" }); $("wgPriv").value = r.private_key; $("wgPub").value = r.public_key; }
     catch (e) { showAlert("wgSaveMsg", "err", e.message); }
@@ -1870,6 +2008,8 @@
         body: JSON.stringify({
           name: $("wgName").value.trim(), address: $("wgAddr").value.trim(),
           listen_port: Number($("wgPort").value) || 0, mtu: $("wgMtu").value.trim(),
+          dns: $("wgDns").value.trim(),
+          fwmark: wgImportedFwmark || undefined,
           nat_egress_iface: $("wgEgress").value.trim(), private_key: $("wgPriv").value.trim(),
           auto_fw_port: $("wgFwPort").checked, auto_fw_forward: $("wgFwFwd").checked,
           auto_fw_nat: $("wgFwNat").checked, autostart: $("wgAutostart").checked,
@@ -9056,6 +9196,7 @@
     if ($("rbPaneWebdav")) $("rbPaneWebdav").classList.toggle("hidden", prov !== "webdav");
     if ($("rbPaneS3")) $("rbPaneS3").classList.toggle("hidden", prov !== "s3");
     if ($("rbPaneHttp")) $("rbPaneHttp").classList.toggle("hidden", prov !== "http");
+    if ($("rbPaneRsync")) $("rbPaneRsync").classList.toggle("hidden", prov !== "rsync");
     if ($("btnRbList")) $("btnRbList").classList.toggle("hidden", prov === "http");
     const hm = ($("rbHttpMethod") && $("rbHttpMethod").value) || "PUT";
     const bm = ($("rbHttpBodyMode") && $("rbHttpBodyMode").value) || "raw";
@@ -9066,7 +9207,7 @@
     if ($("rbHttpBasicWrap")) $("rbHttpBasicWrap").classList.toggle("hidden", auth !== "basic");
     if ($("rbHttpHeaderWrap")) $("rbHttpHeaderWrap").classList.toggle("hidden", auth !== "header");
     if ($("rbKeepCount") && $("rbNameMode")) {
-      $("rbKeepCount").disabled = $("rbNameMode").value === "fixed" || prov === "http";
+      $("rbKeepCount").disabled = $("rbNameMode").value === "fixed" || prov === "http" || prov === "rsync";
     }
   }
 
@@ -9097,6 +9238,10 @@
       http_token: ($("rbHttpToken") && $("rbHttpToken").value) || "",
       http_header_name: ($("rbHttpHName") && $("rbHttpHName").value || "X-API-Key").trim(),
       http_header_value: ($("rbHttpHVal") && $("rbHttpHVal").value) || "",
+      rsync_target: ($("rbRsyncTarget") && $("rbRsyncTarget").value || "").trim(),
+      rsync_ssh_port: Number(($("rbRsyncSshPort") && $("rbRsyncSshPort").value) || 22),
+      rsync_ssh_key: ($("rbRsyncSshKey") && $("rbRsyncSshKey").value || "").trim(),
+      rsync_compress: !!($("rbRsyncCompress") && $("rbRsyncCompress").checked),
     };
   }
 
@@ -9134,6 +9279,10 @@
       if ($("rbHttpToken")) { $("rbHttpToken").value = ""; $("rbHttpToken").placeholder = hs.http_token ? keptPh : ""; }
       if ($("rbHttpHName")) $("rbHttpHName").value = cfg.http_header_name || "X-API-Key";
       if ($("rbHttpHVal")) { $("rbHttpHVal").value = ""; $("rbHttpHVal").placeholder = hs.http_header_value ? keptPh : ""; }
+      if ($("rbRsyncTarget")) $("rbRsyncTarget").value = cfg.rsync_target || "";
+      if ($("rbRsyncSshPort")) $("rbRsyncSshPort").value = String(cfg.rsync_ssh_port ?? 22);
+      if ($("rbRsyncSshKey")) $("rbRsyncSshKey").value = cfg.rsync_ssh_key || "";
+      if ($("rbRsyncCompress")) $("rbRsyncCompress").checked = cfg.rsync_compress !== false;
       syncRemoteBackupPanes();
     }
 

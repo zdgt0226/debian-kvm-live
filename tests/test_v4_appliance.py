@@ -35,7 +35,14 @@ SBIN_DIR = REPO_ROOT / "config/includes.chroot/usr/local/sbin"
 if str(LIB_DIR) not in sys.path:
     sys.path.insert(0, str(LIB_DIR))
 
-import gateway_mgr
+import gw_common
+import gw_binaries
+import gw_profile
+import gw_subs
+import gw_telemetry
+import gw_bird
+import gw_proxy
+import gw_ssshare
 import ota_mgr
 import pty_ws
 import net_diag_mgr
@@ -881,36 +888,36 @@ class TestPhase2Gateway(unittest.TestCase):
     def test_nchnroutes_validation_and_bounds(self):
         with tempfile.TemporaryDirectory() as td:
             nchn = Path(td) / "nchnroutes.conf"
-            with mock.patch.object(gateway_mgr, "NCHNROUTES_CONF", nchn), \
-                 mock.patch.object(gateway_mgr, "BIRD_CONF", Path(td) / "bird.conf"):
+            with mock.patch.object(gw_bird, "NCHNROUTES_CONF", nchn), \
+                 mock.patch.object(gw_bird, "BIRD_CONF", Path(td) / "bird.conf"):
                 # Reject invalid line syntax
                 with self.assertRaises(ValueError):
-                    gateway_mgr.update_nchnroutes("route 1.1.1.0/24; rm -rf /")
+                    gw_bird.update_nchnroutes("route 1.1.1.0/24; rm -rf /")
                 # Reject below min_prefixes (e.g. 3 routes)
                 few = "\n".join(f"route 1.0.{i}.0/24 unreachable;" for i in range(3))
                 with self.assertRaises(ValueError):
-                    gateway_mgr.update_nchnroutes(few)
+                    gw_bird.update_nchnroutes(few)
                 # Accept >= 100 valid routes including dndx/nchnroutes quoted-interface syntax
                 good = "\n".join(
                     f'route 1.{i // 256}.{i % 256}.0/24 via "br-transit";' if i % 2 == 0
                     else f"route 1.{i // 256}.{i % 256}.0/24 unreachable;"
                     for i in range(120)
                 )
-                res = gateway_mgr.update_nchnroutes(good)
+                res = gw_bird.update_nchnroutes(good)
                 self.assertTrue(res["ok"])
                 self.assertEqual(res["prefix_count"], 120)
                 # Allow 0 routes (explicit clear)
-                res0 = gateway_mgr.update_nchnroutes("# cleared\n")
+                res0 = gw_bird.update_nchnroutes("# cleared\n")
                 self.assertTrue(res0["ok"])
                 self.assertEqual(res0["prefix_count"], 0)
 
     def test_proxy_config_validation_and_tproxy_isolation(self):
         with tempfile.TemporaryDirectory() as td:
             sb = Path(td) / "sing-box" / "config.json"
-            with mock.patch.object(gateway_mgr, "SINGBOX_CONF", sb):
+            with mock.patch.object(gw_proxy, "SINGBOX_CONF", sb):
                 with self.assertRaises(ValueError):
-                    gateway_mgr.save_proxy_config("sing-box", "{bad json")
-                res = gateway_mgr.save_proxy_config("sing-box", '{"inbounds": []}')
+                    gw_proxy.save_proxy_config("sing-box", "{bad json")
+                res = gw_proxy.save_proxy_config("sing-box", '{"inbounds": []}')
                 self.assertTrue(res["ok"])
                 self.assertTrue(sb.is_file())
 
@@ -1101,18 +1108,18 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
 
     def test_binary_extractor_elf_and_targz(self):
         fake_elf = b"\x7fELF" + b"\x00" * 128
-        self.assertEqual(gateway_mgr._extract_engine_binary_from_bytes("sing-box", "sing-box", fake_elf), fake_elf)
+        self.assertEqual(gw_binaries._extract_engine_binary_from_bytes("sing-box", "sing-box", fake_elf), fake_elf)
 
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz") as tf:
             ti = tarfile.TarInfo("sing-box-1.11.4-linux-amd64/sing-box")
             ti.size = len(fake_elf)
             tf.addfile(ti, io.BytesIO(fake_elf))
-        extracted = gateway_mgr._extract_engine_binary_from_bytes("sing-box", "sing-box.tar.gz", buf.getvalue())
+        extracted = gw_binaries._extract_engine_binary_from_bytes("sing-box", "sing-box.tar.gz", buf.getvalue())
         self.assertEqual(extracted, fake_elf)
 
         with self.assertRaises(ValueError):
-            gateway_mgr._extract_engine_binary_from_bytes("sing-box", "bad.bin", b"not an elf or tarball" * 5)
+            gw_binaries._extract_engine_binary_from_bytes("sing-box", "bad.bin", b"not an elf or tarball" * 5)
 
     def test_dual_engine_profile_compiler_mirage_uri_and_telemetry(self):
         # 1. mirage:// URI parsing
@@ -1171,19 +1178,19 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertTrue(any(r.get("geosite") == ["cn"] and r.get("outbound") == "direct" for r in mr_cfg["routing"]["rules"]))
 
         # 3. Connection traffic accumulator & stale connection pruning
-        gateway_mgr._CONN_SEEN.clear()
-        gateway_mgr._NODE_TOTALS.clear()
-        t1 = gateway_mgr._accumulate_singbox_connections([
+        gw_telemetry._CONN_SEEN.clear()
+        gw_telemetry._NODE_TOTALS.clear()
+        t1 = gw_telemetry._accumulate_singbox_connections([
             {"id": "c1", "upload": 100, "download": 500, "chains": ["HK-VLESS", "proxy"]},
         ])
         self.assertEqual(t1["HK-VLESS"], {"upload": 100, "download": 500})
-        t2 = gateway_mgr._accumulate_singbox_connections([
+        t2 = gw_telemetry._accumulate_singbox_connections([
             {"id": "c1", "upload": 250, "download": 900, "chains": ["HK-VLESS", "proxy"]},
         ])
         self.assertEqual(t2["HK-VLESS"], {"upload": 250, "download": 900})
         # Connection c1 closed -> pruned from _CONN_SEEN, totals preserved
-        t3 = gateway_mgr._accumulate_singbox_connections([])
-        self.assertEqual(len(gateway_mgr._CONN_SEEN), 0)
+        t3 = gw_telemetry._accumulate_singbox_connections([])
+        self.assertEqual(len(gw_telemetry._CONN_SEEN), 0)
         self.assertEqual(t3["HK-VLESS"], {"upload": 250, "download": 900})
 
         # 4. Tier 1 manifest persists unified profile.json
@@ -1235,8 +1242,8 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             def __exit__(self, *a): pass
 
         with mock.patch("urllib.request.urlopen", return_value=_FakeResp()), \
-             mock.patch.object(gateway_mgr, "_host_go_arch", return_value="amd64"):
-            rels = gateway_mgr.list_engine_releases("sing-box")
+             mock.patch.object(gw_common, "_host_go_arch", return_value="amd64"):
+            rels = gw_binaries.list_engine_releases("sing-box")
             self.assertTrue(rels["ok"])
             self.assertEqual(rels["releases"][0]["version"], "1.14.4")
 
@@ -1248,8 +1255,8 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             base_prof["nodes"] = [
                 {"type": "anytls", "tag": "Manual-1", "server": "m.example.com", "server_port": 443, "password": "pw"}
             ]
-            with mock.patch.object(gateway_mgr, "PROFILE_CONF", prof_p):
-                gateway_mgr.save_gateway_profile(base_prof)
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p):
+                gw_profile.save_gateway_profile(base_prof)
                 sub_res_v1 = {
                     "ok": True, "format": "share-uri", "count": 2, "warnings": [],
                     "outbounds": [
@@ -1258,17 +1265,17 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                     ],
                 }
                 with mock.patch.object(singbox_codec, "fetch_and_parse_subscription", return_value=sub_res_v1):
-                    r1 = gateway_mgr.sync_subscription(name="AirportA", url="https://sub.example.com/a")
+                    r1 = gw_subs.sync_subscription(name="AirportA", url="https://sub.example.com/a")
                 self.assertTrue(r1["ok"])
                 sid = r1["subscription"]["id"]
                 self.assertEqual(len(r1["profile"]["nodes"]), 3)
 
                 # User unchecks Sub-JP from urltest; refreshing subscription should preserve that preference
-                p_cur = gateway_mgr.load_gateway_profile()
+                p_cur = gw_profile.load_gateway_profile()
                 for n in p_cur["nodes"]:
                     if n["tag"] == "Sub-JP":
                         n["in_urltest"] = False
-                gateway_mgr.save_gateway_profile(p_cur)
+                gw_profile.save_gateway_profile(p_cur)
 
                 sub_res_v2 = {
                     "ok": True, "format": "share-uri", "count": 2, "warnings": [],
@@ -1278,14 +1285,14 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                     ],
                 }
                 with mock.patch.object(singbox_codec, "fetch_and_parse_subscription", return_value=sub_res_v2):
-                    r2 = gateway_mgr.sync_subscription(sub_id=sid)
+                    r2 = gw_subs.sync_subscription(sub_id=sid)
                 tags = [n["tag"] for n in r2["profile"]["nodes"]]
                 self.assertEqual(tags, ["Manual-1", "Sub-JP", "Sub-SG"])
                 jp_node = next(n for n in r2["profile"]["nodes"] if n["tag"] == "Sub-JP")
                 self.assertFalse(jp_node["in_urltest"])
 
                 # Delete subscription removes only its nodes, keeping Manual-1 intact
-                r3 = gateway_mgr.delete_subscription(sid)
+                r3 = gw_subs.delete_subscription(sid)
                 self.assertEqual(r3["removed_nodes"], 2)
                 self.assertEqual([n["tag"] for n in r3["profile"]["nodes"]], ["Manual-1"])
                 # sub_id must never leak into compiled sing-box JSON
@@ -1370,17 +1377,17 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertIn('if [ "${PROXY_LOCAL}" = "1" ]', tproxy_src)
 
     def test_github_ruleset_repo_parser_and_indexer(self):
-        s1 = gateway_mgr.parse_github_repo_spec("https://github.com/SagerNet/sing-geosite")
+        s1 = gw_proxy.parse_github_repo_spec("https://github.com/SagerNet/sing-geosite")
         self.assertEqual(s1, {"owner": "SagerNet", "repo": "sing-geosite", "branch": "", "subpath": ""})
-        s2 = gateway_mgr.parse_github_repo_spec("https://github.com/MetaCubeX/meta-rules-dat/tree/sing/geo/geosite")
+        s2 = gw_proxy.parse_github_repo_spec("https://github.com/MetaCubeX/meta-rules-dat/tree/sing/geo/geosite")
         self.assertEqual(s2, {"owner": "MetaCubeX", "repo": "meta-rules-dat", "branch": "sing", "subpath": "geo/geosite"})
-        s3 = gateway_mgr.parse_github_repo_spec("SagerNet/sing-geoip@rule-set")
+        s3 = gw_proxy.parse_github_repo_spec("SagerNet/sing-geoip@rule-set")
         self.assertEqual(s3, {"owner": "SagerNet", "repo": "sing-geoip", "branch": "rule-set", "subpath": ""})
 
         # Directory-aware tag derivation avoids geosite/cn vs geoip/cn collisions
-        self.assertEqual(gateway_mgr._derive_ruleset_tag("geo/geosite/openai.srs"), "geosite-openai")
-        self.assertEqual(gateway_mgr._derive_ruleset_tag("geo/geoip/cn.srs"), "geoip-cn")
-        self.assertEqual(gateway_mgr._derive_ruleset_tag("geosite-cn.srs"), "geosite-cn")
+        self.assertEqual(gw_proxy._derive_ruleset_tag("geo/geosite/openai.srs"), "geosite-openai")
+        self.assertEqual(gw_proxy._derive_ruleset_tag("geo/geoip/cn.srs"), "geoip-cn")
+        self.assertEqual(gw_proxy._derive_ruleset_tag("geosite-cn.srs"), "geosite-cn")
 
         fake_shallow = {
             "tree": [
@@ -1397,9 +1404,9 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 {"type": "blob", "path": "package.json", "size": 300},
             ]
         }
-        gateway_mgr._RULESET_REPO_CACHE.clear()
-        with mock.patch.object(gateway_mgr, "_github_api_get_json", side_effect=[fake_shallow, fake_tree]):
-            res = gateway_mgr.fetch_ruleset_repo_index(
+        gw_proxy._RULESET_REPO_CACHE.clear()
+        with mock.patch.object(gw_proxy, "_github_api_get_json", side_effect=[fake_shallow, fake_tree]):
+            res = gw_proxy.fetch_ruleset_repo_index(
                 "https://github.com/MetaCubeX/meta-rules-dat/tree/sing",
                 mirror_prefix="https://gh-proxy.com/",
                 force_refresh=True,
@@ -1475,7 +1482,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             {"type": "shadowsocks", "tag": "SS-Chain", "server": "1.2.3.4", "server_port": 443, "method": "2022-blake3-aes-128-gcm", "password": "pw", "detour": "SS-Chain-stls", "in_selector": True},
             {"type": "shadowtls", "tag": "SS-Chain-stls", "server": "1.2.3.4", "server_port": 443, "version": 3, "password": "st", "tls": {"enabled": True, "server_name": "www.apple.com"}, "in_selector": False},
         ]
-        cfg = gateway_mgr._build_ephemeral_probe_config([all_nodes[0]], all_nodes, port=19999, version_str="1.14.4")
+        cfg = gw_telemetry._build_ephemeral_probe_config([all_nodes[0]], all_nodes, port=19999, version_str="1.14.4")
         self.assertEqual(cfg["inbounds"], [])
         self.assertEqual(cfg["experimental"]["clash_api"]["external_controller"], "127.0.0.1:19999")
         self.assertEqual(cfg["route"]["default_domain_resolver"], "dns-local")
@@ -1487,12 +1494,12 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         any_node = {"type": "anytls", "tag": "AnyTLS-Test", "server": "1.2.3.4", "server_port": 443, "password": "pw", "tls": {"enabled": True}}
         fake_bin = mock.MagicMock()
         fake_bin.is_file.return_value = True
-        with mock.patch.object(gateway_mgr, "load_gateway_profile", return_value=singbox_codec.default_gateway_profile()), \
-             mock.patch.object(gateway_mgr.metrics_logs_mgr, "read_proxy_status", return_value={"running": False, "active_engine": "none"}), \
-             mock.patch.object(gateway_mgr, "resolve_engine_bin", return_value=fake_bin), \
-             mock.patch.object(gateway_mgr, "_probe_via_ephemeral_singbox", return_value=({"AnyTLS-Test": 142}, "")) as mock_ephem, \
-             mock.patch.object(gateway_mgr, "_tcping_ms", side_effect=AssertionError("Must not call _tcping_ms when sing-box is installed")):
-            res = gateway_mgr.test_nodes_delay([any_node], mode="http")
+        with mock.patch.object(gw_profile, "load_gateway_profile", return_value=singbox_codec.default_gateway_profile()), \
+             mock.patch.object(gw_telemetry.metrics_logs_mgr, "read_proxy_status", return_value={"running": False, "active_engine": "none"}), \
+             mock.patch.object(gw_binaries, "resolve_engine_bin", return_value=fake_bin), \
+             mock.patch.object(gw_telemetry, "_probe_via_ephemeral_singbox", return_value=({"AnyTLS-Test": 142}, "")) as mock_ephem, \
+             mock.patch.object(gw_telemetry, "_tcping_ms", side_effect=AssertionError("Must not call _tcping_ms when sing-box is installed")):
+            res = gw_telemetry.test_nodes_delay([any_node], mode="http")
         mock_ephem.assert_called_once()
         self.assertEqual(res["mode"], "http (ephemeral)")
         self.assertEqual(res["results"][0]["delay_ms"], 142)
@@ -1559,14 +1566,14 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         # 2. Group delay probe returns fastest node and populates _GROUP_BEST
         fake_bin = mock.MagicMock()
         fake_bin.is_file.return_value = True
-        with mock.patch.object(gateway_mgr, "load_gateway_profile", return_value=prof), \
-             mock.patch.object(gateway_mgr.metrics_logs_mgr, "read_proxy_status", return_value={"running": False, "active_engine": "none"}), \
-             mock.patch.object(gateway_mgr, "resolve_engine_bin", return_value=fake_bin), \
-             mock.patch.object(gateway_mgr, "_probe_via_ephemeral_singbox", return_value=({"HK-01": 180, "JP-01": 95}, "")):
-            res = gateway_mgr.test_nodes_delay(prof["nodes"][:2], mode="http", group_tag="auto")
+        with mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof), \
+             mock.patch.object(gw_telemetry.metrics_logs_mgr, "read_proxy_status", return_value={"running": False, "active_engine": "none"}), \
+             mock.patch.object(gw_binaries, "resolve_engine_bin", return_value=fake_bin), \
+             mock.patch.object(gw_telemetry, "_probe_via_ephemeral_singbox", return_value=({"HK-01": 180, "JP-01": 95}, "")):
+            res = gw_telemetry.test_nodes_delay(prof["nodes"][:2], mode="http", group_tag="auto")
         self.assertEqual(res["best_node"], "JP-01")
         self.assertEqual(res["best_delay_ms"], 95)
-        self.assertEqual(gateway_mgr._GROUP_BEST["auto"]["node"], "JP-01")
+        self.assertEqual(gw_telemetry._GROUP_BEST["auto"]["node"], "JP-01")
 
         # 3. Verify appliance-web.service OOM protection & streaming binary extractor
         unit = (REPO_ROOT / "config/includes.chroot/etc/systemd/system/appliance-web.service").read_text(encoding="utf-8")
@@ -1578,7 +1585,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             src = Path(td) / "bin.elf"
             dst = Path(td) / "out.elf"
             src.write_bytes(b"\x7fELF" + b"\x00" * 128)
-            sz = gateway_mgr._extract_engine_binary_to_file("mirage-rs", "mirage-rs", src, dst)
+            sz = gw_binaries._extract_engine_binary_to_file("mirage-rs", "mirage-rs", src, dst)
             self.assertEqual(sz, 132)
             self.assertEqual(dst.read_bytes()[:4], b"\x7fELF")
 
@@ -1707,13 +1714,13 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             sb_path = Path(td) / "profile.json"
             mr_path = Path(td) / "mirage-rs" / "profile.json"
-            with mock.patch.object(gateway_mgr, "PROFILE_CONF", sb_path), \
-                 mock.patch.object(gateway_mgr, "MIRAGE_PROFILE_CONF", mr_path):
-                sb_p = gateway_mgr.load_gateway_profile("sing-box")
+            with mock.patch.object(gw_profile, "PROFILE_CONF", sb_path), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mr_path):
+                sb_p = gw_profile.load_gateway_profile("sing-box")
                 sb_p["nodes"] = [{"type": "anytls", "tag": "sb-node-1", "server": "1.2.3.4", "server_port": 443, "password": "p"}]
-                gateway_mgr.save_gateway_profile(sb_p, engine="sing-box")
+                gw_profile.save_gateway_profile(sb_p, engine="sing-box")
 
-                mr_p = gateway_mgr.load_gateway_profile("mirage-rs")
+                mr_p = gw_profile.load_gateway_profile("mirage-rs")
                 self.assertEqual(mr_p["engine"], "mirage-rs")
                 self.assertEqual(mr_p["nodes"], [])
                 self.assertTrue(mr_p["dns"]["fakeip_enabled"])
@@ -1728,14 +1735,14 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                     "warnings": [],
                 }
                 with mock.patch.object(singbox_codec, "fetch_and_parse_subscription", return_value=fake_fetch):
-                    res = gateway_mgr.sync_subscription(name="MyMirage", url="https://example.com/mirage-sub", engine="mirage-rs")
+                    res = gw_subs.sync_subscription(name="MyMirage", url="https://example.com/mirage-sub", engine="mirage-rs")
                 self.assertEqual(res["added_count"], 1)
                 self.assertTrue(any("Skipped 1 non-Mirage" in w for w in res["warnings"]))
                 self.assertTrue(mr_path.is_file())
 
                 # Verify zero cross-contamination between sing-box & mirage-rs profiles
-                reloaded_sb = gateway_mgr.load_gateway_profile("sing-box")
-                reloaded_mr = gateway_mgr.load_gateway_profile("mirage-rs")
+                reloaded_sb = gw_profile.load_gateway_profile("sing-box")
+                reloaded_mr = gw_profile.load_gateway_profile("mirage-rs")
                 self.assertEqual([n["tag"] for n in reloaded_sb["nodes"]], ["sb-node-1"])
                 self.assertEqual(reloaded_sb["subscriptions"], [])
                 self.assertEqual([n["tag"] for n in reloaded_mr["nodes"]], ["Mirage-HK"])
@@ -1770,13 +1777,13 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertTrue(any("SIP022" in w for w in mr_w2))
 
         # 2. Isolated nftables guard table rendering
-        nft_txt = gateway_mgr.render_ss_guard_nft(ss_cfg)
+        nft_txt = gw_ssshare.render_ss_guard_nft(ss_cfg)
         self.assertIn("table inet appliance_ss_guard", nft_txt)
         self.assertIn("1.2.3.4, 198.51.100.0/24", nft_txt)
         self.assertIn("2001:db8::1", nft_txt)
         self.assertIn("th dport 8388 counter name blocked_pkts drop", nft_txt)
-        self.assertEqual(gateway_mgr.render_ss_guard_nft(dict(ss_cfg, enabled=False)), "")
-        self.assertEqual(gateway_mgr.render_ss_guard_nft(dict(ss_cfg, blacklist=[])), "")
+        self.assertEqual(gw_ssshare.render_ss_guard_nft(dict(ss_cfg, enabled=False)), "")
+        self.assertEqual(gw_ssshare.render_ss_guard_nft(dict(ss_cfg, blacklist=[])), "")
 
         # 3. `ss -tin` TCP stack fingerprint parser & passive clue
         sample_ss = (
@@ -1784,37 +1791,37 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             "0 0 172.16.0.148:8388 172.16.0.120:50540\n"
             "\t cubic wscale:7,6 rto:204 rtt:3.5/1.2 mss:1448 pmtu:1500 bytes_sent:4096 bytes_received:1024 minrtt:0.5\n"
         )
-        fps = gateway_mgr._parse_ss_tin_output(sample_ss)
+        fps = gw_ssshare._parse_ss_tin_output(sample_ss)
         self.assertIn("172.16.0.120", fps)
         self.assertEqual(fps["172.16.0.120"]["mss"], 1448)
         self.assertEqual(fps["172.16.0.120"]["wscale"], "7,6")
         self.assertEqual(fps["172.16.0.120"]["rtt_ms"], 3.5)
-        self.assertIn("Apple", gateway_mgr._infer_passive_client_clue(fps["172.16.0.120"], ["gateway.icloud.com"]))
+        self.assertIn("Apple", gw_ssshare._infer_passive_client_clue(fps["172.16.0.120"], ["gateway.icloud.com"]))
 
         # 4. Port collision & SIP022 key validation + ban/unban persistence
         with tempfile.TemporaryDirectory() as td:
             ss_path = Path(td) / "ss-share.json"
-            with mock.patch.object(gateway_mgr, "SS_SHARE_CONF", ss_path), \
-                 mock.patch.object(gateway_mgr, "sync_ss_blacklist_nft", return_value={"ok": True}), \
-                 mock.patch.object(gateway_mgr.metrics_logs_mgr, "read_proxy_status", return_value={"running": False, "active_engine": "none"}):
+            with mock.patch.object(gw_ssshare, "SS_SHARE_CONF", ss_path), \
+                 mock.patch.object(gw_ssshare, "sync_ss_blacklist_nft", return_value={"ok": True}), \
+                 mock.patch.object(gw_ssshare.metrics_logs_mgr, "read_proxy_status", return_value={"running": False, "active_engine": "none"}):
                 with self.assertRaises(ValueError):
-                    gateway_mgr.update_ss_share_config({"enabled": True, "port": 8080, "method": "aes-128-gcm", "password": "abc"})
+                    gw_ssshare.update_ss_share_config({"enabled": True, "port": 8080, "method": "aes-128-gcm", "password": "abc"})
                 with self.assertRaises(ValueError):
-                    gateway_mgr.update_ss_share_config({"enabled": True, "port": 8388, "method": "2022-blake3-aes-128-gcm", "password": "not-base64-16bytes"})
-                ov = gateway_mgr.update_ss_share_config({"enabled": True, "port": 8388, "method": "aes-128-gcm", "password": "strong-password"})
+                    gw_ssshare.update_ss_share_config({"enabled": True, "port": 8388, "method": "2022-blake3-aes-128-gcm", "password": "not-base64-16bytes"})
+                ov = gw_ssshare.update_ss_share_config({"enabled": True, "port": 8388, "method": "aes-128-gcm", "password": "strong-password"})
                 self.assertTrue(ov["config"]["enabled"])
-                ov_ban = gateway_mgr.ban_ss_share_client("192.0.2.55", "test-ban")
+                ov_ban = gw_ssshare.ban_ss_share_client("192.0.2.55", "test-ban")
                 self.assertEqual([b["ip"] for b in ov_ban["config"]["blacklist"]], ["192.0.2.55"])
-                ov_unban = gateway_mgr.unban_ss_share_client("192.0.2.55")
+                ov_unban = gw_ssshare.unban_ss_share_client("192.0.2.55")
                 self.assertEqual(ov_unban["config"]["blacklist"], [])
 
         # 5. Direct public IP extractor rejects private/FakeIP & share URI prefers custom domain over public IP
-        self.assertEqual(gateway_mgr._extract_public_ipv4("Current IP Address: 117.85.40.67"), "117.85.40.67")
-        self.assertEqual(gateway_mgr._extract_public_ipv4("198.18.0.5"), "")
-        self.assertEqual(gateway_mgr._extract_public_ipv4("192.168.1.1"), "")
-        uri_ip = gateway_mgr._build_ss_share_uri(dict(ss_cfg, public_host=""), public_ip="117.85.40.67")
+        self.assertEqual(gw_ssshare._extract_public_ipv4("Current IP Address: 117.85.40.67"), "117.85.40.67")
+        self.assertEqual(gw_ssshare._extract_public_ipv4("198.18.0.5"), "")
+        self.assertEqual(gw_ssshare._extract_public_ipv4("192.168.1.1"), "")
+        uri_ip = gw_ssshare._build_ss_share_uri(dict(ss_cfg, public_host=""), public_ip="117.85.40.67")
         self.assertIn("@117.85.40.67:8388#", uri_ip)
-        uri_dom = gateway_mgr._build_ss_share_uri(dict(ss_cfg, public_host="home.example.com"), public_ip="117.85.40.67")
+        uri_dom = gw_ssshare._build_ss_share_uri(dict(ss_cfg, public_host="home.example.com"), public_ip="117.85.40.67")
         self.assertIn("@home.example.com:8388#", uri_dom)
 
     def test_bird_online_bgp_complement_generator(self):
@@ -1822,7 +1829,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         import subprocess
         # 1. Exact O(N log N) CIDR complement excludes CN + reserved + extra direct, and optionally includes FakeIP
         cn_sample = ["114.114.0.0/16", "223.5.5.0/24"]
-        res_with_fk = gateway_mgr.compute_non_china_cidrs(
+        res_with_fk = gw_bird.compute_non_china_cidrs(
             cn_sample, include_fakeip_cidr="198.18.0.0/15", extra_exclude_cidrs=["1.2.3.0/24"]
         )
         nets_fk = [ipaddress.IPv4Network(c) for c in res_with_fk]
@@ -1833,13 +1840,13 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertFalse(any(ipaddress.IPv4Address("10.0.0.1") in n for n in nets_fk))
         self.assertFalse(any(ipaddress.IPv4Address("1.2.3.4") in n for n in nets_fk))
 
-        res_no_fk = gateway_mgr.compute_non_china_cidrs(cn_sample, include_fakeip_cidr="")
+        res_no_fk = gw_bird.compute_non_china_cidrs(cn_sample, include_fakeip_cidr="")
         nets_no_fk = [ipaddress.IPv4Network(c) for c in res_no_fk]
         self.assertFalse(any(ipaddress.IPv4Address("198.18.0.5") in n for n in nets_no_fk))
 
         # 2. Every generated BIRD route line uses `route <cidr> via <gateway_ip>;` and passes ROUTE_LINE_RE
         for c in res_with_fk[:20]:
-            self.assertRegex(f"route {c} via 172.16.0.148;", gateway_mgr.ROUTE_LINE_RE)
+            self.assertRegex(f"route {c} via 172.16.0.148;", gw_bird.ROUTE_LINE_RE)
 
         # 3. End-to-end generate_and_apply_bird_routes writes `route <cidr> via <gw>;` & validates next_hop
         fake_cn_body = "\n".join(f"114.{i // 256}.{i % 256}.0/24" for i in range(600)).encode("utf-8")
@@ -1857,16 +1864,16 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             cfg_p = Path(td) / "bird-routes.json"
             last_p = Path(td) / "bird-routes-last.json"
             dropin_p = Path(td) / "run-systemd" / "appliance-bird-routes.timer.d" / "override.conf"
-            with mock.patch.object(gateway_mgr, "NCHNROUTES_CONF", nchn), \
-                 mock.patch.object(gateway_mgr, "BIRD_CONF", Path(td) / "bird.conf"), \
-                 mock.patch.object(gateway_mgr, "BIRD_ROUTES_CONF", cfg_p), \
-                 mock.patch.object(gateway_mgr, "BIRD_ROUTES_LAST_FILE", last_p), \
-                 mock.patch.object(gateway_mgr, "BIRD_TIMER_DROPIN", dropin_p), \
-                 mock.patch.object(gateway_mgr, "_detect_primary_lan_ip", return_value="172.16.0.148"), \
+            with mock.patch.object(gw_bird, "NCHNROUTES_CONF", nchn), \
+                 mock.patch.object(gw_bird, "BIRD_CONF", Path(td) / "bird.conf"), \
+                 mock.patch.object(gw_bird, "BIRD_ROUTES_CONF", cfg_p), \
+                 mock.patch.object(gw_bird, "BIRD_ROUTES_LAST_FILE", last_p), \
+                 mock.patch.object(gw_bird, "BIRD_TIMER_DROPIN", dropin_p), \
+                 mock.patch.object(gw_ssshare, "_detect_primary_lan_ip", return_value="172.16.0.148"), \
                  mock.patch("urllib.request.urlopen", return_value=_FakeResp()):
                 with self.assertRaises(ValueError):
-                    gateway_mgr.generate_and_apply_bird_routes(next_hop="127.0.0.1")
-                res = gateway_mgr.generate_and_apply_bird_routes(include_fakeip=False)
+                    gw_bird.generate_and_apply_bird_routes(next_hop="127.0.0.1")
+                res = gw_bird.generate_and_apply_bird_routes(include_fakeip=False)
                 self.assertTrue(res["ok"])
                 self.assertEqual(res["next_hop"], "172.16.0.148")
                 written = nchn.read_text(encoding="utf-8")
@@ -1874,17 +1881,17 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 self.assertGreaterEqual(len(route_lines), 100)
                 self.assertTrue(all(ln.endswith(" via 172.16.0.148;") for ln in route_lines))
                 self.assertNotIn("unreachable;", written)
-                self.assertEqual(gateway_mgr._detect_bird_next_hop(), "172.16.0.148")
+                self.assertEqual(gw_bird._detect_bird_next_hop(), "172.16.0.148")
                 self.assertTrue(cfg_p.is_file())
                 self.assertTrue(last_p.is_file())
 
                 # 4. Scheduled RAM-only systemd timer drop-in & validation
-                with mock.patch.object(gateway_mgr, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                with mock.patch.object(gw_common, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
                     with self.assertRaises(ValueError):
-                        gateway_mgr.save_and_apply_bird_schedule(
+                        gw_bird.save_and_apply_bird_schedule(
                             {"schedule_enabled": True, "schedule_preset": "custom", "on_calendar": "bad\nExecStart=evil"}
                         )
-                    s_on = gateway_mgr.save_and_apply_bird_schedule(
+                    s_on = gw_bird.save_and_apply_bird_schedule(
                         {
                             "schedule_enabled": True,
                             "schedule_preset": "weekly",
@@ -1901,7 +1908,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                     self.assertIn("OnCalendar=Wed *-*-* 03:30:00", dtxt)
                     self.assertIn("Persistent=false", dtxt)
 
-                    s_mon = gateway_mgr.save_and_apply_bird_schedule(
+                    s_mon = gw_bird.save_and_apply_bird_schedule(
                         {
                             "schedule_enabled": True,
                             "schedule_preset": "monthly",
@@ -1912,18 +1919,18 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                     )
                     self.assertEqual(s_mon["route_config"]["on_calendar"], "*-*-15 05:15:00")
                     with self.assertRaises(ValueError):
-                        gateway_mgr.save_and_apply_bird_schedule({"schedule_dom": 31})
+                        gw_bird.save_and_apply_bird_schedule({"schedule_dom": 31})
 
                     # Timer run must not mutate Tier 1 bird-routes.json
                     cfg_before = cfg_p.read_text(encoding="utf-8")
-                    sync_res = gateway_mgr.run_scheduled_bird_route_sync()
+                    sync_res = gw_bird.run_scheduled_bird_route_sync()
                     self.assertTrue(sync_res["ok"])
                     self.assertEqual(cfg_p.read_text(encoding="utf-8"), cfg_before)
                     last_data = json.loads(last_p.read_text(encoding="utf-8"))
                     self.assertEqual(last_data["trigger"], "timer")
 
                     # Disabling removes RAM drop-in
-                    s_off = gateway_mgr.save_and_apply_bird_schedule({"schedule_enabled": False})
+                    s_off = gw_bird.save_and_apply_bird_schedule({"schedule_enabled": False})
                     self.assertTrue(s_off["ok"])
                     self.assertFalse(dropin_p.is_file())
 
@@ -1967,20 +1974,20 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             mr_prof = Path(td) / "mr-profile.json"
             sub_dropin = Path(td) / "run-systemd" / "appliance-sub-sync.timer.d" / "override.conf"
             fake_sub = {"format": "uri", "outbounds": [{"type": "shadowsocks", "tag": "HK-1", "server": "1.2.3.4", "server_port": 443, "method": "aes-128-gcm", "password": "pw"}], "warnings": []}
-            with mock.patch.object(gateway_mgr, "PROFILE_CONF", sb_prof), \
-                 mock.patch.object(gateway_mgr, "MIRAGE_PROFILE_CONF", mr_prof), \
-                 mock.patch.object(gateway_mgr, "SUB_SYNC_TIMER_DROPIN", sub_dropin), \
-                 mock.patch.object(gateway_mgr.singbox_codec, "fetch_and_parse_subscription", return_value=fake_sub), \
-                 mock.patch.object(gateway_mgr, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
-                r1 = gateway_mgr.sync_subscription(name="Main", url="https://example.com/sub", engine="sing-box", update_schedule="weekly")
+            with mock.patch.object(gw_profile, "PROFILE_CONF", sb_prof), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mr_prof), \
+                 mock.patch.object(gw_subs, "SUB_SYNC_TIMER_DROPIN", sub_dropin), \
+                 mock.patch.object(gw_subs.singbox_codec, "fetch_and_parse_subscription", return_value=fake_sub), \
+                 mock.patch.object(gw_common, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                r1 = gw_subs.sync_subscription(name="Main", url="https://example.com/sub", engine="sing-box", update_schedule="weekly")
                 self.assertEqual(r1["subscription"]["update_schedule"], "weekly")
                 self.assertTrue(sub_dropin.is_file())
                 self.assertIn("Persistent=false", sub_dropin.read_text(encoding="utf-8"))
                 # Re-syncing without passing update_schedule preserves "weekly"
-                r2 = gateway_mgr.sync_subscription(sub_id=r1["subscription"]["id"], engine="sing-box")
+                r2 = gw_subs.sync_subscription(sub_id=r1["subscription"]["id"], engine="sing-box")
                 self.assertEqual(r2["subscription"]["update_schedule"], "weekly")
                 # Deleting subscription cleans up RAM timer drop-in
-                gateway_mgr.delete_subscription(r1["subscription"]["id"], engine="sing-box")
+                gw_subs.delete_subscription(r1["subscription"]["id"], engine="sing-box")
                 self.assertFalse(sub_dropin.is_file())
 
     def test_round1_security_and_regression_fixes(self):
@@ -2114,20 +2121,20 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertEqual(obs["HK"]["detour"], "HK-stls")
         self.assertEqual(obs["HK-2"]["detour"], "HK-stls-2")
 
-        # 4. gateway_mgr: SS share mirage-rs no double-count, sync_subscription post-fetch re-read, switch_proxy_engine recompile
+        # 4. gw_* gateway modules: SS share mirage-rs no double-count, sync_subscription post-fetch re-read, switch_proxy_engine recompile
         with tempfile.TemporaryDirectory() as td:
             ss_path = Path(td) / "ss-share.json"
             mr_path = Path(td) / "mirage-rs" / "profile.json"
             ss_path.write_text(json.dumps({"enabled": True, "port": 8388, "method": "aes-128-gcm", "password": "pw"}), encoding="utf-8")
             fake_ss_tin = "Recv-Q Send-Q Local Peer\n0 0 10.0.0.1:8388 203.0.113.5:50000\n\t cubic wscale:7,6 mss:1448 bytes_sent:100 bytes_received:50\n"
             fake_mr_conns = {"connections": [{"inbound": "ss-share-in", "source": "203.0.113.5:50000", "upload": 300, "download": 700, "host": "example.com"}]}
-            with mock.patch.object(gateway_mgr, "SS_SHARE_CONF", ss_path), \
-                 mock.patch.object(gateway_mgr, "MIRAGE_PROFILE_CONF", mr_path), \
-                 mock.patch.object(gateway_mgr.metrics_logs_mgr, "read_proxy_status", return_value={"running": True, "active_engine": "mirage-rs"}), \
-                 mock.patch.object(gateway_mgr, "detect_direct_public_ip", return_value={"ip": "203.0.113.1", "source": "mock"}), \
-                 mock.patch.object(gateway_mgr, "_run", return_value=subprocess.CompletedProcess([], 0, fake_ss_tin, "")), \
-                 mock.patch.object(gateway_mgr, "_http_json", return_value=fake_mr_conns):
-                ov = gateway_mgr.get_ss_share_overview()
+            with mock.patch.object(gw_ssshare, "SS_SHARE_CONF", ss_path), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mr_path), \
+                 mock.patch.object(gw_ssshare.metrics_logs_mgr, "read_proxy_status", return_value={"running": True, "active_engine": "mirage-rs"}), \
+                 mock.patch.object(gw_ssshare, "detect_direct_public_ip", return_value={"ip": "203.0.113.1", "source": "mock"}), \
+                 mock.patch.object(gw_common, "_run", return_value=subprocess.CompletedProcess([], 0, fake_ss_tin, "")), \
+                 mock.patch.object(gw_telemetry, "_http_json", return_value=fake_mr_conns):
+                ov = gw_ssshare.get_ss_share_overview()
             cli = next(c for c in ov["clients"] if c["ip"] == "203.0.113.5")
             self.assertEqual(cli["active_conns"], 1)
             self.assertEqual(cli["upload"], 300)
@@ -2149,22 +2156,22 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 sb_prof.write_text(json.dumps(cur), encoding="utf-8")
                 return {"format": "uri", "outbounds": [{"type": "shadowsocks", "tag": "Sub-Node", "server": "1.2.3.4", "server_port": 443, "method": "aes-128-gcm", "password": "pw"}], "warnings": []}
 
-            with mock.patch.object(gateway_mgr, "PROFILE_CONF", sb_prof), \
-                 mock.patch.object(gateway_mgr, "MIRAGE_PROFILE_CONF", mr_prof), \
-                 mock.patch.object(gateway_mgr, "SINGBOX_CONF", sb_conf), \
-                 mock.patch.object(gateway_mgr, "SUB_SYNC_TIMER_DROPIN", sub_drop), \
-                 mock.patch.object(gateway_mgr.singbox_codec, "fetch_and_parse_subscription", side_effect=_fetch_and_mutate_concurrent), \
-                 mock.patch.object(gateway_mgr, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
-                r_sub = gateway_mgr.sync_subscription(name="S1", url="https://example.com/s", engine="sing-box", reconcile_timer=False)
+            with mock.patch.object(gw_profile, "PROFILE_CONF", sb_prof), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mr_prof), \
+                 mock.patch.object(gw_proxy, "SINGBOX_CONF", sb_conf), \
+                 mock.patch.object(gw_subs, "SUB_SYNC_TIMER_DROPIN", sub_drop), \
+                 mock.patch.object(gw_subs.singbox_codec, "fetch_and_parse_subscription", side_effect=_fetch_and_mutate_concurrent), \
+                 mock.patch.object(gw_common, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+                r_sub = gw_subs.sync_subscription(name="S1", url="https://example.com/s", engine="sing-box", reconcile_timer=False)
                 tags_after = {n["tag"] for n in r_sub["profile"]["nodes"]}
                 self.assertEqual(tags_after, {"Manual-Node", "Concurrent-Edit", "Sub-Node"})
 
                 # switch_proxy_engine("sing-box-ebpf") recompiles SINGBOX_CONF with listen="0.0.0.0"
-                with mock.patch.object(gateway_mgr, "check_proxy_config", return_value={"ok": True}), \
-                     mock.patch.object(gateway_mgr, "sync_ss_blacklist_nft", return_value={"ok": True}), \
+                with mock.patch.object(gw_proxy, "check_proxy_config", return_value={"ok": True}), \
+                     mock.patch.object(gw_ssshare, "sync_ss_blacklist_nft", return_value={"ok": True}), \
                      mock.patch.object(persistence_mgr, "APP_CONF_DIR", Path(td)), \
                      mock.patch.object(persistence_mgr, "AUTOSTART_JSON", Path(td) / "autostart.json"):
-                    gateway_mgr.switch_proxy_engine("sing-box-ebpf")
+                    gw_proxy.switch_proxy_engine("sing-box-ebpf")
                 compiled_doc = json.loads(sb_conf.read_text(encoding="utf-8"))
                 tp_in = next(i for i in compiled_doc["inbounds"] if i["type"] == "tproxy")
                 self.assertEqual(tp_in["listen"], "0.0.0.0")
@@ -2286,6 +2293,165 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                     h4.close_connection = True
                     h4.do_PUT()
                 self.assertIn("400", h4.wfile.getvalue().decode("utf-8", errors="ignore").splitlines()[0])
+
+    def test_remote_backup_rsync_provider(self):
+        import subprocess as _sp
+        import remote_backup_mgr as rbm
+
+        # 1. Provider registration & default config keys
+        self.assertIn("rsync", rbm.VALID_PROVIDERS)
+        d = rbm._default_config()
+        for k in ("rsync_target", "rsync_ssh_port", "rsync_ssh_key", "rsync_compress"):
+            self.assertIn(k, d)
+        self.assertEqual(d["rsync_ssh_port"], 22)
+        self.assertTrue(d["rsync_compress"])
+
+        # 2. Target validation: accept legit forms, reject injection attempts
+        ok_targets = [
+            "rsync://backup.lan/kvm/",
+            "rsync://backup.lan:873/kvm",
+            "alice@nas.example.com::kvm/",
+            "alice@nas.example.com:/volume1/backup/kvm/",
+            "root@10.0.0.5:/backups",
+        ]
+        for t in ok_targets:
+            self.assertEqual(rbm._validate_rsync_target(t), t)
+        bad_targets = [
+            "-eevil/host:/x",
+            "user@host:/path; rm -rf /",
+            "user@host:/path`id`",
+            "user@host:/path$(id)",
+            "user@host:/path|tee",
+            "user@host:/pa th",
+            "ftp://host/path",
+            "rs://host/mod",
+            "user@host::mod name",
+            "",
+        ]
+        for t in bad_targets:
+            with self.assertRaises(ValueError, msg=t):
+                rbm._validate_rsync_target(t)
+
+        # 3. ssh -e builder: TOFU + BatchMode, port & key; key path validation
+        cfg = dict(d)
+        cfg.update({"provider": "rsync", "rsync_target": "alice@nas::kvm/", "rsync_ssh_port": 2222,
+                    "rsync_ssh_key": "/root/.ssh/id_ed25519", "rsync_compress": True})
+        args = rbm._rsync_ssh_e_args(cfg)
+        self.assertEqual(args[0], "-e")
+        e = args[1]
+        self.assertIn("BatchMode=yes", e)
+        self.assertIn("StrictHostKeyChecking=accept-new", e)
+        self.assertIn("-p 2222", e)
+        self.assertIn("-i /root/.ssh/id_ed25519", e)
+        with self.assertRaises(ValueError):
+            rbm._rsync_ssh_e_args(dict(cfg, rsync_ssh_key="/root/.ssh/key; touch /tmp/pwned"))
+
+        # 4. argv assembly: daemon targets get no ssh/compression flags
+        cmd_d = rbm._rsync_cmd(dict(cfg, rsync_target="rsync://backup.lan/kvm/"), ["--list-only"])
+        self.assertEqual(cmd_d[0], "rsync")
+        self.assertIn("--list-only", cmd_d)
+        self.assertNotIn("-e", cmd_d)
+        self.assertNotIn("-z", cmd_d)
+        cmd_s = rbm._rsync_cmd(cfg, ["--list-only"])
+        self.assertIn("-z", cmd_s)
+        self.assertIn("-e", cmd_s)
+        cmd_nz = rbm._rsync_cmd(dict(cfg, rsync_compress=False), ["--list-only"])
+        self.assertNotIn("-z", cmd_nz)
+
+        # 5. list parsing
+        out = ("-rw-r--r-- root root 12345 2026/12/11 08:00:00 state-host-20260101.tar.gz\n"
+               "drwxr-xr-x root root 4096 2026/12/10 08:00:00 olddir/\n"
+               "-rw-r--r-- root root 999 2026/12/09 08:00:00 notes.txt\n")
+        items = rbm._parse_rsync_list(out)
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["name"], "state-host-20260101.tar.gz")
+        self.assertEqual(items[0]["size"], 12345)
+        self.assertEqual(items[0]["last_modified"], "2026/12/11 08:00:00")
+
+        # 6. test_remote_backup: daemon success, missing-dir tolerated, hard failure raises
+        calls = []
+        def fake_run_ok(cmd, timeout=15):
+            calls.append(cmd)
+            return _sp.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(rbm, "_run_rsync", side_effect=fake_run_ok):
+            res = rbm.test_remote_backup({"provider": "rsync", "rsync_target": "rsync://backup.lan/kvm"})
+            self.assertTrue(res["ok"])
+            self.assertIn("--list-only", calls[-1])
+            self.assertNotIn("-e", calls[-1])
+            self.assertTrue(calls[-1][-1].endswith("/kvm/"))
+
+        def fake_run_nodir(cmd, timeout=15):
+            return _sp.CompletedProcess(cmd, 1, "", "rsync: change_dir \"/kvm\" failed: No such file or directory (2)\n")
+        with mock.patch.object(rbm, "_run_rsync", side_effect=fake_run_nodir):
+            res = rbm.test_remote_backup({"provider": "rsync", "rsync_target": "rsync://backup.lan/kvm"})
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["status"], 404)
+
+        def fake_run_fail(cmd, timeout=15):
+            return _sp.CompletedProcess(cmd, 10, "", "rsync: connection unexpectedly closed\n")
+        with mock.patch.object(rbm, "_run_rsync", side_effect=fake_run_fail):
+            with self.assertRaises(RuntimeError):
+                rbm.test_remote_backup({"provider": "rsync", "rsync_target": "rsync://backup.lan/kvm"})
+
+        # 7. list_remote_backups parses saved config + mock output
+        listing_out = "-rw-r--r-- root root 123 2026/12/11 08:00:00 state-host-20260101.tar.gz\n"
+        def fake_list_run(cmd, timeout=15):
+            self.assertIn("--list-only", cmd)
+            return _sp.CompletedProcess(cmd, 0, listing_out, "")
+        with tempfile.TemporaryDirectory() as td:
+            rb_conf = Path(td) / "remote-backup.json"
+            rb_conf.write_text(json.dumps({"enabled": True, "provider": "rsync", "rsync_target": "rsync://backup.lan/kvm/", "rsync_compress": False}), encoding="utf-8")
+            with mock.patch.object(rbm, "REMOTE_BACKUP_CONF", rb_conf), \
+                 mock.patch.object(rbm, "_run_rsync", side_effect=fake_list_run):
+                listing = rbm.list_remote_backups()
+                self.assertEqual(len(listing["items"]), 1)
+                self.assertEqual(listing["items"][0]["name"], "state-host-20260101.tar.gz")
+
+        # 8. push_remote_backup: tmpfs staging, --mkpath, sidecar, cleanup
+        with tempfile.TemporaryDirectory() as td:
+            rb_conf = Path(td) / "remote-backup.json"
+            rb_conf.write_text(json.dumps({"enabled": True, "provider": "rsync", "rsync_target": "alice@nas::kvm/backups", "rsync_compress": True}), encoding="utf-8")
+            rb_last = Path(td) / "remote-backup-last.json"
+            work = Path(td) / "rsync-work"
+            push_calls = []
+            def fake_push_run(cmd, timeout=15):
+                push_calls.append(cmd)
+                return _sp.CompletedProcess(cmd, 0, "", "")
+            with mock.patch.object(rbm, "REMOTE_BACKUP_CONF", rb_conf), \
+                 mock.patch.object(rbm, "REMOTE_BACKUP_LAST_FILE", rb_last), \
+                 mock.patch.object(rbm, "RSYNC_WORK_DIR", work), \
+                 mock.patch.object(rbm, "_run_rsync", side_effect=fake_push_run), \
+                 mock.patch.object(persistence_mgr, "sync_credentials_shadow", return_value=None), \
+                 mock.patch.object(persistence_mgr, "build_tar_bytes", return_value=(b"\x1f\x8bFAKE_TAR", "deadbeef" * 8, ["etc/hostname"])):
+                res = rbm.push_remote_backup("manual")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["provider"], "rsync")
+                self.assertTrue(res["remote_ref"].endswith(res["filename"]))
+                self.assertTrue(res["remote_ref"].startswith("alice@nas::kvm/backups/"))
+                self.assertGreaterEqual(len(push_calls), 2)
+                self.assertIn("--mkpath", push_calls[0])
+                self.assertEqual(push_calls[0][0], "rsync")
+                self.assertIn("-e", push_calls[0])
+                # tmp staging files cleaned up
+                self.assertFalse(work.exists() and any(work.iterdir()))
+
+        # 9. Pruning skipped for rsync (no remote delete API)
+        cfg_r = dict(d, provider="rsync", filename_mode="timestamped", keep_count=3)
+        self.assertEqual(rbm._prune_old_backups(cfg_r), 0)
+
+        # 10. rsync packaged + UI wiring + i18n keys
+        share = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+        pkg = (REPO_ROOT / "config/package-lists/kvm-host.list.chroot").read_text(encoding="utf-8")
+        self.assertIn("rsync", pkg.split())
+        idx = (share / "index.html").read_text(encoding="utf-8")
+        self.assertIn('value="rsync"', idx)
+        self.assertIn('id="rbPaneRsync"', idx)
+        js = (share / "app.js").read_text(encoding="utf-8")
+        self.assertIn("rsync_target:", js)
+        self.assertIn("rbPaneRsync", js)
+        i18n = (share / "i18n.js").read_text(encoding="utf-8")
+        for k in ("rb_prov_rsync", "rb_rsync_target", "rb_rsync_ssh_port", "rb_rsync_ssh_key", "rb_rsync_compress", "rb_rsync_note"):
+            self.assertEqual(i18n.count(k + ":"), 2, f"i18n key {k} must exist in en+zh")
 
     def test_china_apt_mirrors_and_remote_backup(self):
         import datetime as _dt
@@ -2689,7 +2855,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         import hashlib
 
         # 1. RouterOS v7 .rsc generator: lan-direct vs transit-symmetric
-        r_lan = gateway_mgr.generate_routeros_bgp_script(
+        r_lan = gw_bird.generate_routeros_bgp_script(
             mode="lan-direct",
             lan_ip="172.16.0.148",
             transit_ros_cidr="10.254.0.1/30",
@@ -2704,7 +2870,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertIn("remote.address=10.254.0.2", r_lan["script"])
         self.assertIn("fasttrack-connection", r_lan["script"])
 
-        r_tr = gateway_mgr.generate_routeros_bgp_script(
+        r_tr = gw_bird.generate_routeros_bgp_script(
             mode="transit-symmetric",
             lan_ip="172.16.0.148",
             transit_ros_cidr="10.254.0.1/30",
@@ -2732,13 +2898,13 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                     return self._b
 
             with mock.patch("urllib.request.urlopen", return_value=_FakeResp(f"{good_sha}  sing-box-1.14.4-linux-amd64.tar.gz\n")):
-                got = gateway_mgr._verify_upstream_sha256(fp, fp.name, "https://example.invalid/checksums.txt")
+                got = gw_binaries._verify_upstream_sha256(fp, fp.name, "https://example.invalid/checksums.txt")
             self.assertEqual(got, good_sha)
 
             bad_sha = "0" * 64
             with mock.patch("urllib.request.urlopen", return_value=_FakeResp(f"{bad_sha}  sing-box-1.14.4-linux-amd64.tar.gz\n")):
                 with self.assertRaises(ValueError):
-                    gateway_mgr._verify_upstream_sha256(fp, fp.name, "https://example.invalid/checksums.txt")
+                    gw_binaries._verify_upstream_sha256(fp, fp.name, "https://example.invalid/checksums.txt")
 
         # 3. Build-time eBPF + build-info.json hook and staged source present
         hook = REPO_ROOT / "config/hooks/live/0190-ebpf-buildinfo.hook.chroot"
@@ -3641,6 +3807,120 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
         self.assertIn('SHA_VERIFIED="false"', s)
         self.assertIn('SHA_VERIFIED="true"', s)
         self.assertIn('if ! command -v sha256sum', s)
+
+    # ---- WireGuard legacy .conf import parser (pure JS fn, exercised via node) ----
+    def test_wg_conf_parser_imports_legacy_keys(self):
+        import re
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        src = (self.WEB_SHARE / "app.js").read_text()
+        m = re.search(r"// \[WG-CONFPARSER-START\][^\n]*\n(.*?)// \[WG-CONFPARSER-END\]", src, re.S)
+        self.assertIsNotNone(m, "WG-CONFPARSER markers missing in app.js")
+        sample = (
+            "# legacy wg0.conf\n"
+            "[Interface]\n"
+            "Address = 10.10.0.2/24, fd42:42::2/64\n"
+            "ListenPort = 51820\n"
+            "PrivateKey = YMc6E9ZKCkgJ9HTOI5n+1SRNk6SdOYmf7BOnoAYWl34=\n"
+            "MTU = 1420\n"
+            "DNS = 1.1.1.1\n"
+            "FwMark = 0xca6c\n"
+            "Table = off\n"
+            "PostUp = iptables -A FORWARD -i %i -j ACCEPT\n"
+            "\n"
+            "[Peer]\n"
+            "PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SU7t2ExH8GE2fFowEmGQ=\n"
+            "PresharedKey = gBrkbY1xW1j7T5UFkPl8k0nI+R0h1IemY2tj4dBN+1Q=\n"
+            "AllowedIPs = 10.10.0.0/24, 0.0.0.0/0\n"
+            "Endpoint = vpn.example.com:51820\n"
+            "PersistentKeepalive = 30\n"
+            "\n"
+            "[Peer]\n"
+            "  publickey = BMOO+7YqLNXbxWFMuToq5C6Xt1iL42FzqBH/9p+L1Vw=\n"
+            "AllowedIPs = 192.168.50.0/24\n"
+            "Endpoint = [2001:db8::1]:51820\n"
+            "PersistentKeepalive = notanumber\n"
+        )
+        harness = (
+            "const L = (zh, en) => en;\n"
+            + m.group(1)
+            + "\nconst out = parseWgQuickConf(" + json.dumps(sample) + ");\n"
+            + "process.stdout.write(JSON.stringify(out));"
+        )
+        r = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        # Interface fields
+        self.assertEqual(out["iface"]["address"], "10.10.0.2/24, fd42:42::2/64")
+        self.assertEqual(out["iface"]["listen_port"], "51820")
+        self.assertEqual(out["iface"]["private_key"], "YMc6E9ZKCkgJ9HTOI5n+1SRNk6SdOYmf7BOnoAYWl34=")
+        self.assertEqual(out["iface"]["mtu"], "1420")
+        self.assertEqual(out["iface"]["dns"], "1.1.1.1")
+        self.assertEqual(out["iface"]["fwmark"], "0xca6c")
+        # Unknown interface keys (Table / PostUp) recorded as ignored, not errors
+        self.assertTrue(any("Table" in s for s in out["ignored"]))
+        self.assertTrue(any("PostUp" in s for s in out["ignored"]))
+        self.assertEqual(out["errors"], [])
+        # Two peers, case-insensitive keys, invalid keepalive falls back to 25
+        self.assertEqual(len(out["peers"]), 2)
+        p0, p1 = out["peers"]
+        self.assertEqual(p0["public_key"], "bmXOC+F1FxEMF9dyiK2H5/1SU7t2ExH8GE2fFowEmGQ=")
+        self.assertEqual(p0["preshared_key"], "gBrkbY1xW1j7T5UFkPl8k0nI+R0h1IemY2tj4dBN+1Q=")
+        self.assertEqual(p0["allowed_ips"], "10.10.0.0/24, 0.0.0.0/0")
+        self.assertEqual(p0["endpoint"], "vpn.example.com:51820")
+        self.assertEqual(p0["keepalive"], 30)
+        self.assertEqual(p1["public_key"], "BMOO+7YqLNXbxWFMuToq5C6Xt1iL42FzqBH/9p+L1Vw=")
+        self.assertEqual(p1["endpoint"], "[2001:db8::1]:51820")
+        self.assertEqual(p1["keepalive"], 25)
+
+    def test_wg_conf_parser_rejects_invalid_numeric_fields(self):
+        import re
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        src = (self.WEB_SHARE / "app.js").read_text()
+        m = re.search(r"// \[WG-CONFPARSER-START\][^\n]*\n(.*?)// \[WG-CONFPARSER-END\]", src, re.S)
+        self.assertIsNotNone(m)
+        sample_off = "[Interface]\nListenPort = 99999\nMTU = abc\nFwMark = off\n"
+        sample_bad = "[Interface]\nFwMark = not-a-mark\n"
+        harness = (
+            "const L = (zh, en) => en;\n"
+            + m.group(1)
+            + "\nconst res = { off: parseWgQuickConf(" + json.dumps(sample_off)
+            + "), bad: parseWgQuickConf(" + json.dumps(sample_bad) + ") };\n"
+            + "process.stdout.write(JSON.stringify(res));"
+        )
+        r = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        res = json.loads(r.stdout)
+        out_off, out_bad = res["off"], res["bad"]
+        self.assertNotIn("listen_port", out_off["iface"])
+        self.assertNotIn("mtu", out_off["iface"])
+        # 'off' is ignored with a note (the sample's invalid ListenPort/MTU still error, as intended)
+        self.assertTrue(any("off" in s.lower() for s in out_off["ignored"]), out_off["ignored"])
+        self.assertFalse(any("FwMark" in s for s in out_off["errors"]), out_off["errors"])
+        # an invalid literal mark is rejected with an error
+        self.assertNotIn("fwmark", out_bad["iface"])
+        self.assertTrue(any("Invalid FwMark" in s for s in out_bad["errors"]), out_bad["errors"])
+
+    def test_wg_derive_route_and_import_wiring(self):
+        # Source-level wiring checks for the legacy .conf import feature
+        html = (self.WEB_SHARE / "index.html").read_text()
+        js = (self.WEB_SHARE / "app.js").read_text()
+        web = (REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-web").read_text()
+        self.assertIn('id="btnWgImportConf"', html)
+        self.assertIn('id="wgConfFile"', html)
+        self.assertIn('id="wgDns"', html)
+        self.assertIn('api("/api/wg/derive"', js)
+        self.assertIn("dns: $(\"wgDns\").value.trim()", js)
+        self.assertIn('fwmark: wgImportedFwmark || undefined', js)
+        self.assertIn('/api/wg/derive', web)
+        self.assertIn("derive_wg_pubkey(priv)", web)
 
     def test_hydrate_fail_closed_without_sha256sum_or_sidecar(self):
         import hashlib

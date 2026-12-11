@@ -5,6 +5,12 @@ Supports pushing, listing, pruning, and restoring unified `state.tar.gz` backups
   1. WebDAV (Nextcloud, OpenList/Alist, Jianguoyun, Synology, Nginx/Caddy WebDAV)
   2. Cloudflare R2 & S3-compatible Object Storage (AWS SigV4, path-style: R2 / MinIO / RustFS / S3)
   3. Custom HTTP Storage (PUT or POST raw/multipart with None / Bearer / Basic / Custom Header auth)
+  4. rsync — SSH remote-shell (`user@host::module/path`, `user@host:/path/`) or rsync daemon
+     (`rsync://host[:port]/module/path`). Remote side needs the rsync binary (SSH transport)
+     or an rsync daemon module. SSH host keys use TOFU (StrictHostKeyChecking=accept-new)
+     with BatchMode=yes so unattended timer runs never block on prompts. No rsync password
+     is accepted on the command line (would leak via ps); protect rsyncd modules with
+     hosts allow / their own secrets.
 
 Diskless v4 compliance:
   - Config persisted in Tier 1 `/etc/appliance/remote-backup.json` (mode 0600, zero secrets in SquashFS).
@@ -22,6 +28,7 @@ import http.client
 import json
 import os
 import re
+import shutil
 import socket
 import ssl
 import subprocess
@@ -37,7 +44,7 @@ REMOTE_BACKUP_LAST_FILE = Path("/run/appliance-remote-backup-last.json")
 REMOTE_TIMER_DROPIN = Path("/run/systemd/system/appliance-remote-backup.timer.d/override.conf")
 REMOTE_TIMER_UNIT = "appliance-remote-backup.timer"
 
-VALID_PROVIDERS = ("webdav", "s3", "http")
+VALID_PROVIDERS = ("webdav", "s3", "http", "rsync")
 VALID_SCHEDULES = {
     "disabled": "",
     "daily": "*-*-* 03:30:00",
@@ -54,6 +61,14 @@ SAFE_BUCKET_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
 SAFE_REGION_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 SAFE_FIELD_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,160}$")
+# rsync transport validation (argv-list subprocess: no shell involved locally, but the
+# ssh -e string is word-split and the remote path traverses a remote shell, so the
+# accepted character set is deliberately narrow).
+SAFE_RSYNC_KEYPATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,255}$")
+SAFE_RSYNC_DAEMON_RE = re.compile(r"^rsync://[A-Za-z0-9._-]{1,253}(:\d{1,5})?/[A-Za-z0-9._/-]{0,400}$")
+SAFE_RSYNC_SSH_MODULE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}@[A-Za-z0-9._-]{1,253}::[A-Za-z0-9._/-]{0,400}$")
+SAFE_RSYNC_SSH_PATH_RE = re.compile(r"^(?:[A-Za-z0-9._-]{1,64}@)?[A-Za-z0-9._-]{1,253}:/[A-Za-z0-9._/-]{0,400}$")
+RSYNC_WORK_DIR = Path("/run/appliance-remote-backup")  # tmpfs — nothing hits persistent storage
 
 
 def _run(cmd: list, timeout: int = 15) -> subprocess.CompletedProcess:
@@ -75,6 +90,98 @@ def _validate_http_url(raw: str, label: str = "Endpoint URL") -> str:
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"{label} must be a valid http:// or https:// URL.")
     return u
+
+
+def _validate_rsync_target(raw: str) -> str:
+    """Validate an rsync target string. Returns the trimmed target or raises ValueError.
+
+    Accepted forms:
+      rsync://host[:port]/module/path   (rsync daemon)
+      user@host::module/path            (rsync over SSH, daemon module)
+      [user@]host:/path/                (rsync over SSH, remote path)
+    """
+    t = _no_ctrl(raw, "rsync target").strip()
+    if not t:
+        raise ValueError("rsync target is required.")
+    if len(t) > 512 or any(ch.isspace() for ch in t):
+        raise ValueError("Invalid rsync target: no whitespace allowed (max 512 chars).")
+    if t.startswith("-"):
+        raise ValueError("Invalid rsync target: must not start with '-'.")
+    if t.startswith("rsync://"):
+        if not SAFE_RSYNC_DAEMON_RE.match(t):
+            raise ValueError("Invalid rsync daemon target (expected rsync://host[:port]/module/path).")
+        return t
+    if re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", t):
+        raise ValueError("Invalid rsync target (only rsync:// URLs or SSH targets are supported).")
+    if "::" in t:
+        if not SAFE_RSYNC_SSH_MODULE_RE.match(t):
+            raise ValueError("Invalid rsync SSH target (expected user@host::module/path).")
+        return t
+    if ":" in t:
+        if not SAFE_RSYNC_SSH_PATH_RE.match(t):
+            raise ValueError("Invalid rsync SSH target (expected [user@]host:/path/).")
+        return t
+    raise ValueError("Invalid rsync target (expected rsync://..., user@host::module/path or [user@]host:/path/).")
+
+
+def _rsync_ssh_e_args(cfg: dict) -> list:
+    """Build the `-e <ssh command>` argv fragment for SSH transports (TOFU + BatchMode)."""
+    port = int(cfg.get("rsync_ssh_port") or 22)
+    parts = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
+    if port and port != 22:
+        parts += ["-p", str(port)]
+    key = str(cfg.get("rsync_ssh_key") or "").strip()
+    if key:
+        if not SAFE_RSYNC_KEYPATH_RE.match(key):
+            raise ValueError("Invalid rsync SSH key path (absolute path, no whitespace or special characters).")
+        parts += ["-i", key]
+    return ["-e", " ".join(parts)]
+
+
+def _rsync_cmd(cfg: dict, args) -> list:
+    """Assemble a full rsync argv (no shell). Daemon targets get no ssh/compression flags."""
+    cmd = ["rsync"] + list(args)
+    target = str(cfg.get("rsync_target") or "")
+    if not target.startswith("rsync://"):
+        if cfg.get("rsync_compress", True):
+            cmd.append("-z")
+        cmd += _rsync_ssh_e_args(cfg)
+    return cmd
+
+
+def _run_rsync(cmd: list, timeout: int) -> subprocess.CompletedProcess:
+    if not shutil.which("rsync"):
+        raise RuntimeError("rsync binary is not installed on the appliance.")
+    try:
+        return _run(cmd, timeout=timeout)
+    except FileNotFoundError as exc:
+        raise RuntimeError("rsync binary is not installed on the appliance.") from exc
+
+
+def _rsync_remote_dir(target: str) -> str:
+    return target if target.endswith("/") else target + "/"
+
+
+def _parse_rsync_list(stdout: str) -> list:
+    """Parse `rsync --list-only` output (permissions owner group size date time name)."""
+    items = []
+    for line in (stdout or "").splitlines():
+        parts = line.split(None, 6)
+        if len(parts) < 7:
+            continue
+        name = parts[6].strip().rstrip("/")
+        if "/" in name:
+            name = name.rsplit("/", 1)[-1]
+        if not name or name in (".", ".."):
+            continue
+        try:
+            size = int(parts[3])
+        except ValueError:
+            size = 0
+        if name.endswith(".tar.gz") and SAFE_FILENAME_RE.match(name):
+            items.append({"name": name, "size": size, "last_modified": f"{parts[4]} {parts[5]}"})
+    items.sort(key=lambda x: (x.get("last_modified") or "", x["name"]), reverse=True)
+    return items
 
 
 def _default_config() -> dict:
@@ -107,6 +214,11 @@ def _default_config() -> dict:
         "http_token": "",
         "http_header_name": "X-API-Key",
         "http_header_value": "",
+        # rsync (SSH remote-shell or rsync daemon)
+        "rsync_target": "",
+        "rsync_ssh_port": 22,
+        "rsync_ssh_key": "",
+        "rsync_compress": True,
     }
 
 
@@ -200,6 +312,7 @@ def _normalize_and_merge_config(patch: dict, base_cfg: dict = None) -> dict:
         "webdav_url", "webdav_username",
         "s3_endpoint", "s3_bucket", "s3_region", "s3_prefix", "s3_access_key",
         "http_url", "http_username", "http_header_name", "http_field_name",
+        "rsync_target", "rsync_ssh_key",
     ):
         cfg[sk] = _no_ctrl(str(cfg.get(sk) or ""), sk).strip()
 
@@ -217,6 +330,19 @@ def _normalize_and_merge_config(patch: dict, base_cfg: dict = None) -> dict:
     if ha not in VALID_HTTP_AUTH:
         raise ValueError("http_auth_type must be none, bearer, basic, or header.")
     cfg["http_auth_type"] = ha
+
+    try:
+        rp = int(cfg.get("rsync_ssh_port") or 22)
+    except (TypeError, ValueError):
+        rp = 22
+    if not 1 <= rp <= 65535:
+        raise ValueError("rsync SSH port must be between 1 and 65535.")
+    cfg["rsync_ssh_port"] = rp
+    cfg["rsync_compress"] = bool(cfg.get("rsync_compress", True))
+    if cfg["rsync_ssh_key"] and not SAFE_RSYNC_KEYPATH_RE.match(cfg["rsync_ssh_key"]):
+        raise ValueError("Invalid rsync SSH key path (absolute path, no whitespace or special characters).")
+    if cfg["rsync_target"]:
+        cfg["rsync_target"] = _validate_rsync_target(cfg["rsync_target"])
 
     if cfg["http_field_name"] and not SAFE_FIELD_RE.match(cfg["http_field_name"]):
         raise ValueError("Invalid multipart field name.")
@@ -262,6 +388,10 @@ def _validate_provider_fields(cfg: dict) -> None:
             raise ValueError("Username and password are required for Basic auth.")
         if ha == "header" and (not cfg.get("http_header_name") or not cfg.get("http_header_value")):
             raise ValueError("Header name and value are required for Custom Header auth.")
+    elif prov == "rsync":
+        if not cfg.get("rsync_target"):
+            raise ValueError("rsync target is required.")
+        cfg["rsync_target"] = _validate_rsync_target(cfg["rsync_target"])
 
 
 def _write_last_run(payload: dict) -> None:
@@ -670,6 +800,17 @@ def test_remote_backup(override_patch: dict = None) -> dict:
         snippet = body.decode("utf-8", errors="ignore")[:180].strip()
         raise RuntimeError(f"S3 / R2 check failed (HTTP {st}): {snippet}")
 
+    if prov == "rsync":
+        remote_dir = _rsync_remote_dir(cfg["rsync_target"])
+        r = _run_rsync(_rsync_cmd(cfg, ["--list-only", "--timeout=20"]) + [remote_dir], timeout=25)
+        if r.returncode == 0:
+            return {"ok": True, "status": 0, "message": f"rsync target reachable ({cfg['rsync_target']})."}
+        err = (r.stderr or r.stdout or "").strip()
+        low = err.lower()
+        if "no such file" in low or "change_dir" in low or "chdir" in low:
+            return {"ok": True, "status": 404, "message": f"rsync target reachable — remote directory not present yet (will be created on first backup): {cfg['rsync_target']}"}
+        raise RuntimeError(f"rsync check failed: {err[:200] or 'unknown error'}")
+
     # Custom HTTP storage
     hdrs = _custom_http_headers(cfg)
     st, _, _ = _http_request("HEAD", cfg["http_url"], headers=hdrs, tls_verify=verify, timeout=20)
@@ -683,7 +824,7 @@ def test_remote_backup(override_patch: dict = None) -> dict:
 
 
 def list_remote_backups() -> dict:
-    """List remote `.tar.gz` backups for WebDAV or S3/R2."""
+    """List remote `.tar.gz` backups for WebDAV, S3/R2, or rsync."""
     cfg = load_remote_backup_config()
     _validate_provider_fields(cfg)
     prov = cfg["provider"]
@@ -715,6 +856,22 @@ def list_remote_backups() -> dict:
             raise RuntimeError(f"S3 / R2 list failed (HTTP {st}).")
         return {"ok": True, "provider": prov, "items": _parse_s3_list_v2(body, cfg["s3_prefix"])}
 
+    if prov == "rsync":
+        remote_dir = _rsync_remote_dir(cfg["rsync_target"])
+        r = _run_rsync(_rsync_cmd(cfg, ["--list-only", "--timeout=25"]) + [remote_dir], timeout=30)
+        if r.returncode != 0:
+            err = (r.stderr or r.stdout or "").strip()
+            low = err.lower()
+            if "no such file" in low or "change_dir" in low or "chdir" in low:
+                return {"ok": True, "provider": prov, "items": [], "message": f"Remote directory not present yet ({cfg['rsync_target']})."}
+            raise RuntimeError(f"rsync list failed: {err[:200] or 'unknown error'}")
+        return {
+            "ok": True,
+            "provider": prov,
+            "items": _parse_rsync_list(r.stdout),
+            "message": "rsync supports listing; retention pruning is not supported — delete old snapshots manually.",
+        }
+
     return {
         "ok": True,
         "provider": prov,
@@ -725,7 +882,7 @@ def list_remote_backups() -> dict:
 
 def _prune_old_backups(cfg: dict) -> int:
     keep = int(cfg.get("keep_count", 0))
-    if keep <= 0 or cfg.get("filename_mode") != "timestamped" or cfg["provider"] == "http":
+    if keep <= 0 or cfg.get("filename_mode") != "timestamped" or cfg["provider"] in ("http", "rsync"):
         return 0
     try:
         items = list_remote_backups().get("items") or []
@@ -830,6 +987,35 @@ def push_remote_backup(trigger: str = "manual") -> dict:
                 pass
             remote_ref = f"s3://{cfg['s3_bucket']}/{obj_key}"
 
+        elif prov == "rsync":
+            remote_dir = _rsync_remote_dir(cfg["rsync_target"])
+            work = RSYNC_WORK_DIR
+            work.mkdir(parents=True, exist_ok=True)
+            tmp_tar = work / (".push-" + filename)
+            tmp_sha = work / (".push-" + filename + ".sha256")
+            try:
+                tmp_tar.write_bytes(raw)
+                os.chmod(tmp_tar, 0o600)
+                tmp_sha.write_bytes(sha_body)
+                os.chmod(tmp_sha, 0o600)
+                # --mkpath needs rsync >= 3.2.3 on the remote; retry once without it on failure.
+                r = _run_rsync(_rsync_cmd(cfg, ["--times", "--timeout=120", "--mkpath"]) + [str(tmp_tar), remote_dir], timeout=120)
+                if r.returncode != 0 and "mkpath" in (r.stderr or "").lower():
+                    r = _run_rsync(_rsync_cmd(cfg, ["--times", "--timeout=120"]) + [str(tmp_tar), remote_dir], timeout=120)
+                if r.returncode != 0:
+                    raise RuntimeError(f"rsync push failed: {(r.stderr or r.stdout).strip()[:200] or 'unknown error'}")
+                try:
+                    _run_rsync(_rsync_cmd(cfg, ["--times", "--timeout=60"]) + [str(tmp_sha), remote_dir], timeout=60)
+                except Exception:
+                    pass  # sidecar is best-effort
+                remote_ref = remote_dir + filename
+            finally:
+                for _p in (tmp_tar, tmp_sha):
+                    try:
+                        _p.unlink()
+                    except OSError:
+                        pass
+
         else:
             # Custom HTTP storage
             base = cfg["http_url"]
@@ -897,6 +1083,32 @@ def restore_remote_backup(filename: str = "") -> dict:
         st, _, raw = _http_request("GET", url, headers=hdrs, tls_verify=verify, timeout=60, max_resp_bytes=persistence_mgr.MAX_STATE_UPLOAD_BYTES)
         if not (200 <= st < 300):
             raise RuntimeError(f"S3 / R2 GET failed (HTTP {st}).")
+    elif prov == "rsync":
+        work = RSYNC_WORK_DIR
+        work.mkdir(parents=True, exist_ok=True)
+        tmp = work / (".restore-" + SAFE_FILENAME_RE.match((target_name or "state.tar.gz")).group(0))
+        url = ""
+        try:
+            if target_name.startswith("rsync://"):
+                url = _validate_rsync_target(target_name)
+            else:
+                if not target_name or not SAFE_FILENAME_RE.match(target_name):
+                    raise ValueError("Valid backup filename (or full rsync:// URL) is required for rsync restore.")
+                url = _rsync_remote_dir(cfg["rsync_target"]) + target_name
+            r = _run_rsync(_rsync_cmd(cfg, ["--times", "--timeout=120"]) + [url, str(tmp)], timeout=150)
+            if r.returncode != 0:
+                raise RuntimeError(f"rsync restore failed: {(r.stderr or r.stdout).strip()[:200] or 'unknown error'}")
+            if not tmp.is_file():
+                raise RuntimeError("rsync restore produced no file.")
+            size = tmp.stat().st_size
+            if size > persistence_mgr.MAX_STATE_UPLOAD_BYTES:
+                raise ValueError(f"Remote backup too large ({size} bytes > {persistence_mgr.MAX_STATE_UPLOAD_BYTES} bytes).")
+            raw = tmp.read_bytes()
+        finally:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     else:
         if target_name.startswith(("http://", "https://")):
             url = _validate_http_url(target_name, "Restore URL")

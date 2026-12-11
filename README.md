@@ -12,7 +12,7 @@
 
 | 层级 | 内容 | 机制 |
 | :--- | :--- | :--- |
-| Tier 1 | 黄金配置 `/v2/state.tar.gz` | SHA-256 校验、原子写入 + `.prev` 回退、8 份历史快照、WebDAV / R2 / HTTP 远程备份 |
+| Tier 1 | 黄金配置 `/v2/state.tar.gz` | SHA-256 校验、原子写入 + `.prev` 回退、8 份历史快照、WebDAV / R2 / HTTP / rsync 远程备份 |
 | Tier 2 | 可再生缓存 `/v2/cache.tar.gz` | 确定性打包，每周比对哈希，无变更零写入 |
 | Tier 3 | VM 镜像与二进制 `/v2/images/`、`/v2/bin/` | 开机预加载至 `/run/vm/` 内存盘，`commit-vm` 脱离式原子落盘 |
 
@@ -44,7 +44,7 @@ flowchart TB
     end
 
     HOST -.->|"仅开机水合 / save-config / commit-vm / 每周缓存同步时短暂挂载"| DISK["引导介质 (USB / SATA / NVMe / eMMC)<br/>P2: APPLIANCE (GRUB2 A/B 双槽 + grubenv)<br/>P3: persistence (/v2/state.tar.gz, history/, cache.tar.gz, images/, bin/)"]
-    DISK -.->|"可选定时 / 手动同步"| REMOTE["远端备份: WebDAV / Cloudflare R2 (S3) / Custom HTTP"]
+    DISK -.->|"可选定时 / 手动同步"| REMOTE["远端备份: WebDAV / Cloudflare R2 (S3) / Custom HTTP / rsync"]
 ```
 
 ---

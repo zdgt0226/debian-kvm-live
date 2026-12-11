@@ -49,8 +49,8 @@ elif proxy == "mirage-rs":
 if Path("/etc/appliance/proxy/ss-share.json").is_file():
     try:
         sys.path.insert(0, "/usr/local/lib/appliance-web")
-        import gateway_mgr
-        gateway_mgr.sync_ss_blacklist_nft(gateway_mgr.load_ss_share_config())
+        import gw_ssshare
+        gw_ssshare.sync_ss_blacklist_nft(gw_ssshare.load_ss_share_config())
     except Exception:
         pass
 
@@ -59,10 +59,10 @@ if Path("/etc/appliance/bird-routes.json").is_file():
     try:
         if "/usr/local/lib/appliance-web" not in sys.path:
             sys.path.insert(0, "/usr/local/lib/appliance-web")
-        import gateway_mgr
-        cfg = gateway_mgr.load_bird_route_config()
+        import gw_bird
+        cfg = gw_bird.load_bird_route_config()
         if cfg.get("schedule_enabled"):
-            gateway_mgr.apply_bird_route_schedule(cfg)
+            gw_bird.apply_bird_route_schedule(cfg)
     except Exception:
         pass
 
@@ -70,8 +70,8 @@ if Path("/etc/appliance/bird-routes.json").is_file():
 try:
     if "/usr/local/lib/appliance-web" not in sys.path:
         sys.path.insert(0, "/usr/local/lib/appliance-web")
-    import gateway_mgr
-    gateway_mgr.reconcile_sub_sync_timer()
+    import gw_subs
+    gw_subs.reconcile_sub_sync_timer()
 except Exception:
     pass
 

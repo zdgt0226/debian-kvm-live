@@ -12,6 +12,55 @@
 
 ## 2026-12-10 (`v4.7.6` · 未提交工作区)
 
+### 重构：`gateway_mgr.py`（3502 行）按域拆分为八个 `gw_*` 模块
+- **原因**：单文件 3.5k 行、七个职责域复合，多 Agent/多人并行修改时合并冲突与审阅成本极高（Batch 3 路线图第 2 条）。
+- **变更**：
+  - 拆分为 `gw_common`（共享锁/子进程/架构探测）、`gw_binaries`（引擎二进制生命周期）、`gw_profile`（五层 Profile 编排）、`gw_subs`（订阅同步）、`gw_telemetry`（遥测/测速/热切换）、`gw_bird`（BIRD 2 控制面）、`gw_proxy`（引擎配置/规则集索引）、`gw_ssshare`（Shadowsocks 共享入口）；最大单文件降至 868 行；
+  - **跨模块引用约定**：一律模块限定晚绑定（`gw_x.func()`，禁止 `from gw_x import`），保证 `mock.patch.object(定义模块, 名称)` 对调用方始终生效；模块间循环依赖仅靠裸 `import` + 调用期属性解析容忍（已验证任意导入顺序可加载）；
+  - 调用方全部迁移：`appliance-web`（~40 处）、`appliance-bird-routes-sync`、`appliance-sub-sync`、`appliance-reconcile-autostart.sh`（3 处内嵌 Python）、测试集（~120 处引用 + patch 目标）；`gateway_mgr.py` 删除，无残留引用；
+  - 拆分过程修复一个隐蔽缺陷：AST 切片曾丢失 `_config_lock` 的 `@contextlib.contextmanager` 装饰器（导致 `save_bird_route_config` 的 TypeError 被 `except Exception: pass` 吞掉、bird-routes.json 静默不写入），已恢复并回归验证。
+- **关键文件**：`usr/local/lib/appliance-web/gw_{common,binaries,profile,subs,telemetry,bird,proxy,ssshare}.py`（新增）、`usr/local/sbin/{appliance-web,appliance-bird-routes-sync,appliance-sub-sync,appliance-reconcile-autostart.sh}`、`tests/test_v4_appliance.py`、`docs/COLLABORATION_DESIGN.md`（域 6 所有权矩阵 + 6.3 路线图第 2 条标记完成）。
+- **验证**：72/72 单测通过；`tools/verify-release.sh --pre-build` 全门禁通过；全仓无 `gateway_mgr` 残留引用；无 `__pycache__`。
+
+### 功能：远程配置备份新增 rsync 后端（SSH / 守护进程）
+- **原因**：WebDAV / R2-S3 / 自建 HTTP 之外，大量 NAS、运维跳板机与内网备份服务器只提供 rsync（rsyncd 模块或 SSH），需要原生支持以覆盖这类场景。
+- **变更**：
+  - `remote_backup_mgr` 新增 `rsync` provider：支持 `rsync://host[:port]/module/path`（守护进程）、`user@host::module/path` 与 `[user@]host:/path/`（SSH）三种目标形式；测试连接 / 列表（`--list-only`）/ 推送 / 恢复全链路打通；
+  - 推送经 tmpfs `/run/appliance-remote-backup/` 暂存（0600，用后即删，不触碰持久层），`--mkpath` 自动建目录（旧版 rsync 失败时自动降级重试），`.sha256` 旁车尽力推送；恢复下载限制 `MAX_STATE_UPLOAD_BYTES` 后入 RAM 校验；
+  - 安全约束：目标字符串白名单字符集校验（拒绝空格 / 控制符 / 前导 `-` / 非 rsync 协议头 / shell 元字符），SSH 私钥路径强制绝对路径白名单；SSH 传输固定 `BatchMode=yes` + `StrictHostKeyChecking=accept-new`（TOFU），不接受命令行密码（防 `ps` 泄露）；全程 argv 列表调用、不经 shell；
+  - rsync 不支持保留份数自动清理（无远端删除 API），`_prune_old_backups` 对 rsync 跳过，UI 与列表消息明确提示；
+  - `kvm-host.list.chroot` 新增 `rsync` 包；UI「配置文件备份」新增 rsync 面板（目标 / SSH 端口 / 私钥路径 / `-z` 压缩开关 + 说明文案），en/zh i18n 键 6 组对齐；
+  - 新增 1 项回归测试（目标校验正/反例、`-e` 构造、argv 组装、列表解析、测试/推送/恢复 mock 链路、清理跳过、打包与 UI 接线断言）。
+- **关键文件**：`usr/local/lib/appliance-web/remote_backup_mgr.py`、`usr/local/share/appliance-web/{index.html,app.js,i18n.js}`、`config/package-lists/kvm-host.list.chroot`、`tests/test_v4_appliance.py`。
+- **验证**：72/72 单测通过；`node --check` 前端语法通过；无 `__pycache__` 残留。
+
+### 功能：WireGuard 接口新增导入老 wg-quick 配置文件
+- **原因**：从旧设备迁移时用户手里只有 `wg0.conf`，需手动逐项抄录密钥对与 Peer 信息，易错且繁琐。
+- **变更**：
+  - WG 编辑抽屉新增「导入 wg-quick 配置」按钮与隐藏文件选择器，纯前端 `parseWgQuickConf()` 解析器（`[Interface]`/`[Peer]` 段、大小写不敏感键、注释/游离行容错）自动填充 Address/ListenPort/MTU/DNS/PrivateKey 与全部 Peer（含 PresharedKey/Endpoint/PersistentKeepalive）；
+  - 私钥导入后经新增后端路由 `POST /api/wg/derive`（调用已有 `wg_fw_mgr.derive_wg_pubkey`）推导公钥回显；
+  - 抽屉新增可选 DNS 字段；配置文件中的 `FwMark` 经 `wgImportedFwmark` 透传至 `/api/wg/upsert`（`off` 与非法值分别记忽略/错误）；`Table`/`PostUp`/`PostDown` 等本面板不适用项汇总为警告而非静默丢弃；
+  - 解析器以 `// [WG-CONFPARSER-START/END]` 标记包裹，新增 3 项 node 驱动的回归测试（legacy 配置全字段导入、非法数值/FwMark 拒绝、前后端接线源码断言）。
+- **关键文件**：`usr/local/share/appliance-web/{index.html,app.js,i18n.js}`、`usr/local/sbin/appliance-web`、`tests/test_v4_appliance.py`。
+- **验证**：`tools/verify-release.sh --pre-build` 全门禁通过（71/71 单测）。
+
+### 构建加固：DKMS 钩子防双内核崩溃 + 构建事故复盘入档
+- **原因**：本次全量重建遭遇双内核 DKMS 失败（apt 缓存累积 6.12.113/118/121，chroot 内残留 118 与 121 两个内核目录但 headers 仅装 121），需从钩子与文档两层防复发。
+- **变更**：
+  - `0200-dkms-initramfs.hook.chroot` 加固：遍历 `/lib/modules/*` 时先检查 `/lib/modules/<kver>/build` 或 `/usr/src/linux-headers-<kver>`，无匹配 headers 的陈旧内核目录直接删除并跳过，不再对其执行 DKMS；
+  - `docs/COLLABORATION_DESIGN.md` 新增 5.4.1 「已知构建陷阱与恢复手册」，完整记录根因、预防措施（涉及内核变更必须 `lb clean --purge`、严禁不清缓存直接 `lb build`）、恢复步骤与构建后单内核校验；Playbook D 第 1 步同步改为 `lb clean --purge`。
+- **关键文件**：`config/hooks/live/0200-dkms-initramfs.hook.chroot`、`docs/COLLABORATION_DESIGN.md`。
+- **验证**：`bash -n` 钩子语法通过。
+
+### 构建：全量重建 v4.7.6 镜像（修复双内核 DKMS 冲突）
+- **原因**：apt 缓存累积了 6.12.113/118/121 三个内核版本，live-build 复用缓存导致 chroot 内同时存在 6.12.118 与 6.12.121 两个内核目录，而 `linux-headers-amd64` 仅安装 121 头文件，`0200-dkms-initramfs.hook.chroot` 遍历到无 headers 的 118 内核时 DKMS 构建失败。
+- **变更**：
+  - 清理 `cache/packages.chroot/` 中过期的 6.12.113/118 内核 deb，仅保留 6.12.121；
+  - 清空 `chroot/` 与全部 `.build/` 阶段标记（bootstrap/chroot_/binary_），强制从 bootstrap 全新安装单一 6.12.121 内核；
+  - 清理 `binary/live/` 残留的 6.12.118 vmlinuz/initrd，确保 `build-disk-image.sh` 仅打包 121 内核。
+- **关键文件**：`cache/packages.chroot/`、`chroot/`、`.build/`、`binary/live/`、`debian-kvm-v4.7.6-amd64.img.gz`。
+- **验证**：chroot 内仅存 `6.12.121+deb13-amd64` 单一内核；`tools/verify-release.sh`（含产物新鲜度与体积门禁）全过，68/68 单测通过；产出 `debian-kvm-v4.7.6-amd64.img.gz`（258 MiB）+ `.sha256`。
+
 ### 安全加固：彻底修复 P1-H 慢连接单行滴灌绕过 & P1-F 水合 fail-closed
 - **原因**：
   - `appliance-web` 先前的 `_HeaderDeadlineReader` 仅在 `parse_request()` 中包裹 `BufferedReader.readline()`，请求行阶段未受控且单行慢速字节滴灌可绕过 30s 总超时；

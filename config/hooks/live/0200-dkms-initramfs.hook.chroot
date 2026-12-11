@@ -9,9 +9,18 @@ mkdir -p "${STAGE_DIR}"
 
 found_kernel=0
 KDIRS=()
+# Build DKMS ONLY for kernels that actually have matching headers installed.
+# Guards against stale/duplicate /lib/modules/<kver> dirs (e.g. from a dirty apt
+# cache holding multiple kernel versions) that lack linux-headers-<kver> — without
+# this guard `dkms autoinstall` aborts on the header-less kernel and fails the build.
 for kdir in /lib/modules/*; do
     [ -d "${kdir}" ] || continue
     kver="$(basename "${kdir}")"
+    if [ ! -e "/lib/modules/${kver}/build" ] && [ ! -d "/usr/src/linux-headers-${kver}" ]; then
+        echo "[hook][WARN] Skipping ${kver}: no linux-headers found (stale kernel dir?), removing leftover module tree"
+        rm -rf "${kdir}"
+        continue
+    fi
     found_kernel=1
     KDIRS+=("${kver}")
     echo "[hook] Target kernel: ${kver}"
