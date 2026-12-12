@@ -10,6 +10,16 @@
 
 ---
 
+## 2026-12-12 (热部署实测回归：节点测速 TDZ 崩溃修复)
+
+### 修复：`runDelayProbe()` 重复声明 `const eng` 导致节点测速必崩
+- **原因**：测试机 `172.16.0.148` 热部署 v4.7.7 后实测节点测速报 `Cannot access 'eng' before initialization`——`runDelayProbe()` 函数体内 `try` 块重复声明了 `const eng`（函数开头已声明一次），使 `try` 块内先于二次声明的 `engine: eng` 引用落入 TDZ。
+- **变更**：删除 `try` 块内的冗余 `const eng` 声明；新增回归门禁 `test_app_js_no_temporal_dead_zone_regressions`（字符级深度追踪的 TDZ 检测器：仅当引用行与声明行同块深度且中间无块闭合时才告警，已用 buggy/fixed/sibling/nested 四种模式验证检测器灵敏度；另断言 `runDelayProbe` 内 `eng` 声明唯一）。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/app.js`、`tests/test_v4_appliance.py`。
+- **验证**：单测 110/110 OK；修复后 `app.js` 已热部署至测试机（md5 三方一致：源/目标机/HTTP 服务）；全文件 TDZ 扫描零告警。
+
+---
+
 ## 2026-12-12 (阶段 4：v4.7.7 升版重建与全门禁放行)
 
 ### 发布：v4.7.7 固件构建 + 完整发布门禁全绿

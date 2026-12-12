@@ -4649,6 +4649,8 @@ class TestSplitRules(unittest.TestCase):
 class TestStaticIntegrity(unittest.TestCase):
     """Audit F-01/F-08/F-16/F-17: structural gates against refactor regressions."""
 
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
     def test_appliance_web_shebang_and_tls_wiring(self):
         src = (SBIN_DIR / "appliance-web").read_text()
         self.assertTrue(src.splitlines()[0].startswith("#!"),
@@ -4658,6 +4660,85 @@ class TestStaticIntegrity(unittest.TestCase):
         self.assertNotIn("ctx.wrap_socket(tls_httpd.socket", src)
         # F-17: listeners are closed in the finally block
         self.assertIn("server_close()", src)
+
+    def test_app_js_no_temporal_dead_zone_regressions(self):
+        """Regression gate for the runDelayProbe TDZ bug ("Cannot access 'eng'
+        before initialization" on every node delay test): a `const`/`let`
+        re-declaration inside a nested block puts earlier same-name references
+        in that block into the temporal dead zone.
+
+        Heuristic detector: for every `const X`/`let X` declaration, scan the
+        lines above it within the same brace block (char-level depth tracking,
+        sibling if/else blocks handled via per-line minimum depth) for a bare
+        use of X. Known-safe module-level forward references (functions defined
+        before the `let` but invoked only after module init) are whitelisted.
+        """
+        import re as _re
+        lines = (self.WEB_SHARE / "app.js").read_text().splitlines()
+
+        # Whitelist: module-scope `let`s referenced from hoisted function
+        # bodies that only run after the declaration statement executed.
+        ALLOWED = {"gwProfile", "gwProfileDirty", "gwSingboxProfile", "gwSingboxDirty",
+                   "gwMirageProfile", "gwMirageDirty", "gwLoadedOnce", "gwEditSubId",
+                   "pendingDelBuiltinTbl", "el", "inp"}
+
+        def _strip(code):
+            code = _re.sub(r'"(?:[^"\\]|\\.)*"', '""', code)
+            code = _re.sub(r"'(?:[^'\\]|\\.)*'", "''", code)
+            code = _re.sub(r"`(?:[^`\\]|\\.)*`", "``", code)
+            return _re.sub(r"//.*$", "", code)
+
+        depth_after, depth_min, depth_start = [], [], []
+        d = 0
+        for line in lines:
+            c = _strip(line)
+            depth_start.append(d)
+            mn = d
+            for ch in c:
+                if ch == "{":
+                    d += 1
+                elif ch == "}":
+                    d -= 1
+                    mn = min(mn, d)
+            depth_after.append(d)
+            depth_min.append(mn)
+
+        token = _re.compile(r"\b(const|let)\s+([A-Za-z_$][\w$]*)\s*=")
+        issues = []
+        for i, line in enumerate(lines):
+            m = token.search(_strip(line))
+            if not m:
+                continue
+            name = m.group(2)
+            if name in ALLOWED:
+                continue
+            decl_depth = depth_start[i]  # block level the declaration lives in
+            j = i - 1
+            while j >= 0:
+                if depth_min[j] < decl_depth:
+                    break  # a block closed between the use and the declaration
+                cj = _strip(lines[j])
+                # Only references whose OWN block level equals the declaration's
+                # block level can hit this declaration's TDZ (nested references
+                # resolve to inner declarations; sibling blocks are separated by
+                # a closing line caught above).
+                if (depth_start[j] == decl_depth
+                        and _re.search(r"(?<![.\w$'\"`])" + _re.escape(name) + r"(?![\w$])", cj)
+                        and not token.search(cj)
+                        and not _re.search(r"\b(const|let|var|function|class)\s+" + _re.escape(name) + r"\b", cj)):
+                    issues.append((i + 1, name, j + 1))
+                    break
+                j -= 1
+        self.assertEqual(issues, [], f"app.js TDZ regressions (decl line, name, use line): {issues}")
+
+        # Targeted assertion: runDelayProbe must declare `eng` exactly once.
+        src_blob = "\n".join(lines)
+        fn_start = src_blob.index("async function runDelayProbe(")
+        fn_end = src_blob.index("\n  window._testGwNode", fn_start)
+        fn_body = src_blob[fn_start:fn_end]
+        self.assertEqual(len(_re.findall(r"\b(?:const|let)\s+eng\s*=", fn_body)), 1,
+                         "runDelayProbe must not redeclare `eng` (TDZ regression)")
+
 
     def test_cross_module_symbol_references(self):
         # Audit F-16/R-07.4: every `module.attr` reference to a sibling lib module

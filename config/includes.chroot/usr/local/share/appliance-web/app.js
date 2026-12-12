@@ -5929,7 +5929,10 @@
       });
 
       // Recompute fastest reachable node for the tested group (and any group whose leaf nodes were tested)
-      const eng = currentGwEngine();
+      // (NB: `eng` is already declared at function scope above — a second
+      // `const eng` here would put every earlier `eng` reference inside this
+      // try block into the temporal dead zone and throw
+      // "Cannot access 'eng' before initialization" on every delay test.)
       const allGrps = (gwProfile && gwProfile.urltest_groups) || [];
       const allNodes = (gwProfile && gwProfile.nodes) || [];
       allGrps.forEach((g0) => {
