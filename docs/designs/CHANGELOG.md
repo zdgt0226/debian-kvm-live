@@ -10,6 +10,46 @@
 
 ---
 
+## 2026-12-12 (二次审计修复批次：R-01 ~ R-11 全部完成)
+
+### 修复：`AUDIT-FOLLOWUP-2026-12-12.md` 全量剩余纰漏（P1×4 + P2×4 + P3×3）
+- **原因**：对 F-01~F-18 落地代码的二次全量审查（含真实 rsync 3.2.7 实测与真实 `compile_gateway_profile` 验证）发现 11 项残留缺陷，其中 R-01 为首轮修复引入的回归（引擎停机时分流规则不写入运行配置，下次启动全部失效）。
+- **变更**：
+  - **R-01**：`apply_split_action()` 重写 —— 单锁包裹全流程；引擎停机时仍编译一次并经 `gw_proxy.save_proxy_config` 写入 config.json（附 `check_proxy_config` 语法校验，不动 `profile.json`、不拉服务）；仅引擎运行时热应用；
+  - **R-02/03**：rsync 恢复不再预建 0 字节目标（`mkdtemp`+显式路径，`rc=0` 但文件空直接报错提示 `--max-size` 静默跳过）；`_rsync_cmd(target_override=)` 按实际 URL 决定传输参数；解析正则 `[.+\s]\s+`→`[.+]?)\s+` 兼容单空格/ACL，日期 `/`→`-` 归一 ISO 后再排序；`..` 路径段硬拒绝；补 `applog` 句柄；
+  - **R-04**：新增 `gw_splitrules._effective_targets()` 镜像 `sb_compile` 实际编译产物（按引擎协议白名单、禁用/shadowtls 过滤、urltest 不动点解析、mirage-rs 零兼容节点不产出 proxy/auto），根治「规则目标静默降级 direct 流量泄漏」；
+  - **R-05**：分流 UI 5 处边界（编辑失联规则下拉直达、语言切换同步编辑态按钮、失联目标复选框/下拉拒绝+回滚、失联预设红色 ⚠ 徽标、编辑保留其余匹配类型）；
+  - **R-06**：`wrap_socket` 移入 `try...finally`（任意异常不泄漏连接信号量）；TLS 端口满载静默断开、仅明文端口发 503；
+  - **R-07**：新增真实 socket TLS 停摆测试、mirage-rs 规则序测试、rsync 解析边界测试；AST 门禁扩展至 `sbin/` python 脚本 + `as`/`from` 导入；
+  - **R-08**：`compile_gateway_profile` 尾段拆为「手工精准规则（splits_route 之前）/ 手工兜底规则（之后）」，宽泛分流不再覆盖手写精准路由；
+  - **R-09**：前端 `appendCsv()` 统一多行合并（去双逗号/尾逗号）；英文导入摘要补 `, ` 分隔符；
+  - **R-10**：DKMS 清理收窄为精确 4 文件名、`update-initramfs` 改逐存活内核循环；gate 3b 覆盖 `auto/`+全部 hooks 子目录，新增 sbin `+x` 位检查；
+  - **R-11**：`.gitignore` 移除 `/docs/designs/`（审计文档可追踪）；rsync 场景预建 `/etc/appliance/rsync-ssh`（0700）。
+- **关键文件**：`gw_splitrules.py`、`gw_profile.py`、`remote_backup_mgr.py`、`sbin/appliance-web`、`share/appliance-web/app.js`、`0200-dkms-initramfs.hook.chroot`、`verify-release.sh`、`.gitignore`、`tests/test_v4_appliance.py`。
+- **验证**：`87/87` 单测通过（含 5 项新增回归：effective_targets 协议过滤、双引擎规则序、engine-down 仍写 config、TLS 不阻 accept 循环、AST 门禁扩展）；`verify-release.sh --pre-build` 全部通过；`node --check` 全部通过；无 `.pyc`/`__pycache__`；文档纯 LF。
+
+---
+
+## 2026-12-12 (审计修复批次：F-01 ~ F-18 全部完成)
+
+### 修复：`AUDIT-REMEDIATION-2026-12-11.md` 全量缺陷（P0×1 + P1×8 + P2×6 + P3×3）
+- **原因**：对 `627c831`→`17d23a7`→`a89a4fb` 三次提交的深度审计发现开机即瘫痪的 P0（`appliance-web` 丢失 shebang）与多项 P1 高危缺陷（rsync 解析/推送/恢复、分流规则引擎误切、TLS 握手阻塞 accept），HEAD 严禁直接构建固件，须先修复。
+- **变更（批次 A，P0+P1）**：
+  - **F-01**：恢复 `sbin/appliance-web` 首行 `#!/usr/bin/env python3`；`verify-release.sh` 新增 gate 3b（四棵树全部可执行脚本必须带 `#!`，杜绝再次静默逃逸门禁）；
+  - **F-02/03/04/18**：`remote_backup_mgr.py` rsync 列表解析改为真实 5 列 + 千分位逗号（兼容 7 列回退），排除目录/点文件/非法名；推送改为每推送独立 `tempfile` 暂存目录 + 真实文件名（远端不再落地 `.push-*` 隐藏文件，并发不冲突）；`restore_remote_backup()` 先校验/构造 `rsync://` URL 再落盘（修复 `AttributeError` 500），加 `--max-size` 防 tmpfs OOM；`SAFE_RSYNC_DAEMON_RE` 要求非空模块名；
+  - **F-05/06/07/09**：`gw_profile.resolve_active_engine()`（显式请求 → 运行中引擎 → autostart → 默认）；分流规则写入包裹 `gw_common._config_lock()`；仅引擎运行且匹配时才热应用；规则插入移到 `ip_is_private`/DNS 定位规则之后、`geosite`/`geoip`/`rule_set` 兜底之前（reject 先于 route）；目标支持 selector/urltest 代理组，禁用/shadowtls 节点不再放行，订阅删节点后规则以 `target_missing` 标记可见可删；
+  - **F-08/17**：TLS 握手从监听套接字移入 `process_request_thread()` 逐连接执行（单慢连接不再冻结 8443），`finally` 同步关闭 `tls_httpd`。
+- **变更（批次 B，P2+P3）**：
+  - **F-10/15**：分流 UI —— 已启用预设可直接换节点（onChange 即时更新）、空/失联目标显示占位项不再默认 `direct`、`splitPost` 返回布尔且失败不清空表单、语言切换重绘分流 DOM、自定义规则「编辑」回填表单（含取消按钮）；`apply_split_action` 引擎停机时不再重复编译/重写 `profile.json`；
+  - **F-11**：rsync SSH 加 `ConnectTimeout=10`；`persist.manifest`/`DEFAULT_MANIFEST` 纳入 `root/.ssh/known_hosts` 与 `etc/appliance/rsync-ssh`（私钥专用持久化目录），UI 提示同步更新；
+  - **F-12/13**：WG 导入 —— `parseWgQuickConf` 多行 `Address`/`DNS`/`AllowedIPs` 逗号合并（双栈配置不再被覆盖）；`applyWgConfImport` 显式拼接 `parsed.errors` 与公钥推导失败原因（err 级展示，不再被后续 `showAlert` 覆盖），推导成功文案改为 `PrivateKey + PublicKey`；`wgImportedFwmark` 声明前移；
+  - **F-14**：DKMS 钩子清理无 headers 内核时同步删除 `/boot/{vmlinuz,initrd.img,config,System.map}-<kver>` 与 `/var/lib/initramfs-tools/<kver>`，避免断链内核入包；
+  - **F-16**：gate 5c 纳入 `tools/*.py`；新增单测 `test_cross_module_symbol_references`（AST 全量导入 36 个 lib 模块并校验所有 `mod.attr` 引用存在，覆盖 f-string 内名称）。
+- **关键文件**：`usr/local/sbin/appliance-web`、`usr/local/lib/appliance-web/{remote_backup_mgr,gw_splitrules,gw_profile}.py`、`usr/local/share/appliance-web/{app.js,i18n.js,index.html}`、`etc/appliance/persist.manifest`、`config/hooks/live/0200-dkms-initramfs.hook.chroot`、`tools/verify-release.sh`、`tests/test_v4_appliance.py`、`docs/designs/AUDIT-REMEDIATION-2026-12-11.md`。
+- **验证**：84/84 单测通过（新增 7 项回归：rsync 5/7 列解析与真实文件名推送、`rsync://` URL 恢复、引擎解析优先级、分流规则插入顺序、代理组/失联节点、停机不编译、WG 多行合并、shebang/TLS 布线、跨模块符号）；`bash tools/verify-release.sh --pre-build` 全门禁通过；无 `__pycache__` 残留。固件重建待用户确认。
+
+---
+
 ## 2026-12-10 (`v4.7.6` · 未提交工作区)
 
 ### 功能：透明网关分流规则（Split-Tunneling Rules）
