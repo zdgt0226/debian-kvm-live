@@ -208,6 +208,9 @@ if [ "${PRE_BUILD}" -eq 0 ]; then
     else
         echo "[SKIP] chroot/var/lib/dpkg/status not found; skipped package-list cross-check (run full build first)"
     fi
+else
+    echo "[NOTE] --pre-build mode skips artifact freshness, size and .img.gz gates."
+    echo "       Run 'tools/verify-release.sh' (no flags) before publishing a release."
 fi
 
 echo "ALL RELEASE GATES PASSED."

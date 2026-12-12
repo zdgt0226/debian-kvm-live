@@ -7243,8 +7243,10 @@
   if ($("btnGwPrevMirage")) $("btnGwPrevMirage").addEventListener("click", () => setPreviewTab("mirage"));
   if ($("btnGwPrevSingbox")) $("btnGwPrevSingbox").addEventListener("click", () => setPreviewTab("singbox"));
 
-  if ($("btnGwPreviewJson")) {
+  if ($("btnGwSplitManage")) {
     $("btnGwSplitManage").addEventListener("click", () => switchSubTab("gateway", "gw-split"));
+  }
+  if ($("btnGwPreviewJson")) {
     $("btnGwPreviewJson").addEventListener("click", async () => {
       collectInlineProfileFields();
       const eng = currentGwEngine();
