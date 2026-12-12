@@ -17,6 +17,7 @@
 - **变更**：删除 `try` 块内的冗余 `const eng` 声明；新增回归门禁 `test_app_js_no_temporal_dead_zone_regressions`（字符级深度追踪的 TDZ 检测器：仅当引用行与声明行同块深度且中间无块闭合时才告警，已用 buggy/fixed/sibling/nested 四种模式验证检测器灵敏度；另断言 `runDelayProbe` 内 `eng` 声明唯一）。
 - **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/app.js`、`tests/test_v4_appliance.py`。
 - **验证**：单测 110/110 OK；修复后 `app.js` 已热部署至测试机（md5 三方一致：源/目标机/HTTP 服务）；全文件 TDZ 扫描零告警。
+- **后续**：发现已发布 `v4.7.7` 镜像构建于修复之前 → `lb clean && lb build` 彻底重建（增量构建会错误跳过 `binary_rootfs`，必须 clean；已用 `unsquashfs` 单文件抽取验证新 squashfs 内 `app.js` md5 为修复版）→ 重新打包 `debian-kvm-v4.7.7-amd64.img.gz`（sha256 `cdae69f2...`）→ 完整 `verify-release.sh` 14 项门禁全绿。
 
 ---
 
