@@ -17,8 +17,15 @@ for kdir in /lib/modules/*; do
     [ -d "${kdir}" ] || continue
     kver="$(basename "${kdir}")"
     if [ ! -e "/lib/modules/${kver}/build" ] && [ ! -d "/usr/src/linux-headers-${kver}" ]; then
-        echo "[hook][WARN] Skipping ${kver}: no linux-headers found (stale kernel dir?), removing leftover module tree"
-        rm -rf "${kdir}"
+        echo "[hook][WARN] Skipping ${kver}: no linux-headers found (stale kernel dir?), removing leftover module tree + /boot artifacts"
+        # Audit F-14: remove the orphan kernel's /boot artifacts and initramfs-tools
+        # registration too, otherwise live-build still ships a vmlinuz that can boot
+        # into a kernel with no module tree, and `update-initramfs -u -k all` below
+        # tries to rebuild an initramfs for the emptied kernel.
+        rm -rf "${kdir}" \
+               "/boot/vmlinuz-${kver}" "/boot/initrd.img-${kver}" "/boot/initrd.img-${kver}.bak" \
+               "/boot/config-${kver}" "/boot/System.map-${kver}" \
+               "/var/lib/initramfs-tools/${kver}"
         continue
     fi
     found_kernel=1
@@ -93,5 +100,10 @@ rm -rf /lib/firmware/rtlwifi /lib/firmware/rtw88 /lib/firmware/rtw89 /lib/firmwa
 rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/info/*
 find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' ! -name 'C*' -exec rm -rf {} + 2>/dev/null || true
 
-# Rebuild initramfs with r8168/r8125, blacklist-r8169, appliance-hydrate, and zstd compression
-update-initramfs -u -k all
+# Rebuild initramfs with r8168/r8125, blacklist-r8169, appliance-hydrate, and zstd compression.
+# Audit R-10: iterate ONLY the kernels that survived the headers guard above —
+# `update-initramfs -u -k all` would still try stale /var/lib/initramfs-tools
+# entries when a previous run left them behind.
+for kver in "${KDIRS[@]}"; do
+    update-initramfs -u -k "${kver}"
+done

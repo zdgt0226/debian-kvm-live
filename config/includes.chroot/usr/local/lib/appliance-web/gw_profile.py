@@ -71,11 +71,41 @@ def compile_gateway_profile(profile: dict, engine: str = "") -> dict:
     norm = sb_profile.normalize_gateway_profile(profile)
     eng = engine if engine in sb_profile.SUPPORTED_ENGINES else norm["engine"]
     norm["engine"] = eng
-    # Merge user-managed split-tunnel rules (分流规则) behind manual route rules.
+    # Merge user-managed split-tunnel rules (分流规则). Insertion point (audit F-07/R-08):
+    #   front (ip_is_private / DNS-hijack / sniff positioning)
+    #   + split reject rules (ads first)
+    #   + manual SPECIFIC rules (domain/keyword/cidr — never preempted by splits)
+    #   + split route rules
+    #   + manual CATCH-ALL rules (geosite/geoip/rule_set — e.g. geosite:cn -> direct)
+    # so ad-blocking/AI presets are not preempted AND hand-written specific rules
+    # keep priority over broad split rules.
     try:
         extra = gw_splitrules.expand_split_rules(norm)
         if extra:
-            norm.setdefault("route", {}).setdefault("rules", []).extend(extra)
+            rules = norm.setdefault("route", {}).setdefault("rules", [])
+            front, specific, catchall = [], [], []
+            for r in rules:
+                if isinstance(r, dict):
+                    # Audit V-06.2: mirror sb_compile's rule classification
+                    # exactly — protocol may be a string OR a list (e.g. ["dns"]),
+                    # and the kind key may double as an "action" key.
+                    kind_or_act = str(r.get("kind") or r.get("action") or "").lower()
+                    proto = r.get("protocol")
+                    is_dns_proto = (
+                        (isinstance(proto, str) and proto.lower() == "dns")
+                        or (isinstance(proto, list) and any(str(x).lower() == "dns" for x in proto))
+                    )
+                    if r.get("ip_is_private") or is_dns_proto or kind_or_act in ("sniff", "hijack-dns"):
+                        front.append(r)
+                    elif isinstance(r, dict) and (r.get("geosite") or r.get("geoip") or r.get("rule_set")):
+                        catchall.append(r)
+                    else:
+                        specific.append(r)
+                else:
+                    specific.append(r)
+            splits_block = [e for e in extra if e.get("kind") == "reject"]
+            splits_route = [e for e in extra if e.get("kind") != "reject"]
+            norm["route"]["rules"] = front + splits_block + specific + splits_route + catchall
     except Exception as exc:
         log.warning("split-rule merge failed (%s); compiling without split rules", exc)
     ss_share = gw_ssshare.load_ss_share_config()
@@ -91,6 +121,26 @@ def compile_gateway_profile(profile: dict, engine: str = "") -> dict:
         "content": json.dumps(compiled, indent=2, ensure_ascii=False) + "\n",
         "warnings": warnings,
     }
+
+def resolve_active_engine(requested: str = "") -> str:
+    """Resolve the engine split-rule/UI callers should operate on.
+
+    Priority: explicit valid request -> running engine -> autostart engine ->
+    profile default. Mirrors get_gateway_profile_overview() so split rules never
+    silently switch a running mirage-rs install back to sing-box (audit F-05).
+    """
+    eng = str(requested or "").strip()
+    if eng in sb_profile.SUPPORTED_ENGINES:
+        return eng
+    st = metrics_logs_mgr.read_proxy_status()
+    if st.get("running") and st.get("active_engine") in sb_profile.SUPPORTED_ENGINES:
+        return str(st.get("active_engine"))
+    autostart_eng = str(persistence_mgr.load_autostart().get("proxy_engine", "")).strip()
+    if autostart_eng in sb_profile.SUPPORTED_ENGINES:
+        return autostart_eng
+    fallback = str(load_gateway_profile("sing-box").get("engine") or "sing-box").strip()
+    return fallback if fallback in sb_profile.SUPPORTED_ENGINES else "sing-box"
+
 
 def _read_proxy_firewall_state() -> dict:
     """Return live TPROXY nftables, sing-box eBPF datapath, & eBPF redundant-firewall trim status."""

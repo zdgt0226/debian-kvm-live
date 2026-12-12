@@ -25,6 +25,25 @@
 
 ---
 
+## 一·五、修复状态（2026-12-12 全量执行完毕）
+
+V-01 ~ V-10 **全部已修复并验证**：`93/93` 单测通过（含 6 项新增回归测试）、`tools/verify-release.sh --pre-build` 全部门禁通过、`node --check` 通过、无 `.pyc`/`__pycache__`、文档纯 LF、无 `ResourceWarning`。
+
+| 编号 | 落地方式 |
+| :--- | :--- |
+| V-01/V-10.2 | `apply_split_action()` 统一单路径：编译+写 config.json → 未安装则提示并返回 → `check_proxy_config()` 成功（返回 `ok=True`）不产生任何 warning，失败抛异常时归因为独立的 `config check failed` 文案（不再误报 `recompile failed`）；新增 `test_split_apply_reports_config_check_failure` |
+| V-02 | 新增 `splitEditingOrigType` 状态：`startSplitEdit` 记录载入的匹配类型、`cancelSplitEdit` 清空；`submitSplitRule` 保留其余匹配器时同时排除原类型，单类型规则可正常切换匹配类型 |
+| V-03 | 运行中分支不再调用 `apply_gateway_profile()`，两条路径均只 `compile_gateway_profile` + `save_proxy_config`（单测断言 `save_gateway_profile` 零调用），仅 `live` 时额外 `switch_proxy_engine` 热激活；单测同步重写 |
+| V-04 | `upsert_split_rule()` 对已存在规则的“仅禁用”操作放行原 target（允许孤儿规则一键关闭；重新启用仍严格校验）；前端复选框阻断孤儿规则启用并提示 |
+| V-05 | ① 失联预设下拉回滚改为 `target_missing ? "" : target`（与自定义行一致，不再出现 `selectedIndex=-1` 空白）；② 删除正在编辑的规则成功后若 `splitEditingId === rule.id` 自动 `cancelSplitEdit()`；③ `refreshSplitNewTargetSelect()` 无参调用且处于编辑态时回落 `splitEditingRule.target`，语言切换保留本地化失联标签 |
+| V-06 | ① `upsert_split_rule`/`set_preset` 原地替换保留规则顺序（编辑不再改变匹配优先级）；② `compile_gateway_profile` front 判定对齐 `sb_compile`：`protocol` 支持字符串/列表、`kind`/`action` 合并判定，`protocol:["dns"]` 与 `action:"hijack-dns"` 归入 front；新增 `test_dns_and_hijack_rules_stay_in_front_of_reject_splits` 与顺序保留测试 |
+| V-07 | ① `SAFE_FILENAME_RE` 首字符收紧为 `[A-Za-z0-9_]`（拒绝 `.`/`..`/`-rf`）；② 新增模块常量 `RSYNC_SSH_DIR`（可 mock，不再硬编码污染宿主机）；③ 恢复下载补回 `size > MAX_STATE_UPLOAD_BYTES` 纵深复核；新增 `test_rsync_list_parse_edges_and_restore_guards` 七段断言 |
+| V-08 | R-02/R-03 边界正式入库：单空格+ACL `+`+斜杠日期混合解析与排序、空模块名/`..` 段/`-bad` 模块拒绝、SSH 配置下 `rsync://` 恢复 argv 不含 `-z`/`-e`、`--max-size` 静音跳过报 `empty` 错误、危险文件名拒绝、`RSYNC_SSH_DIR` 0700 创建 |
+| V-09 | TLS 测试补 `tls2.close()`（零 `ResourceWarning`）、删除无效 patch；新增 `test_tls_saturated_listener_no_plaintext_503`（满载时 TLS 端口静默断连不发 503）；`test_apply_split_action_*` 显式 mock `gw_binaries`/`check_proxy_config`/`switch_proxy_engine`/`save_gateway_profile`，不再依赖宿主机未装 sing-box |
+| V-10 | `get_split_overview()` 仅未知 target 标 `target_missing`，其余校验失败标 `invalid` 并日志告警；新增 `test_split_overview_invalid_vs_target_missing` |
+
+---
+
 ## 二、 逐项根因分析与修复指导
 
 ### V-01（P1 新回归）：`apply_split_action` 误判 `check_proxy_config()` 返回契约，合法保存恒弹警告

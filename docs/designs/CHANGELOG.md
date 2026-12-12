@@ -10,6 +10,25 @@
 
 ---
 
+## 2026-12-12 (三次审计修复批次：V-01 ~ V-10 全部完成)
+
+### 修复：`AUDIT-REVIEW-2026-12-12.md` 全量问题（P1×3 + P2×5 + P3×2）
+- **原因**：对 R-01~R-11 落地代码的第三轮审查发现 10 项实质问题，含 2 项新引入 P1 回归（V-01 误报校验警告、V-02 编辑单类型规则无法切换匹配类型）与 1 项 R-01 未闭环遗漏（V-03 运行中路径仍重写 `profile.json`）。
+- **变更**：
+  - **V-01/V-10.2**：`apply_split_action()` 统一编译+落盘单路径；`check_proxy_config()` 成功不再弹 warning，失败归因为独立的 `config check failed`；
+  - **V-03**：两条路径均不再调用 `apply_gateway_profile()`/`save_gateway_profile()`，仅 `compile_gateway_profile` + `save_proxy_config`，`live` 时追加 `switch_proxy_engine` 热激活；
+  - **V-02**：新增 `splitEditingOrigType`，编辑时可正常替换匹配类型且多类型规则的其余匹配器仍保留；
+  - **V-04**：已存在规则的“仅禁用”操作放行原 target（孤儿规则可关闭，重新启用仍严格校验）；
+  - **V-05**：失联预设下拉回滚、删除编辑中规则自动退出编辑态、语言切换保留编辑失联目标标签；
+  - **V-06**：`upsert_split_rule`/`set_preset` 原地替换保留顺序；front 判定对齐 `sb_compile`（`protocol` 字符串/列表、`kind`/`action` 合并）；
+  - **V-07**：`SAFE_FILENAME_RE` 首字符收紧；`RSYNC_SSH_DIR` 模块常量可 mock；恢复下载补回大小纵深复核；
+  - **V-08/V-09**：rsync 边界与 TLS 满载/停摆行为正式入库为单测（+6 项），TLS 测试关闭 `tls2` 消除 `ResourceWarning`，apply 测试不再依赖宿主机环境；
+  - **V-10**：`get_split_overview()` 区分 `target_missing` 与 `invalid`。
+- **关键文件**：`gw_splitrules.py`、`gw_profile.py`、`remote_backup_mgr.py`、`share/appliance-web/app.js`、`tests/test_v4_appliance.py`。
+- **验证**：`93/93` 单测通过；`verify-release.sh --pre-build` 全部通过；`node --check` 通过；零 `.pyc`/`__pycache__`；文档纯 LF。
+
+---
+
 ## 2026-12-12 (二次审计修复批次：R-01 ~ R-11 全部完成)
 
 ### 修复：`AUDIT-FOLLOWUP-2026-12-12.md` 全量剩余纰漏（P1×4 + P2×4 + P3×3）

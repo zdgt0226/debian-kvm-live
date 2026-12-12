@@ -158,6 +158,13 @@
       if (netState && netState.interfaces) renderInterfacesTable();
       if (activeTab === "netsec" && activeSub.netsec === "net-diag") renderActiveDiagPane();
       if (activeTab === "system" && activeSub.system === "sys-sysctl" && sysctlState) renderSysctlGroups();
+      // Audit F-15.2/R-05.2: split-rules tab is fully JS-rendered; refresh on language switch.
+      if (activeTab === "gateway" && activeSub.gateway === "gw-split") {
+        renderSplitPresetGrid();
+        renderSplitRulesList();
+        refreshSplitNewTargetSelect();
+        updateSplitFormButtons();
+      }
       const etDlg = $("modalNicEthtool");
       if (etDlg && !etDlg.classList.contains("hidden") && ethtoolState) renderEthtoolModal();
       renderUnsavedIndicator(latestUnsavedDiff);
@@ -1844,13 +1851,21 @@
       }
       const key = kv[1].toLowerCase();
       const val = kv[2].trim();
+      // Audit R-09: merge repeated Address/DNS/AllowedIPs lines (dual-stack),
+      // trimming stray leading/trailing commas and skipping empty values so we
+      // never produce double commas or a trailing separator.
+      const appendCsv = (prev, v) => {
+        const c = String(v || "").replace(/^,+\s*|,\s*$/g, "").trim();
+        if (!c) return prev || "";
+        return prev ? `${prev.replace(/,\s*$/, "")}, ${c}` : c;
+      };
       if (section === "interface") {
         switch (key) {
-          case "address": out.iface.address = val; break;
+          case "address": out.iface.address = appendCsv(out.iface.address, val); break;
           case "listenport": out.iface.listen_port = val; break;
           case "privatekey": out.iface.private_key = val; break;
           case "mtu": out.iface.mtu = val; break;
-          case "dns": out.iface.dns = val; break;
+          case "dns": out.iface.dns = appendCsv(out.iface.dns, val); break;
           case "fwmark": out.iface.fwmark = val; break;
           default: out.ignored.push(L(`忽略接口配置项 ${kv[1]}（第 ${idx + 1} 行）`, `Ignored interface key ${kv[1]} (line ${idx + 1})`));
         }
@@ -1858,7 +1873,7 @@
         switch (key) {
           case "publickey": peer.public_key = val; break;
           case "presharedkey": peer.preshared_key = val; break;
-          case "allowedips": peer.allowed_ips = val; break;
+          case "allowedips": peer.allowed_ips = appendCsv(peer.allowed_ips, val); break;
           case "endpoint": peer.endpoint = val; break;
           case "persistentkeepalive": {
             const ka = Number(val);
@@ -1920,6 +1935,8 @@
     }));
   }
   window._delWgPeer = (i) => { wgPeersDraft.splice(i, 1); renderWgPeersDraft(); };
+  // Audit F-12.4: declare before the first handler that touches it (TDZ safety).
+  let wgImportedFwmark = "";
   $("btnAddWgPeer").addEventListener("click", () => {
     wgPeersDraft.push({ name: "", public_key: "", preshared_key: "", allowed_ips: "10.10.0.0/24", endpoint: "", keepalive: 25, enabled: true });
     renderWgPeersDraft();
@@ -1952,7 +1969,6 @@
   };
 
   // --- Import legacy wg-quick .conf file into the drawer ---
-  let wgImportedFwmark = "";
   async function applyWgConfImport(text, fileName) {
     const parsed = parseWgQuickConf(text);
     const applied = [];
@@ -1962,6 +1978,7 @@
     if (parsed.iface.dns) { $("wgDns").value = parsed.iface.dns; applied.push("DNS"); }
     wgImportedFwmark = parsed.iface.fwmark || "";
     if (wgImportedFwmark) applied.push("FwMark");
+    let deriveErr = "";
     if (parsed.iface.private_key) {
       $("wgPriv").value = parsed.iface.private_key;
       $("wgPub").value = "";
@@ -1972,9 +1989,14 @@
           body: JSON.stringify({ private_key: parsed.iface.private_key })
         });
         $("wgPub").value = r.public_key || "";
+        // Audit F-12.3: replace the transient "deriving…" label on success.
+        const idx = applied.indexOf(L("PrivateKey（公钥推导中…）", "PrivateKey (deriving public key…)"));
+        if (idx >= 0) applied[idx] = "PrivateKey + PublicKey";
       } catch (e) {
         applied.pop();
-        showAlert("wgSaveMsg", "err", L(`私钥推导公钥失败：${e.message}（可手动点击 Generate Keypair 替换）`, `Private key derivation failed: ${e.message} (you may click Generate Keypair to replace it)`));
+        // Audit F-12.2: collect the error instead of showing an alert the final
+        // showAlert() below would immediately overwrite.
+        deriveErr = L(`私钥推导公钥失败：${e.message}（可手动点击 Generate Keypair 替换）`, `Private key derivation failed: ${e.message} (you may click Generate Keypair to replace it)`);
       }
     }
     if (parsed.peers.length) {
@@ -1982,10 +2004,15 @@
       renderWgPeersDraft();
     }
     const parts = [];
-    parts.push(L(`已从「${fileName}」导入：`, `Imported from "${fileName}": `) + (applied.length ? applied.join(", ") : L("（无接口字段）", "(no interface fields)")) + L(`，共 ${parsed.peers.length} 个 Peer。`, `${parsed.peers.length} peer(s).`));
+    parts.push(L(`已从「${fileName}」导入：`, `Imported from "${fileName}": `) + (applied.length ? applied.join(", ") : L("（无接口字段）", "(no interface fields)")) + L(`，共 ${parsed.peers.length} 个 Peer。`, `, ${parsed.peers.length} peer(s).`));
+    // Audit F-12.1: surface parser errors and key-derivation failures explicitly
+    // instead of swallowing them into a generic warning box.
+    if (deriveErr) parts.push(L("错误：", "Error: ") + deriveErr);
+    if (parsed.errors.length) parts.push(L("错误：", "Errors: ") + parsed.errors.join("; "));
     if (parsed.ignored.length) parts.push(L("已忽略：", "Ignored: ") + parsed.ignored.join("; "));
-    const hasIssue = parsed.errors.length > 0 || parsed.ignored.length > 0 || applied.length === 0;
-    showAlert("wgSaveMsg", hasIssue ? "warn" : "ok", parts.join(" "));
+    const hasErr = Boolean(deriveErr) || parsed.errors.length > 0;
+    const hasIssue = hasErr || parsed.ignored.length > 0 || applied.length === 0;
+    showAlert("wgSaveMsg", hasErr ? "err" : (hasIssue ? "warn" : "ok"), parts.join(" "));
   }
   $("btnWgImportConf").addEventListener("click", () => { $("wgConfFile").click(); });
   $("wgConfFile").addEventListener("change", () => {
@@ -7380,26 +7407,83 @@
 
   // --- Load Gateway Profile & BIRD 2 ---
   // ===== Split-Tunneling Rules (分流规则) =====
-  let splitState = { engine: "", rules: [], nodes: [], presets: [] };
+  let splitState = { engine: "", rules: [], nodes: [], groups: [], presets: [] };
+  let splitEditingId = "";
+  let splitEditingRule = null;
+  let splitEditingOrigType = "";  // Audit V-02: match type the form loaded for the rule being edited
+
+  function splitTargetOptions() {
+    const opts = [];
+    splitState.nodes.filter((n) => n.enabled !== false && n.routable !== false)
+      .forEach((n) => opts.push({ value: n.tag, label: n.name || n.tag }));
+    (splitState.groups || []).forEach((g) => opts.push({ value: g.tag, label: g.name || g.tag }));
+    return opts;
+  }
+
+  function splitFullMatchList(rule) {
+    const m = rule.match || {};
+    const parts = [];
+    ["domain_suffix", "domain", "domain_keyword", "ip_cidr"].forEach((k) => {
+      if (Array.isArray(m[k]) && m[k].length) parts.push(m[k].join(", "));
+    });
+    return parts.join("\n");
+  }
 
   function splitBuildTargetSelect(selected, onChange) {
     const el = document.createElement("select");
-    el.style.maxWidth = "180px";
-    const mkOpt = (value, label) => {
+    el.style.maxWidth = "200px";
+    const opts = splitTargetOptions();
+    const known = new Set(opts.map((o) => o.value));
+    known.add("direct");
+    known.add("block");
+    const mkOpt = (value, label, sel) => {
       const op = document.createElement("option");
       op.value = value;
       op.textContent = label;
-      if (value === selected) op.selected = true;
+      if (sel) op.selected = true;
       el.appendChild(op);
     };
-    splitState.nodes.filter((n) => n.enabled !== false).forEach((n) => mkOpt(n.tag, n.name || n.tag));
-    mkOpt("direct", t("split_target_direct"));
-    mkOpt("block", t("split_target_block"));
-    if (selected && selected !== "direct" && selected !== "block" && !splitState.nodes.some((n) => n.tag === selected)) {
-      mkOpt(selected, selected);
+    // Audit F-10.2: never let the browser silently land on "direct" — when the
+    // current selection is empty (preset default) or vanished (orphaned rule),
+    // show an explicit placeholder first.
+    if (!selected || !known.has(selected)) {
+      mkOpt("", selected ? `${t("split_target_missing")}: ${selected}` : t("split_target_placeholder"), true);
     }
+    opts.forEach((o) => mkOpt(o.value, o.label, o.value === selected));
+    mkOpt("direct", t("split_target_direct"), selected === "direct");
+    mkOpt("block", t("split_target_block"), selected === "block");
     if (onChange) el.addEventListener("change", () => onChange(el.value));
     return el;
+  }
+
+  function refreshSplitNewTargetSelect(preferredTarget) {
+    const nt = $("splitNewTarget");
+    if (!nt) return;
+    // Audit R-05.1: an explicit preferredTarget (e.g. the rule being edited) wins
+    // over the current DOM value. Audit V-05.3: while EDITING a rule the DOM
+    // value may be empty (orphan target shown only via the placeholder) — fall
+    // back to the edited rule's target so a language switch keeps the localized
+    // "target unavailable: <tag>" label instead of degrading to the bare placeholder.
+    const cur = preferredTarget !== undefined
+      ? String(preferredTarget || "")
+      : (nt.value || (splitEditingId && splitEditingRule && splitEditingRule.target ? String(splitEditingRule.target) : ""));
+    nt.textContent = "";
+    const opts = splitTargetOptions();
+    const known = new Set(opts.map((o) => o.value));
+    known.add("direct");
+    known.add("block");
+    const mk = (v, l) => {
+      const op = document.createElement("option");
+      op.value = v;
+      op.textContent = l;
+      nt.appendChild(op);
+    };
+    if (!cur || !known.has(cur)) mk("", cur ? `${t("split_target_missing")}: ${cur}` : t("split_target_placeholder"));
+    opts.forEach((o) => mk(o.value, o.label));
+    mk("direct", t("split_target_direct"));
+    mk("block", t("split_target_block"));
+    if (cur && known.has(cur)) nt.value = cur;
+    else nt.value = "";
   }
 
   function splitMatchSummary(rule) {
@@ -7424,8 +7508,10 @@
       else showToast("warn", t("split_saved_not_applied"));
       warns.forEach((w) => showToast("warn", w, 8000));
       await loadSplitRules();
+      return true;
     } catch (e) {
       showToast("err", e.message || String(e));
+      return false;
     }
   }
 
@@ -7446,7 +7532,14 @@
       if (existing && existing.enabled) {
         const dot = document.createElement("span");
         dot.className = "badge";
-        dot.textContent = t("split_active");
+        // Audit R-05.4: an enabled preset whose target node vanished must NOT
+        // show the green "Active" badge — flag it as broken instead.
+        if (existing.target_missing) {
+          dot.textContent = `⚠ ${t("split_target_missing")}`;
+          dot.style.cssText = "background:var(--danger, #c0392b); color:#fff;";
+        } else {
+          dot.textContent = t("split_active");
+        }
         head.appendChild(dot);
       }
       card.appendChild(head);
@@ -7458,7 +7551,18 @@
       const row = document.createElement("div");
       row.className = "row";
       row.style.cssText = "gap:8px; flex-wrap:wrap; align-items:center;";
-      const sel = splitBuildTargetSelect(existing ? existing.target : p.default_target, null);
+      // Audit F-10.1/R-05.3: an enabled preset's target select updates live; the
+      // button only toggles enabled state (disable path ignores empty target).
+      const sel = splitBuildTargetSelect(existing ? existing.target : p.default_target,
+        existing && existing.enabled ? async (v) => {
+          // Audit V-05.1: revert to the rule's ACTUAL target on placeholder pick
+          // or server failure — mirroring the custom-rule rows so an orphaned
+          // preset select never goes blank (selectedIndex = -1).
+          const revert = () => { sel.value = existing.target_missing ? "" : (existing.target || ""); };
+          if (!v) { showToast("warn", t("split_target_required")); revert(); return; }
+          const okP = await splitPost({ action: "preset", key: p.key, target: v, enabled: true });
+          if (!okP) revert();
+        } : null);
       row.appendChild(sel);
       const btn = document.createElement("button");
       btn.type = "button";
@@ -7499,6 +7603,11 @@
       const meta = document.createElement("div");
       meta.className = "muted";
       meta.textContent = splitMatchSummary(rule);
+      // Audit F-09: surface rules whose target node vanished instead of hiding them.
+      if (rule.target_missing) {
+        meta.textContent = `${meta.textContent ? meta.textContent + " · " : ""}⚠ ${t("split_target_missing")}: ${rule.target || "?"}`;
+      }
+      info.title = splitFullMatchList(rule);
       info.appendChild(name);
       info.appendChild(meta);
       row.appendChild(info);
@@ -7509,17 +7618,51 @@
       en.type = "checkbox";
       en.checked = rule.enabled !== false;
       en.title = t("split_rule_enable");
-      en.addEventListener("change", () => splitPost({ action: "upsert", rule: Object.assign({}, rule, { enabled: en.checked }) }));
+      en.addEventListener("change", async () => {
+        // Audit R-05.3: enabling a rule with a vanished target is pointless and
+        // the server would 400 — block it and revert; also revert on failure.
+        if (en.checked && rule.target_missing) {
+          en.checked = false;
+          showToast("warn", t("split_target_required"));
+          return;
+        }
+        const cleanRule = Object.assign({}, rule, { enabled: en.checked });
+        delete cleanRule.target_missing;
+        const okEn = await splitPost({ action: "upsert", rule: cleanRule });
+        if (!okEn) en.checked = !en.checked;
+      });
       ctl.appendChild(en);
-      const sel = splitBuildTargetSelect(rule.target, (v) => splitPost({ action: "upsert", rule: Object.assign({}, rule, { target: v }) }));
+      const sel = splitBuildTargetSelect(rule.target, async (v) => {
+        if (!v) {
+          showToast("warn", t("split_target_required"));
+          sel.value = rule.target_missing ? "" : (rule.target || "");
+          return;
+        }
+        const cleanRule = Object.assign({}, rule, { target: v });
+        delete cleanRule.target_missing;
+        const okSel = await splitPost({ action: "upsert", rule: cleanRule });
+        if (!okSel) sel.value = rule.target_missing ? "" : (rule.target || "");
+      });
       ctl.appendChild(sel);
+      // Audit F-15.3: custom rules are editable — load them back into the form.
+      const edit = document.createElement("button");
+      edit.type = "button";
+      edit.className = "btn btn-sm btn-secondary";
+      edit.textContent = t("split_rule_edit");
+      edit.title = splitFullMatchList(rule);
+      edit.addEventListener("click", () => startSplitEdit(rule));
+      ctl.appendChild(edit);
       const del = document.createElement("button");
       del.type = "button";
       del.className = "btn btn-sm btn-danger";
       del.textContent = t("split_rule_delete");
       del.addEventListener("click", async () => {
         const okDel = await confirmAction({ title: t("split_rule_delete"), message: rule.name, danger: true });
-        if (okDel) splitPost({ action: "delete", id: rule.id });
+        if (!okDel) return;
+        // Audit V-05.2: deleting the rule currently loaded in the edit form must
+        // exit edit mode — otherwise "Save changes" would silently re-create it.
+        const okDelPost = await splitPost({ action: "delete", id: rule.id });
+        if (okDelPost && splitEditingId === rule.id) cancelSplitEdit();
       });
       ctl.appendChild(del);
       row.appendChild(ctl);
@@ -7530,32 +7673,48 @@
   async function loadSplitRules() {
     try {
       const data = await api("/api/proxy/split-rules");
-      splitState = { engine: data.engine || "", rules: data.rules || [], nodes: data.nodes || [], presets: data.presets || [] };
+      splitState = { engine: data.engine || "", rules: data.rules || [], nodes: data.nodes || [], groups: data.groups || [], presets: data.presets || [] };
       const badge = $("splitEngineBadge");
       if (badge) badge.textContent = splitState.engine;
-      const nt = $("splitNewTarget");
-      if (nt) {
-        nt.textContent = "";
-        splitState.nodes.filter((n) => n.enabled !== false).forEach((n) => {
-          const op = document.createElement("option");
-          op.value = n.tag;
-          op.textContent = n.name || n.tag;
-          nt.appendChild(op);
-        });
-        const od = document.createElement("option");
-        od.value = "direct";
-        od.textContent = t("split_target_direct");
-        nt.appendChild(od);
-        const ob = document.createElement("option");
-        ob.value = "block";
-        ob.textContent = t("split_target_block");
-        nt.appendChild(ob);
-      }
+      refreshSplitNewTargetSelect();
       renderSplitPresetGrid();
       renderSplitRulesList();
     } catch (e) {
       showToast("err", e.message || String(e));
     }
+  }
+
+  function startSplitEdit(rule) {
+    splitEditingId = rule.id || "";
+    splitEditingRule = rule;
+    $("splitNewName").value = rule.name || "";
+    const m = rule.match || {};
+    const typeKey = ["domain_suffix", "domain", "domain_keyword", "ip_cidr"].find((k) => Array.isArray(m[k]) && m[k].length) || "domain_suffix";
+    splitEditingOrigType = typeKey;  // Audit V-02: remember the loaded match type
+    $("splitNewType").value = typeKey;
+    $("splitNewValues").value = (m[typeKey] || []).join("\n");
+    refreshSplitNewTargetSelect(rule.target || "");
+    updateSplitFormButtons();
+    const nameEl = $("splitNewName");
+    if (nameEl && nameEl.scrollIntoView) nameEl.scrollIntoView({ behavior: "smooth", block: "center" });
+    showToast("ok", t("split_editing_hint").replace("{name}", rule.name || rule.id || ""));
+  }
+
+  function cancelSplitEdit() {
+    splitEditingId = "";
+    splitEditingRule = null;
+    splitEditingOrigType = "";
+    $("splitNewName").value = "";
+    $("splitNewValues").value = "";
+    updateSplitFormButtons();
+    refreshSplitNewTargetSelect();
+  }
+
+  function updateSplitFormButtons() {
+    const addBtn = $("btnSplitAdd");
+    const cancelBtn = $("btnSplitCancelEdit");
+    if (addBtn) addBtn.textContent = splitEditingId ? t("split_btn_update") : t("split_btn_add");
+    if (cancelBtn) cancelBtn.classList.toggle("hidden", !splitEditingId);
   }
 
   async function submitSplitRule() {
@@ -7566,12 +7725,24 @@
     if (!name) { showToast("warn", t("split_rule_name_required")); return; }
     if (!values.length) { showToast("warn", t("split_values_required")); return; }
     if (!target) { showToast("warn", t("split_target_required")); return; }
-    const rid = "c-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+    const rid = splitEditingId || ("c-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
+    // Audit R-05.5/V-02: when editing, KEEP the rule's OTHER match types (a rule
+    // may carry domain_suffix + ip_cidr simultaneously) — but exclude the type
+    // the form originally loaded, so switching e.g. domain_suffix -> domain
+    // replaces instead of leaving the stale suffix behind forever.
+    const origMatch = splitEditingRule && splitEditingRule.id === rid && splitEditingRule.match
+      ? Object.assign({}, splitEditingRule.match) : {};
     const match = {};
+    ["domain_suffix", "domain", "domain_keyword", "ip_cidr"].forEach((k) => {
+      if (k !== type && k !== splitEditingOrigType && Array.isArray(origMatch[k]) && origMatch[k].length) match[k] = origMatch[k];
+    });
     match[type] = values;
-    await splitPost({ action: "upsert", rule: { id: rid, name, enabled: true, preset: "", match, target } });
-    $("splitNewName").value = "";
-    $("splitNewValues").value = "";
+    const base = splitEditingRule && splitEditingRule.id === rid ? Object.assign({}, splitEditingRule) : {};
+    const rule = Object.assign(base, { id: rid, name, enabled: base.enabled !== false, preset: "", match, target });
+    delete rule.target_missing;
+    // Audit F-10.3: only clear the form once the server accepted the change.
+    const ok = await splitPost({ action: "upsert", rule });
+    if (ok) cancelSplitEdit();
   }
 
   document.addEventListener("DOMContentLoaded", () => {
@@ -7579,6 +7750,8 @@
     if (refreshBtn) refreshBtn.addEventListener("click", () => loadSplitRules());
     const addBtn = $("btnSplitAdd");
     if (addBtn) addBtn.addEventListener("click", () => submitSplitRule());
+    const cancelBtn = $("btnSplitCancelEdit");
+    if (cancelBtn) cancelBtn.addEventListener("click", () => cancelSplitEdit());
   });
 
   async function loadGateway(preserveDraft, explicitEngine) {

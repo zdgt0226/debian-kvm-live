@@ -32,13 +32,17 @@ import shutil
 import socket
 import ssl
 import subprocess
+import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import appinfo
+import applog
 import persistence_mgr
 import pm_backup_stream
+
+log = applog.get_logger(__name__)
 
 
 REMOTE_BACKUP_CONF = Path("/etc/appliance/remote-backup.json")
@@ -62,15 +66,18 @@ SAFE_HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 SAFE_BUCKET_RE = re.compile(r"^[a-zA-Z0-9._-]{1,128}$")
 SAFE_REGION_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 SAFE_FIELD_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
-SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,160}$")
+SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,159}$")  # Audit V-07: first char must be alnum/"_" — rejects ".", "..", "-rf"
 # rsync transport validation (argv-list subprocess: no shell involved locally, but the
 # ssh -e string is word-split and the remote path traverses a remote shell, so the
 # accepted character set is deliberately narrow).
 SAFE_RSYNC_KEYPATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,255}$")
-SAFE_RSYNC_DAEMON_RE = re.compile(r"^rsync://[A-Za-z0-9._-]{1,253}(:\d{1,5})?/[A-Za-z0-9._/-]{0,400}$")
-SAFE_RSYNC_SSH_MODULE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}@[A-Za-z0-9._-]{1,253}::[A-Za-z0-9._/-]{0,400}$")
+SAFE_RSYNC_DAEMON_RE = re.compile(r"^rsync://[A-Za-z0-9._-]{1,253}(:\d{1,5})?/[A-Za-z0-9_][A-Za-z0-9._/-]{0,399}$")
+SAFE_RSYNC_SSH_MODULE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}@[A-Za-z0-9._-]{1,253}::[A-Za-z0-9_][A-Za-z0-9._/-]{0,399}$")
 SAFE_RSYNC_SSH_PATH_RE = re.compile(r"^(?:[A-Za-z0-9._-]{1,64}@)?[A-Za-z0-9._-]{1,253}:/[A-Za-z0-9._/-]{0,400}$")
 RSYNC_WORK_DIR = Path("/run/appliance-remote-backup")  # tmpfs — nothing hits persistent storage
+# Audit V-07: module-level constant so tests can patch it instead of touching the
+# real /etc/appliance on the host.
+RSYNC_SSH_DIR = Path("/etc/appliance/rsync-ssh")
 
 
 def _run(cmd: list, timeout: int = 15) -> subprocess.CompletedProcess:
@@ -109,6 +116,9 @@ def _validate_rsync_target(raw: str) -> str:
         raise ValueError("Invalid rsync target: no whitespace allowed (max 512 chars).")
     if t.startswith("-"):
         raise ValueError("Invalid rsync target: must not start with '-'.")
+    # Audit R-02: reject parent-dir traversal segments in any transport form.
+    if "/../" in t or "/.." in t or "::.." in t or t.endswith("/..") or t.startswith("../"):
+        raise ValueError("Invalid rsync target: '..' path segments are not allowed.")
     if t.startswith("rsync://"):
         if not SAFE_RSYNC_DAEMON_RE.match(t):
             raise ValueError("Invalid rsync daemon target (expected rsync://host[:port]/module/path).")
@@ -129,7 +139,7 @@ def _validate_rsync_target(raw: str) -> str:
 def _rsync_ssh_e_args(cfg: dict) -> list:
     """Build the `-e <ssh command>` argv fragment for SSH transports (TOFU + BatchMode)."""
     port = int(cfg.get("rsync_ssh_port") or 22)
-    parts = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=accept-new"]
+    parts = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=accept-new"]
     if port and port != 22:
         parts += ["-p", str(port)]
     key = str(cfg.get("rsync_ssh_key") or "").strip()
@@ -140,10 +150,15 @@ def _rsync_ssh_e_args(cfg: dict) -> list:
     return ["-e", " ".join(parts)]
 
 
-def _rsync_cmd(cfg: dict, args) -> list:
-    """Assemble a full rsync argv (no shell). Daemon targets get no ssh/compression flags."""
+def _rsync_cmd(cfg: dict, args, target_override: str = "") -> list:
+    """Assemble a full rsync argv (no shell). Daemon targets get no ssh/compression flags.
+
+    Audit R-02: ``target_override`` decides the transport for THIS invocation
+    (e.g. restoring from an explicit rsync:// URL while the saved config uses
+    an SSH target) — flags must never be derived from the wrong transport.
+    """
     cmd = ["rsync"] + list(args)
-    target = str(cfg.get("rsync_target") or "")
+    target = str(target_override or cfg.get("rsync_target") or "")
     if not target.startswith("rsync://"):
         if cfg.get("rsync_compress", True):
             cmd.append("-z")
@@ -164,24 +179,49 @@ def _rsync_remote_dir(target: str) -> str:
     return target if target.endswith("/") else target + "/"
 
 
+# Audit R-03: the perms column carries an optional '.'/ '+'/' ' extension char;
+# a single space between perms and size must be enough (do NOT require two).
+RSYNC_LIST_RE = re.compile(
+    r"^(?P<perms>[-dlwsuxtSTgcos][rwxsStT-]{9}[.+]?)\s+"
+    r"(?P<size>[\d,]+)\s+(?P<date>\d{4}[/\-]\d{2}[/\-]\d{2})\s+(?P<time>\d{2}:\d{2}(?::\d{2})?)\s+(?P<name>\S.*)$"
+)
+# Legacy 7-column variant: perms owner group size date time name
+RSYNC_LIST_RE7 = re.compile(
+    r"^(?P<perms>[-dlwsuxtSTgcos][rwxsStT-]{9}[.+]?)\s+(?P<owner>\S+)\s+(?P<group>\S+)\s+"
+    r"(?P<size>[\d,]+)\s+(?P<date>\d{4}[/\-]\d{2}[/\-]\d{2})\s+(?P<time>\d{2}:\d{2}(?::\d{2})?)\s+(?P<name>\S.*)$"
+)
+
+
 def _parse_rsync_list(stdout: str) -> list:
-    """Parse `rsync --list-only` output (permissions owner group size date time name)."""
+    """Parse `rsync --list-only` output.
+
+    Real rsync 3.x emits 5 columns (``perms size date time name``) with
+    thousand separators in sizes (``100,884``); some legacy rsync builds emit
+    7 columns (``perms owner group size date time name``). Both are accepted.
+    Directories, dotfiles and anything outside SAFE_FILENAME_RE are skipped.
+    """
     items = []
     for line in (stdout or "").splitlines():
-        parts = line.split(None, 6)
-        if len(parts) < 7:
+        line = line.strip()
+        if not line or line[0] == "d":
             continue
-        name = parts[6].strip().rstrip("/")
+        m = RSYNC_LIST_RE.match(line) or RSYNC_LIST_RE7.match(line)
+        if not m:
+            continue
+        name = m.group("name").strip().rstrip("/")
         if "/" in name:
             name = name.rsplit("/", 1)[-1]
-        if not name or name in (".", ".."):
+        if not name or name.startswith(".") or name in (".", ".."):
             continue
         try:
-            size = int(parts[3])
+            size = int(m.group("size").replace(",", ""))
         except ValueError:
             size = 0
         if name.endswith(".tar.gz") and SAFE_FILENAME_RE.match(name):
-            items.append({"name": name, "size": size, "last_modified": f"{parts[4]} {parts[5]}"})
+            # Audit R-03: normalize rsync's native '2026/12/11' dates to ISO-8601
+            # so mixed-format listings still sort newest-first ('/' > '-' otherwise).
+            norm_date = m.group("date").replace("/", "-")
+            items.append({"name": name, "size": size, "last_modified": f"{norm_date} {m.group('time')}"})
     items.sort(key=lambda x: (x.get("last_modified") or "", x["name"]), reverse=True)
     return items
 
@@ -495,6 +535,15 @@ def reconcile_remote_backup_timer(cfg: dict = None) -> dict:
 def save_remote_backup_config(patch: dict) -> dict:
     with persistence_mgr.config_lock():
         cfg = _normalize_and_merge_config(patch)
+        # Audit R-11/V-07: pre-create the persisted SSH key directory (Tier 1 via
+        # persist.manifest 'etc/appliance/rsync-ssh') so users have an obvious
+        # place for keys that survive RAM-only reboots. Best-effort only.
+        if cfg.get("provider") == "rsync" or str(cfg.get("rsync_target") or "").strip():
+            try:
+                RSYNC_SSH_DIR.mkdir(parents=True, exist_ok=True)
+                os.chmod(RSYNC_SSH_DIR, 0o700)
+            except OSError as exc:
+                log.warning("could not pre-create %s: %s", RSYNC_SSH_DIR, exc)
         REMOTE_BACKUP_CONF.parent.mkdir(parents=True, exist_ok=True)
         tmp = REMOTE_BACKUP_CONF.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -993,8 +1042,12 @@ def push_remote_backup(trigger: str = "manual") -> dict:
             remote_dir = _rsync_remote_dir(cfg["rsync_target"])
             work = RSYNC_WORK_DIR
             work.mkdir(parents=True, exist_ok=True)
-            tmp_tar = work / (".push-" + filename)
-            tmp_sha = work / (".push-" + filename + ".sha256")
+            # Stage under the REAL filename inside a per-push temp dir so the remote
+            # object lands at remote_dir/filename (not .push-filename) and concurrent
+            # pushes never collide on shared temp names.
+            stage = Path(tempfile.mkdtemp(prefix="push-", dir=str(work)))
+            tmp_tar = stage / filename
+            tmp_sha = stage / (filename + ".sha256")
             try:
                 tmp_tar.write_bytes(raw)
                 os.chmod(tmp_tar, 0o600)
@@ -1017,6 +1070,10 @@ def push_remote_backup(trigger: str = "manual") -> dict:
                         _p.unlink()
                     except OSError:
                         pass
+                try:
+                    stage.rmdir()
+                except OSError:
+                    pass
 
         else:
             # Custom HTTP storage
@@ -1086,31 +1143,41 @@ def restore_remote_backup(filename: str = "") -> dict:
         if not (200 <= st < 300):
             raise RuntimeError(f"S3 / R2 GET failed (HTTP {st}).")
     elif prov == "rsync":
+        # Validate/construct the remote URL FIRST (never derive local names from raw
+        # input), then stage into a NamedTemporaryFile with --max-size so an
+        # oversized remote object can never fill the /run tmpfs before we reject it.
+        if not isinstance(target_name, str) or not target_name.strip():
+            raise ValueError("Valid backup filename (or full rsync:// URL) is required for rsync restore.")
+        target_name = target_name.strip()
+        if target_name.startswith("rsync://"):
+            url = _validate_rsync_target(target_name)
+        else:
+            if not SAFE_FILENAME_RE.match(target_name):
+                raise ValueError("Valid backup filename (or full rsync:// URL) is required for rsync restore.")
+            url = _rsync_remote_dir(cfg["rsync_target"]) + target_name
         work = RSYNC_WORK_DIR
         work.mkdir(parents=True, exist_ok=True)
-        tmp = work / (".restore-" + SAFE_FILENAME_RE.match((target_name or "state.tar.gz")).group(0))
-        url = ""
+        # Audit R-02: do NOT pre-create the destination with mkstemp() — a
+        # 0-byte target + --max-size makes rsync skip the transfer SILENTLY
+        # (exit 0, no output) and we would feed b"" to the tar validator.
+        stage = Path(tempfile.mkdtemp(prefix="restore-", dir=str(work)))
+        tmp = stage / "state.tar.gz"
         try:
-            if target_name.startswith("rsync://"):
-                url = _validate_rsync_target(target_name)
-            else:
-                if not target_name or not SAFE_FILENAME_RE.match(target_name):
-                    raise ValueError("Valid backup filename (or full rsync:// URL) is required for rsync restore.")
-                url = _rsync_remote_dir(cfg["rsync_target"]) + target_name
-            r = _run_rsync(_rsync_cmd(cfg, ["--times", "--timeout=120"]) + [url, str(tmp)], timeout=150)
+            cmd = _rsync_cmd(cfg, ["--times", "--timeout=120", f"--max-size={persistence_mgr.MAX_STATE_UPLOAD_BYTES}"], target_override=url) + [url, str(tmp)]
+            r = _run_rsync(cmd, timeout=150)
             if r.returncode != 0:
                 raise RuntimeError(f"rsync restore failed: {(r.stderr or r.stdout).strip()[:200] or 'unknown error'}")
-            if not tmp.is_file():
-                raise RuntimeError("rsync restore produced no file.")
+            if not tmp.is_file() or tmp.stat().st_size == 0:
+                raise ValueError(
+                    f"Remote backup is empty or exceeds the {persistence_mgr.MAX_STATE_UPLOAD_BYTES} byte limit (rsync skipped it).")
             size = tmp.stat().st_size
+            # Audit V-07: defence-in-depth re-check (rsync --max-size already
+            # caps the transfer; never trust a single guard).
             if size > persistence_mgr.MAX_STATE_UPLOAD_BYTES:
                 raise ValueError(f"Remote backup too large ({size} bytes > {persistence_mgr.MAX_STATE_UPLOAD_BYTES} bytes).")
             raw = tmp.read_bytes()
         finally:
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+            shutil.rmtree(stage, ignore_errors=True)
     else:
         if target_name.startswith(("http://", "https://")):
             url = _validate_http_url(target_name, "Restore URL")

@@ -20,6 +20,8 @@ import tempfile
 from pathlib import Path
 
 import applog
+import gw_common
+import metrics_logs_mgr
 
 log = applog.get_logger(__name__)
 
@@ -247,40 +249,132 @@ def _atomic_save(cfg: dict):
                 pass
 
 
+def _effective_targets(profile) -> dict:
+    """Outbound tags that actually exist after engine compilation (audit R-04).
+
+    Mirrors ``sb_compile`` exactly: per-engine protocol whitelist, node enabled
+    flags, urltest group resolution (first-group fallback / zero-member skip)
+    and mirage-rs dropping selector+urltest when no compatible node exists.
+    Returns ``{"valid": set[str], "nodes": [dict], "groups": [dict]}``.
+    """
+    import sb_compile
+    import sb_profile as _sbp
+
+    try:
+        p = _sbp.normalize_gateway_profile(profile)
+    except Exception:
+        p = profile if isinstance(profile, dict) else {}
+    eng = str(p.get("engine") or "sing-box").strip()
+    if eng not in ("sing-box", "sing-box-ebpf", "mirage-rs"):
+        eng = "sing-box"
+    supported = (sb_compile.MIRAGE_SUPPORTED_NODE_TYPES if eng == "mirage-rs"
+                 else sb_compile.SINGBOX_SUPPORTED_NODE_TYPES)
+    compat = []
+    nodes_out = []
+    for n in p.get("nodes") or []:
+        if not isinstance(n, dict) or n.get("enabled") is False:
+            continue
+        tag = str(n.get("tag") or "").strip()
+        if not tag:
+            continue
+        ntype = str(n.get("type") or "").lower()
+        nodes_out.append({
+            "tag": tag,
+            "name": str(n.get("name") or tag).strip(),
+            "type": ntype,
+            "enabled": True,
+            "routable": ntype in supported and ntype != "shadowtls",
+        })
+        if ntype in supported:
+            compat.append(n)
+    # urltest groups: identical resolution call as compile_to_singbox/mirage()
+    ut_tags = set()
+    has_compat = bool(compat)
+    try:
+        if eng == "mirage-rs":
+            # mirage-rs emits NO selector/urltest when no compatible node exists
+            if has_compat:
+                _, active_ut, _w = sb_compile._resolve_all_urltest_groups(
+                    p.get("urltest_groups") or [], compat,
+                    fallback_first=[str(compat[0].get("tag") or "").strip()])
+                ut_tags = set(active_ut)
+        else:
+            _, active_ut, _w = sb_compile._resolve_all_urltest_groups(
+                p.get("urltest_groups") or [], compat, fallback_first=["direct"])
+            ut_tags = set(active_ut)
+    except Exception as exc:
+        log.warning("urltest target resolution failed (%s); falling back to node tags", exc)
+    sel_valid = has_compat if eng == "mirage-rs" else True
+    groups = p.get("groups") if isinstance(p.get("groups"), dict) else {}
+    sel_tag = str(groups.get("selector_tag") or "").strip()
+    groups_out = []
+    if sel_tag and sel_valid:
+        groups_out.append({"tag": sel_tag, "name": sel_tag, "kind": "selector"})
+    for g in p.get("urltest_groups") or []:
+        if isinstance(g, dict):
+            gtag = str(g.get("tag") or "").strip()
+            if gtag and gtag in ut_tags:
+                groups_out.append({"tag": gtag, "name": str(g.get("name") or gtag).strip() or gtag, "kind": "urltest"})
+    valid = {n["tag"] for n in nodes_out if n["routable"]} | ut_tags
+    if sel_tag and sel_valid:
+        valid.add(sel_tag)
+    return {"valid": valid, "nodes": nodes_out, "groups": groups_out}
+
+
 def _node_tags(profile) -> set:
-    tags = set()
-    for n in profile.get("nodes") or []:
-        if isinstance(n, dict):
-            tag = str(n.get("tag") or "").strip()
-            if tag:
-                tags.add(tag)
-    return tags
+    """Valid split-rule targets, mirroring what the engine actually compiles.
+
+    Audit F-09/R-04: only enabled nodes whose protocol the active engine
+    supports (shadowtls underlay excluded), plus selector/urltest groups that
+    survive compilation. Subscriptions churn node names constantly — groups
+    stay stable, but dead groups are filtered by ``_effective_targets``.
+    """
+    return _effective_targets(profile)["valid"]
+
+
+def _profile_groups(profile) -> list:
+    """Selectable proxy groups (selector + urltest) that exist post-compile."""
+    return _effective_targets(profile)["groups"]
 
 
 # ---------------------------------------------------------------------------
 # Mutations (each returns the new full config; callers decide on re-apply)
 # ---------------------------------------------------------------------------
 def upsert_split_rule(rule, profile) -> dict:
-    cfg = load_split_rules()
-    valid_tags = _node_tags(profile)
-    norm = validate_rule(rule, valid_tags | set(SPECIAL_TARGETS))
-    rules = [r for r in cfg["rules"] if r.get("id") != norm["id"]]
-    rules.append(norm)
-    if len(rules) > MAX_RULE_COUNT:
-        raise ValueError(f"too many split rules (max {MAX_RULE_COUNT})")
-    cfg["rules"] = rules
-    _atomic_save(cfg)
+    with gw_common._config_lock():
+        cfg = load_split_rules()
+        valid_tags = _node_tags(profile)
+        rid = str((rule or {}).get("id") or "").strip()
+        existing = next((r for r in cfg["rules"] if str(r.get("id") or "") == rid), None) if rid else None
+        allowed = valid_tags | set(SPECIAL_TARGETS)
+        if existing is not None and not bool((rule or {}).get("enabled", True)):
+            # Audit V-04: toggling an EXISTING (possibly orphaned) rule off must
+            # succeed without re-validating its vanished target; re-enabling a
+            # rule still requires a valid target.
+            allowed.add(str(existing.get("target") or ""))
+        norm = validate_rule(rule, allowed)
+        if existing is not None:
+            # Audit V-06.1: replace IN PLACE — editing a rule must never move it
+            # to the end of the list and thereby change match precedence.
+            rules = [norm if str(r.get("id") or "") == rid else r for r in cfg["rules"]]
+        else:
+            rules = cfg["rules"] + [norm]
+        if len(rules) > MAX_RULE_COUNT:
+            raise ValueError(f"too many split rules (max {MAX_RULE_COUNT})")
+        cfg["rules"] = rules
+        _atomic_save(cfg)
     return cfg
 
 
 def delete_split_rule(rule_id, profile) -> dict:
-    cfg = load_split_rules()
-    rid = str(rule_id or "").strip()
-    before = len(cfg["rules"])
-    cfg["rules"] = [r for r in cfg["rules"] if str(r.get("id") or "") != rid]
-    if len(cfg["rules"]) == before:
-        raise ValueError(f"unknown split rule id '{rid}'")
-    _atomic_save(cfg)
+    with gw_common._config_lock():
+        cfg = load_split_rules()
+        rid = str(rule_id or "").strip()
+        before = len(cfg["rules"])
+        cfg["rules"] = [r for r in cfg["rules"] if str(r.get("id") or "") != rid]
+        if len(cfg["rules"]) == before:
+            raise ValueError(f"unknown split rule id '{rid}'")
+        _atomic_save(cfg)
     return cfg
 
 
@@ -288,31 +382,35 @@ def set_preset(key, target, enabled, profile) -> dict:
     """Enable/update/disable/remove a preset rule (one rule per preset key)."""
     if key not in PRESET_KEYS:
         raise ValueError(f"unknown preset '{key}'")
-    cfg = load_split_rules()
-    existing = next((r for r in cfg["rules"] if str(r.get("preset") or "") == key), None)
-    if not enabled:
-        if existing:
-            existing["enabled"] = False
-            _atomic_save(cfg)
-        return cfg
-    preset = PRESETS[key]
-    tgt = str(target or preset["default_target"] or "").strip()
-    if not tgt:
-        raise ValueError("target is required for this preset (pick a node)")
-    rule = {
-        "id": f"preset-{key.replace('_', '-')}",
-        "name": f"preset:{key}",
-        "enabled": True,
-        "preset": key,
-        "match": {"domain_suffix": list(preset["domains"])},
-        "target": _valid_target(tgt, _node_tags(profile) | set(SPECIAL_TARGETS)),
-    }
-    rules = [r for r in cfg["rules"] if str(r.get("id") or "") != rule["id"]]
-    rules.append(rule)
-    if len(rules) > MAX_RULE_COUNT:
-        raise ValueError(f"too many split rules (max {MAX_RULE_COUNT})")
-    cfg["rules"] = rules
-    _atomic_save(cfg)
+    with gw_common._config_lock():
+        cfg = load_split_rules()
+        existing = next((r for r in cfg["rules"] if str(r.get("preset") or "") == key), None)
+        if not enabled:
+            if existing:
+                existing["enabled"] = False
+                _atomic_save(cfg)
+            return cfg
+        preset = PRESETS[key]
+        tgt = str(target or preset["default_target"] or "").strip()
+        if not tgt:
+            raise ValueError("target is required for this preset (pick a node)")
+        rule = {
+            "id": f"preset-{key.replace('_', '-')}",
+            "name": f"preset:{key}",
+            "enabled": True,
+            "preset": key,
+            "match": {"domain_suffix": list(preset["domains"])},
+            "target": _valid_target(tgt, _node_tags(profile) | set(SPECIAL_TARGETS)),
+        }
+        # Audit V-06.1: update presets in place (list order = match precedence).
+        idx = next((i for i, r in enumerate(cfg["rules"]) if str(r.get("id") or "") == rule["id"]), None)
+        if idx is None:
+            if len(cfg["rules"]) >= MAX_RULE_COUNT:
+                raise ValueError(f"too many split rules (max {MAX_RULE_COUNT})")
+            cfg["rules"] = cfg["rules"] + [rule]
+        else:
+            cfg["rules"][idx] = rule
+        _atomic_save(cfg)
     return cfg
 
 
@@ -330,8 +428,9 @@ def replace_all_rules(rules, profile) -> dict:
             raise ValueError(f"duplicate rule id '{norm['id']}'")
         seen.add(norm["id"])
         out.append(norm)
-    cfg = {"schema_version": SCHEMA_VERSION, "rules": out}
-    _atomic_save(cfg)
+    with gw_common._config_lock():
+        cfg = {"schema_version": SCHEMA_VERSION, "rules": out}
+        _atomic_save(cfg)
     return cfg
 
 
@@ -376,34 +475,43 @@ def expand_split_rules(profile) -> list:
 def get_split_overview(engine: str = "") -> dict:
     import gw_profile
 
-    eng = str(engine or "").strip()
-    if eng not in ("sing-box", "sing-box-ebpf", "mirage-rs"):
-        eng = gw_profile.load_gateway_profile("sing-box").get("engine", "sing-box")
-        if eng not in ("sing-box", "sing-box-ebpf", "mirage-rs"):
-            eng = "sing-box"
+    eng = gw_profile.resolve_active_engine(engine)
     profile = gw_profile.load_gateway_profile(eng)
     cfg = load_split_rules()
-    valid_tags = _node_tags(profile) | set(SPECIAL_TARGETS)
-    nodes = []
-    for n in profile.get("nodes") or []:
-        if isinstance(n, dict) and str(n.get("tag") or "").strip():
-            nodes.append({
-                "tag": str(n.get("tag") or "").strip(),
-                "name": str(n.get("name") or n.get("tag") or "").strip(),
-                "type": str(n.get("type") or "").strip(),
-                "enabled": bool(n.get("enabled", True)),
-            })
+    eff = _effective_targets(profile)
+    valid_tags = eff["valid"] | set(SPECIAL_TARGETS)
+    nodes = eff["nodes"]
     rules_out = []
     for r in cfg["rules"]:
-        try:
-            norm = validate_rule(r, valid_tags)
-        except ValueError:
+        if not isinstance(r, dict):
             continue
-        rules_out.append(norm)
+        try:
+            rules_out.append(validate_rule(r, valid_tags))
+        except ValueError as exc:
+            # Audit F-09: keep rules whose target node vanished (subscription
+            # churn) visible with a flag so the UI can warn/fix/remove them.
+            # Audit V-10.1: only unknown TARGETS get target_missing; other
+            # validation failures (corrupt match fields) are flagged invalid.
+            match = r.get("match") if isinstance(r.get("match"), dict) else {}
+            entry = {
+                "id": str(r.get("id") or ""),
+                "name": str(r.get("name") or r.get("id") or "?"),
+                "enabled": bool(r.get("enabled", True)),
+                "preset": str(r.get("preset") or ""),
+                "match": match,
+                "target": str(r.get("target") or ""),
+            }
+            if str(r.get("target") or "").strip() not in valid_tags:
+                entry["target_missing"] = True
+            else:
+                entry["invalid"] = True
+                log.warning("split rule '%s' failed validation (%s)", entry.get("id") or "?", exc)
+            rules_out.append(entry)
     return {
         "engine": eng,
         "rules": rules_out,
         "nodes": nodes,
+        "groups": eff["groups"],
         "presets": [
             {"key": k, "default_target": v["default_target"], "domain_count": len(v["domains"])}
             for k, v in PRESETS.items()
@@ -420,40 +528,77 @@ def apply_split_action(payload, engine: str = "", activate: bool = True) -> dict
       {"action": "preset", "key": "...", "target": "...", "enabled": bool}
       {"action": "replace_all", "rules": [...]}
     """
+    import gw_binaries
     import gw_profile
+    import gw_proxy
 
     if not isinstance(payload, dict):
         raise ValueError("payload must be an object")
     action = str(payload.get("action") or "").strip()
-    eng = str(engine or payload.get("engine") or "").strip()
-    if eng not in ("sing-box", "sing-box-ebpf", "mirage-rs"):
-        eng = gw_profile.load_gateway_profile("sing-box").get("engine", "sing-box")
-        if eng not in ("sing-box", "sing-box-ebpf", "mirage-rs"):
-            eng = "sing-box"
-    profile = gw_profile.load_gateway_profile(eng)
+    eng = gw_profile.resolve_active_engine(str(engine or payload.get("engine") or "").strip())
 
-    if action == "upsert":
-        cfg = upsert_split_rule(payload.get("rule"), profile)
-    elif action == "delete":
-        cfg = delete_split_rule(payload.get("id"), profile)
-    elif action == "preset":
-        cfg = set_preset(str(payload.get("key") or ""), payload.get("target"),
-                         bool(payload.get("enabled", True)), profile)
-    elif action == "replace_all":
-        cfg = replace_all_rules(payload.get("rules"), profile)
-    else:
-        raise ValueError(f"unknown split-rule action '{action}'")
+    result = {"ok": True, "engine": eng, "rules": [], "applied": False,
+              "engine_running": False, "warnings": []}
+    # Audit R-01: ONE lock scope around read -> mutate -> compile -> persist so
+    # concurrent save-config / subscription refreshes cannot interleave.
+    with gw_common._config_lock():
+        profile = gw_profile.load_gateway_profile(eng)
 
-    result = {"ok": True, "engine": eng, "rules": cfg["rules"], "applied": False, "warnings": []}
-    try:
-        full = gw_profile.load_gateway_profile(eng)
-        comp = gw_profile.compile_gateway_profile(full, engine=eng)
-        result["warnings"] = list(comp.get("warnings") or [])
-        if activate:
-            ap = gw_profile.apply_gateway_profile(full, engine=eng, activate=True)
-            result["applied"] = bool(ap.get("ok"))
-            result["activation"] = ap
-    except Exception as exc:
-        log.warning("split-rule post-apply failed (%s)", exc)
-        result["warnings"].append(f"rules saved but apply failed: {exc}")
+        if action == "upsert":
+            cfg = upsert_split_rule(payload.get("rule"), profile)
+        elif action == "delete":
+            cfg = delete_split_rule(payload.get("id"), profile)
+        elif action == "preset":
+            cfg = set_preset(str(payload.get("key") or ""), payload.get("target"),
+                             bool(payload.get("enabled", True)), profile)
+        elif action == "replace_all":
+            cfg = replace_all_rules(payload.get("rules"), profile)
+        else:
+            raise ValueError(f"unknown split-rule action '{action}'")
+        result["rules"] = cfg["rules"]
+
+        try:
+            st = metrics_logs_mgr.read_proxy_status()
+            result["engine_running"] = bool(st.get("running")) and st.get("active_engine") == eng
+        except Exception as exc:
+            log.warning("proxy status read failed (%s)", exc)
+            result["engine_running"] = False
+        live = bool(activate) and result["engine_running"]
+        bin_eng = "sing-box" if eng in ("sing-box", "sing-box-ebpf") else "mirage-rs"
+        # Audit V-03: ONE compile+persist path for both live and down engines.
+        # profile.json is NEVER rewritten here (R-01) — only the engine's
+        # config.json is refreshed, then hot-activated when the engine runs.
+        try:
+            comp = gw_profile.compile_gateway_profile(profile, engine=eng)
+            gw_proxy.save_proxy_config(bin_eng, comp["content"])
+            result["warnings"].extend(comp.get("warnings") or [])
+        except Exception as exc:
+            log.warning("split-rule recompile failed (%s)", exc)
+            result["warnings"].append(f"rules saved but recompile failed: {exc}")
+            return result
+
+        if not gw_binaries.get_binary_info(bin_eng).get("installed"):
+            result["warnings"].append(
+                f"{bin_eng} binary is not installed yet; rules will apply on first start after install.")
+            return result
+        # Audit V-01/V-10.2: check_proxy_config() RAISES on failure and returns
+        # {"ok": True, "message": ...} on success — never echo its success text
+        # as a user warning; real check failures get their own clear label.
+        try:
+            gw_proxy.check_proxy_config(bin_eng)
+        except Exception as exc:
+            log.warning("split-rule config check failed (%s)", exc)
+            result["warnings"].append(f"rules saved and compiled, but config check failed: {exc}")
+            return result
+        if live:
+            # Audit F-06: hot-apply only when the target engine is running.
+            try:
+                sw = gw_proxy.switch_proxy_engine(eng)
+                result["applied"] = bool(sw.get("ok", True))
+                sw_msg = str(sw.get("message") or "").strip()
+                if sw_msg:
+                    result["warnings"].append(sw_msg)
+            except Exception as exc:
+                log.warning("split-rule hot-apply failed (%s)", exc)
+                result["warnings"].append(f"rules saved but hot-apply failed: {exc}")
     return result

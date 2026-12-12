@@ -127,6 +127,8 @@ DEFAULT_MANIFEST = {
         "etc/ssh/ssh_host_ecdsa_key.pub",
         "etc/ssh/sshd_config.d/10-appliance-init.conf",
         "root/.ssh/authorized_keys",
+        "root/.ssh/known_hosts",
+        "etc/appliance/rsync-ssh",
         "etc/live/config.conf.d/99-appliance-noautologin.conf",
         "etc/systemd/network",
         "etc/wireguard",

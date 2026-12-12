@@ -67,6 +67,7 @@ import fw_rules
 import fw_nft
 import fw_routing
 import gw_splitrules
+import metrics_logs_mgr
 
 
 def _load_appliance_web():
@@ -2373,15 +2374,29 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         cmd_nz = rbm._rsync_cmd(dict(cfg, rsync_compress=False), ["--list-only"])
         self.assertNotIn("-z", cmd_nz)
 
-        # 5. list parsing
-        out = ("-rw-r--r-- root root 12345 2026/12/11 08:00:00 state-host-20260101.tar.gz\n"
-               "drwxr-xr-x root root 4096 2026/12/10 08:00:00 olddir/\n"
-               "-rw-r--r-- root root 999 2026/12/09 08:00:00 notes.txt\n")
+        # 5. list parsing: real rsync 3.x emits 5 columns with comma'd sizes;
+        # legacy 7-column output must also parse (audit F-02)
+        out = ("-rw-r--r--        12,345 2026-12-11 08:00:00 state-host-20260101.tar.gz\n"
+               "-rw-r--r--           12345 2026-12-11 08:00:00 state-host-20251231.tar.gz\n"
+               "drwxr-xr-x               0 2026-12-10 08:00:00 olddir/\n"
+               "-rw-r--r--             999 2026-12-09 08:00:00 notes.txt\n"
+               "-rw-r--r--             500 2026-12-08 08:00:00 .push-state.tar.gz\n"
+               "-rw-r--r-- root root 12345 2026-12-07 08:00:00 state-host-20251207.tar.gz\n")
         items = rbm._parse_rsync_list(out)
-        self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]["name"], "state-host-20260101.tar.gz")
+        names = [i["name"] for i in items]
+        self.assertEqual(names, ["state-host-20260101.tar.gz", "state-host-20251231.tar.gz", "state-host-20251207.tar.gz"])
         self.assertEqual(items[0]["size"], 12345)
-        self.assertEqual(items[0]["last_modified"], "2026/12/11 08:00:00")
+        self.assertEqual(items[0]["last_modified"], "2026-12-11 08:00:00")
+        self.assertNotIn("notes.txt", names)
+        self.assertNotIn(".push-state.tar.gz", names)  # dotfiles excluded (audit F-02/F-18)
+
+        # 5b. daemon target regex requires a non-empty module path (audit F-18)
+        with self.assertRaises(ValueError):
+            rbm._validate_rsync_target("rsync://backup.lan/")
+        self.assertEqual(rbm._validate_rsync_target("rsync://backup.lan/kvm/"), "rsync://backup.lan/kvm/")
+
+        # 5c. ssh -e carries ConnectTimeout (audit F-11)
+        self.assertIn("ConnectTimeout=10", rbm._rsync_ssh_e_args(cfg)[1])
 
         # 6. test_remote_backup: daemon success, missing-dir tolerated, hard failure raises
         calls = []
@@ -2408,8 +2423,8 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 rbm.test_remote_backup({"provider": "rsync", "rsync_target": "rsync://backup.lan/kvm"})
 
-        # 7. list_remote_backups parses saved config + mock output
-        listing_out = "-rw-r--r-- root root 123 2026/12/11 08:00:00 state-host-20260101.tar.gz\n"
+        # 7. list_remote_backups parses saved config + mock output (5-column real format)
+        listing_out = "-rw-r--r--         123 2026-12-11 08:00:00 state-host-20260101.tar.gz\n"
         def fake_list_run(cmd, timeout=15):
             self.assertIn("--list-only", cmd)
             return _sp.CompletedProcess(cmd, 0, listing_out, "")
@@ -2447,8 +2462,41 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 self.assertIn("--mkpath", push_calls[0])
                 self.assertEqual(push_calls[0][0], "rsync")
                 self.assertIn("-e", push_calls[0])
+                # Audit F-03: staged source must carry the REAL filename so the
+                # remote object lands at remote_dir/filename (not .push-*)
+                staged = Path(push_calls[0][-2])
+                self.assertEqual(staged.name, res["filename"])
+                self.assertFalse(staged.name.startswith("."))
                 # tmp staging files cleaned up
                 self.assertFalse(work.exists() and any(work.iterdir()))
+
+        # 8b. restore_remote_backup: rsync:// URL target, bare filename, invalid
+        # name rejection, --max-size guard (audit F-04/F-11)
+        with tempfile.TemporaryDirectory() as td:
+            rb_conf = Path(td) / "remote-backup.json"
+            rb_conf.write_text(json.dumps({"enabled": True, "provider": "rsync", "rsync_target": "rsync://backup.lan/kvm/", "rsync_compress": False}), encoding="utf-8")
+            restore_calls = []
+            def fake_restore_run(cmd, timeout=15):
+                restore_calls.append(cmd)
+                Path(cmd[-1]).write_bytes(b"\x1f\x8bRESTORED")
+                return _sp.CompletedProcess(cmd, 0, "", "")
+            with mock.patch.object(rbm, "REMOTE_BACKUP_CONF", rb_conf), \
+                 mock.patch.object(rbm, "RSYNC_WORK_DIR", Path(td) / "rsync-work"), \
+                 mock.patch.object(rbm, "_run_rsync", side_effect=fake_restore_run), \
+                 mock.patch.object(pm_backup_stream, "import_state_bytes", return_value={"ok": True, "device": "/dev/sda2", "file_count": 1}):
+                raw = rbm.restore_remote_backup("state-host-20260101.tar.gz")
+                self.assertTrue(raw["ok"])
+                self.assertIn(f"--max-size={persistence_mgr.MAX_STATE_UPLOAD_BYTES}", restore_calls[0])
+                # full rsync:// URL target must not crash (was AttributeError before F-04 fix)
+                restore_calls.clear()
+                raw2 = rbm.restore_remote_backup("rsync://backup.lan/kvm/state-host-20260101.tar.gz")
+                self.assertTrue(raw2["ok"])
+                self.assertIn("rsync://backup.lan/kvm/state-host-20260101.tar.gz", restore_calls[0])
+            with mock.patch.object(rbm, "REMOTE_BACKUP_CONF", rb_conf):
+                with self.assertRaises(ValueError):
+                    rbm.restore_remote_backup("bad name; rm -rf /")
+                with self.assertRaises(ValueError):
+                    rbm.restore_remote_backup("")
 
         # 9. Pruning skipped for rsync (no remote delete API)
         cfg_r = dict(d, provider="rsync", filename_mode="timestamped", keep_count=3)
@@ -2467,6 +2515,100 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         i18n = (share / "i18n.js").read_text(encoding="utf-8")
         for k in ("rb_prov_rsync", "rb_rsync_target", "rb_rsync_ssh_port", "rb_rsync_ssh_key", "rb_rsync_compress", "rb_rsync_note"):
             self.assertEqual(i18n.count(k + ":"), 2, f"i18n key {k} must exist in en+zh")
+
+    def test_rsync_list_parse_edges_and_restore_guards(self):
+        # Audit V-08: persist the R-02/R-03 boundary regressions as unit tests.
+        import subprocess as _sp
+        import remote_backup_mgr as rbm
+
+        # 1. list parsing: single space + ACL '+' + slash dates + mixed formats
+        out = ("-rw-r--r-- 12,345,678,901 2026/12/11 08:00:00 state-big.tar.gz\n"
+               "-rw-r--r--+ 12345 2026-12-10 08:00:00 state-acl.tar.gz\n"
+               "-rw-r--r-- root root 999 2026-12-09 08:00:00 state-legacy.tar.gz\n")
+        items = rbm._parse_rsync_list(out)
+        self.assertEqual([i["name"] for i in items], ["state-big.tar.gz", "state-acl.tar.gz", "state-legacy.tar.gz"])
+        self.assertEqual(items[0]["last_modified"], "2026-12-11 08:00:00", "slash date normalized to ISO (R-03)")
+        self.assertEqual(items[0]["size"], 12345678901)
+
+        # 2. target validation: empty module name and '..' traversal rejected
+        for bad in ["rsync://host/", "user@host::", "user@host::/../etc", "rsync://h/../mod", "rsync://h/mod/../x", "rsync://h/-bad"]:
+            with self.assertRaises(ValueError, msg=bad):
+                rbm._validate_rsync_target(bad)
+
+        # 3. filename regex rejects ".", "..", "-rf" (V-07)
+        for bad in [".", "..", "-rf", ".hidden"]:
+            self.assertIsNone(rbm.SAFE_FILENAME_RE.match(bad), bad)
+
+        # 4. restore: SSH config + full rsync:// URL -> NO -z and NO -e in argv
+        with tempfile.TemporaryDirectory() as td:
+            rb_conf = Path(td) / "remote-backup.json"
+            rb_conf.write_text(json.dumps({"enabled": True, "provider": "rsync", "rsync_target": "alice@nas::kvm/", "rsync_compress": True}), encoding="utf-8")
+            calls = []
+            def fake_run(cmd, timeout=15):
+                calls.append(cmd)
+                Path(cmd[-1]).write_bytes(b"\x1f\x8bRESTORED")
+                return _sp.CompletedProcess(cmd, 0, "", "")
+            with mock.patch.object(rbm, "REMOTE_BACKUP_CONF", rb_conf), \
+                 mock.patch.object(rbm, "RSYNC_WORK_DIR", Path(td) / "work"), \
+                 mock.patch.object(rbm, "_run_rsync", side_effect=fake_run), \
+                 mock.patch.object(pm_backup_stream, "import_state_bytes", return_value={"ok": True, "device": "/dev/sda2", "file_count": 1}):
+                rbm.restore_remote_backup("rsync://backup.lan/kvm/state-x.tar.gz")
+                self.assertNotIn("-z", calls[0], "daemon restore must not compress via ssh flags")
+                self.assertNotIn("-e", calls[0], "daemon restore must not use ssh -e")
+                rbm.restore_remote_backup("state-y.tar.gz")
+                self.assertIn("-z", calls[1])
+                self.assertIn("-e", calls[1])
+                # 5. rsync --max-size silent skip (rc=0, no file) -> explicit error
+                calls.clear()
+                def silent_run(cmd, timeout=15):
+                    calls.append(cmd)
+                    return _sp.CompletedProcess(cmd, 0, "", "")
+                with mock.patch.object(rbm, "_run_rsync", side_effect=silent_run):
+                    with self.assertRaises(ValueError) as ctx:
+                        rbm.restore_remote_backup("state-z.tar.gz")
+                    self.assertIn("empty", str(ctx.exception))
+                # 6. dangerous names rejected before any transport
+                for bad in [".", "..", "-rf"]:
+                    with self.assertRaises(ValueError):
+                        rbm.restore_remote_backup(bad)
+                # 7. RSYNC_SSH_DIR is patchable (no host pollution) and 0700
+                sshdir = Path(td) / "rsync-ssh"
+                with mock.patch.object(rbm, "RSYNC_SSH_DIR", sshdir), \
+                     mock.patch.object(rbm, "reconcile_remote_backup_timer", return_value={}):
+                    rbm.save_remote_backup_config({"enabled": True, "provider": "rsync", "rsync_target": "alice@nas::kvm/"})
+                self.assertTrue(sshdir.is_dir())
+                self.assertEqual(sshdir.stat().st_mode & 0o777, 0o700)
+
+    def test_dns_and_hijack_rules_stay_in_front_of_reject_splits(self):
+        # Audit V-06.2: protocol (str OR list) DNS rules and action:'hijack-dns'
+        # rules must be classified as FRONT rules, never demoted behind reject
+        # split rules.
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "split-rules.json"
+            path.write_text(json.dumps({"schema_version": 1, "rules": [
+                {"id": "c-ad", "name": "ad", "enabled": True, "preset": "", "match": {"domain": ["doubleclick.net"]}, "target": "block"},
+            ]}))
+            profile = sb_profile.default_gateway_profile("sing-box")
+            profile["route"]["rules"].append({"kind": "hijack-dns", "inbound": "dns-in", "enabled": True})
+            profile["route"]["rules"].append({"kind": "route", "protocol": ["dns"], "outbound": "direct", "enabled": True})
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
+                comp = gw_profile.compile_gateway_profile(profile, engine="sing-box")
+            rules = json.loads(comp["content"])["route"]["rules"]
+
+            def idx_of(needle):
+                for i, r in enumerate(rules):
+                    if needle in json.dumps(r):
+                        return i
+                return -1
+
+            i_reject = idx_of("doubleclick.net")
+            i_hijack = idx_of("hijack-dns")
+            i_proto = idx_of('"dns"')
+            self.assertGreater(i_reject, -1)
+            self.assertGreater(i_hijack, -1)
+            self.assertGreater(i_proto, -1)
+            self.assertLess(i_hijack, i_reject, "hijack-dns must precede reject splits")
+            self.assertLess(i_proto, i_reject, "protocol:[dns] must precede reject splits")
 
     def test_china_apt_mirrors_and_remote_backup(self):
         import datetime as _dt
@@ -3921,6 +4063,49 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
         self.assertNotIn("fwmark", out_bad["iface"])
         self.assertTrue(any("Invalid FwMark" in s for s in out_bad["errors"]), out_bad["errors"])
 
+    def test_wg_conf_parser_merges_multiline_fields(self):
+        # Audit F-13: wg-quick allows repeated Address/DNS/AllowedIPs lines
+        # (IPv4 + IPv6 dual stack); they must be merged, not overwritten.
+        # Audit F-12: import errors/derivation failures must reach the user.
+        import re
+        import shutil
+        import subprocess
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not available")
+        src = (self.WEB_SHARE / "app.js").read_text()
+        m = re.search(r"// \[WG-CONFPARSER-START\][^\n]*\n(.*?)// \[WG-CONFPARSER-END\]", src, re.S)
+        self.assertIsNotNone(m)
+        sample = (
+            "[Interface]\n"
+            "Address = 10.10.0.2/24\n"
+            "Address = fd42:42::2/64\n"
+            "DNS = 1.1.1.1\n"
+            "DNS = 2606:4700:1111::1111\n"
+            "[Peer]\n"
+            "PublicKey = bmXOC+F1FxEMF9dyiK2H5/1SU7t2ExH8GE2fFowEmGQ=\n"
+            "AllowedIPs = 10.10.0.0/24\n"
+            "AllowedIPs = fd42:42::/64\n"
+            "AllowedIPs = 0.0.0.0/0\n"
+        )
+        harness = (
+            "const L = (zh, en) => en;\n"
+            + m.group(1)
+            + "\nconst out = parseWgQuickConf(" + json.dumps(sample) + ");\n"
+            + "process.stdout.write(JSON.stringify(out));"
+        )
+        r = subprocess.run([node, "-e", harness], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out["iface"]["address"], "10.10.0.2/24, fd42:42::2/64")
+        self.assertEqual(out["iface"]["dns"], "1.1.1.1, 2606:4700:1111::1111")
+        self.assertEqual(out["peers"][0]["allowed_ips"], "10.10.0.0/24, fd42:42::/64, 0.0.0.0/0")
+        self.assertEqual(out["errors"], [])
+        # F-12 wiring: errors surfaced in the import summary, derive failure kept
+        self.assertIn("deriveErr", src)
+        self.assertIn("parsed.errors.join", src)
+        self.assertIn("PrivateKey + PublicKey", src)
+
     def test_wg_derive_route_and_import_wiring(self):
         # Source-level wiring checks for the legacy .conf import feature
         html = (self.WEB_SHARE / "index.html").read_text()
@@ -4124,7 +4309,9 @@ class TestSplitRules(unittest.TestCase):
     def test_split_preset_roundtrip_and_expand(self):
         with tempfile.TemporaryDirectory() as td:
             with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", Path(td) / "split-rules.json"):
-                profile = {"nodes": [{"tag": "node-a", "name": "A"}]}
+                # Audit R-04: _node_tags now requires an engine-supported node
+                # type, so the fixture must carry one (shadowsocks works for both).
+                profile = {"engine": "sing-box", "nodes": [{"tag": "node-a", "name": "A", "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"}]}
                 cfg = gw_splitrules.set_preset("adblock", "block", True, profile)
                 self.assertEqual(len(cfg["rules"]), 1)
                 self.assertEqual(cfg["rules"][0]["target"], "block")
@@ -4185,6 +4372,418 @@ class TestSplitRules(unittest.TestCase):
         self.assertIn("_require_auth", src[idx:idx + 400])
         manifest = (REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest").read_text()
         self.assertIn("etc/appliance/proxy/split-rules.json", manifest)
+
+    def test_resolve_active_engine_priority(self):
+        # Audit F-05: explicit request -> running engine -> autostart -> profile default.
+        self.assertEqual(gw_profile.resolve_active_engine("mirage-rs"), "mirage-rs")
+        self.assertEqual(gw_profile.resolve_active_engine("sing-box-ebpf"), "sing-box-ebpf")
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"running": True, "active_engine": "mirage-rs"}), \
+             mock.patch.object(persistence_mgr, "load_autostart", return_value={"proxy_engine": "sing-box"}):
+            self.assertEqual(gw_profile.resolve_active_engine(""), "mirage-rs")
+            self.assertEqual(gw_profile.resolve_active_engine("bogus-engine"), "mirage-rs")
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"running": False, "active_engine": ""}), \
+             mock.patch.object(persistence_mgr, "load_autostart", return_value={"proxy_engine": "mirage-rs"}):
+            self.assertEqual(gw_profile.resolve_active_engine(""), "mirage-rs")
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"running": False, "active_engine": ""}), \
+             mock.patch.object(persistence_mgr, "load_autostart", return_value={}):
+            self.assertIn(gw_profile.resolve_active_engine(""), sb_profile.SUPPORTED_ENGINES)
+
+    def test_split_rules_inserted_before_tail_rules(self):
+        # Audit F-07: reject-type splits first, then route splits, then any
+        # pre-existing domain/catch-all tail rules (never after geosite:cn).
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "split-rules.json"
+            path.write_text(json.dumps({"schema_version": 1, "rules": [
+                {"id": "c-route", "name": "ai", "enabled": True, "preset": "", "match": {"domain_suffix": ["ai-target.com"]}, "target": "direct"},
+                {"id": "c-block", "name": "ads", "enabled": True, "preset": "", "match": {"domain": ["ads-target.net"]}, "target": "block"},
+            ]}))
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
+                profile = sb_profile.default_gateway_profile("sing-box")
+                # Audit R-08: manual SPECIFIC rules keep priority over route
+                # splits, while geosite/rule_set catch-alls stay last.
+                profile["route"]["rules"].append({"kind": "route", "domain_suffix": ["manual-specific.com"], "outbound": "direct", "enabled": True})
+                profile["route"]["rules"].append({"kind": "route", "geosite": ["cn"], "geoip": ["cn"], "outbound": "direct", "enabled": True})
+                comp = gw_profile.compile_gateway_profile(profile, engine="sing-box")
+                rules = json.loads(comp["content"])["route"]["rules"]
+
+                def idx_of(needle):
+                    for i, r in enumerate(rules):
+                        if needle in json.dumps(r):
+                            return i
+                    return -1
+
+                i_block = idx_of("ads-target.net")
+                i_spec = idx_of("manual-specific.com")
+                i_route = idx_of("ai-target.com")
+                # (geosite:cn is SKIPPED for sing-box — assert it is gone and the
+                # splits still land in the catch-all slot; see checks below.)
+                self.assertGreater(i_block, -1)
+                self.assertGreater(i_spec, -1)
+                self.assertGreater(i_route, -1)
+                self.assertLess(i_block, i_route, "reject-type splits must precede route-type splits")
+                self.assertLess(i_spec, i_route, "manual specific rules beat route splits")
+                # geosite-only rule must not produce a matcher-less catch-all:
+                catchalls = [r for r in rules if set(r.keys()) == {"outbound"}]
+                self.assertEqual(catchalls, [])
+                # with the geosite catch-all skipped, the last emitted rule must
+                # be the final route split (proving splits sit in the catch-all slot)
+                last = json.dumps(rules[-1])
+                self.assertIn("ai-target.com", last)
+
+    def test_split_overview_groups_and_orphan_rules(self):
+        # Audit F-09/R-04: only engine-supported, enabled, non-shadowtls nodes are
+        # routable; orphaned targets stay visible with target_missing.
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "split-rules.json"
+            path.write_text(json.dumps({"schema_version": 1, "rules": [
+                {"id": "c-orphan", "name": "orphan", "enabled": True, "preset": "", "match": {"domain": ["a.com"]}, "target": "ghost-node"},
+            ]}))
+            profile = sb_profile.default_gateway_profile("sing-box")
+            profile["nodes"] = [
+                {"tag": "node-a", "name": "A", "enabled": True, "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x", "in_urltest": True},
+                {"tag": "node-st", "name": "ST", "enabled": True, "type": "shadowtls", "server": "10.0.0.2", "server_port": 443},
+                {"tag": "node-off", "name": "OFF", "enabled": False, "type": "shadowsocks", "server": "10.0.0.3", "server_port": 8388, "method": "aes-256-gcm", "password": "x"},
+            ]
+            profile["groups"]["selector_tag"] = "sel-main"
+            profile["urltest_groups"] = [{"tag": "auto-best", "name": "Auto", "match_mode": "all"}]
+            valid = gw_splitrules._node_tags(profile)
+            self.assertIn("sel-main", valid)
+            self.assertIn("auto-best", valid)  # matches node-a (in_urltest)
+            self.assertIn("node-a", valid)
+            self.assertNotIn("node-st", valid)   # shadowtls underlay
+            self.assertNotIn("node-off", valid)  # disabled
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path), \
+                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=profile), \
+                 mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"):
+                ov = gw_splitrules.get_split_overview("")
+            self.assertEqual({g["tag"] for g in ov["groups"]}, {"sel-main", "auto-best"})
+            node_map = {n["tag"]: n for n in ov["nodes"]}
+            self.assertTrue(node_map["node-a"]["routable"])
+            self.assertFalse(node_map["node-st"]["routable"])
+            self.assertNotIn("node-off", node_map)  # disabled nodes hidden entirely
+            orphan = next(r for r in ov["rules"] if r["id"] == "c-orphan")
+            self.assertTrue(orphan.get("target_missing"))
+            self.assertEqual(orphan["target"], "ghost-node")
+
+    def test_effective_targets_engine_protocol_filtering(self):
+        # Audit R-04: targets must mirror what sb_compile actually emits.
+        prof = sb_profile.default_gateway_profile("mirage-rs")
+        prof["nodes"] = [
+            {"tag": "vless-1", "name": "V1", "type": "vless", "server": "1.2.3.4", "server_port": 443, "enabled": True},
+            {"tag": "m1", "name": "M1", "type": "mirage", "server": "1.2.3.4", "server_port": 443, "enabled": True, "in_urltest": True},
+        ]
+        eff = gw_splitrules._effective_targets(prof)
+        self.assertIn("m1", eff["valid"])
+        self.assertNotIn("vless-1", eff["valid"], "mirage-rs must not offer sing-box-only protocols")
+        self.assertIn("proxy", eff["valid"])  # selector exists when compat node exists
+        # mirage-rs with ZERO compatible nodes: no selector/urltest emitted at all
+        prof0 = sb_profile.default_gateway_profile("mirage-rs")
+        prof0["nodes"] = [{"tag": "v1", "type": "vless", "server": "x", "server_port": 1, "enabled": True}]
+        eff0 = gw_splitrules._effective_targets(prof0)
+        self.assertNotIn("proxy", eff0["valid"])
+        self.assertNotIn("auto", eff0["valid"])
+        self.assertEqual(eff0["valid"], set())
+
+    def test_mirage_split_rule_ordering_before_geosite(self):
+        # Audit F-07/R-08: on mirage-rs, ad-block splits precede manual specific
+        # rules, which precede route splits, which precede geosite:cn catch-all.
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "split-rules.json"
+            path.write_text(json.dumps({"schema_version": 1, "rules": [
+                {"id": "c-ad", "name": "ad", "enabled": True, "preset": "adblock", "match": {"domain_suffix": ["doubleclick.net"]}, "target": "block"},
+                {"id": "c-ai", "name": "ai", "enabled": True, "preset": "", "match": {"domain_suffix": ["deepseek.com"]}, "target": "m1"},
+            ]}))
+            profile = sb_profile.default_gateway_profile("mirage-rs")
+            profile["nodes"].append({"tag": "m1", "name": "M1", "type": "mirage", "server": "1.2.3.4", "server_port": 443, "enabled": True, "in_urltest": True})
+            profile["route"]["rules"].append({"kind": "route", "domain_suffix": ["manual-specific.com"], "outbound": "direct", "enabled": True})
+            profile["route"]["rules"].append({"kind": "route", "geosite": ["cn"], "geoip": ["cn"], "outbound": "direct", "enabled": True})
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
+                comp = gw_profile.compile_gateway_profile(profile, engine="mirage-rs")
+            rules = json.loads(comp["content"])["routing"]["rules"]
+
+            def idx_of(needle):
+                for i, r in enumerate(rules):
+                    if needle in json.dumps(r):
+                        return i
+                return -1
+
+            i_ad, i_spec, i_ai, i_cn = idx_of("doubleclick.net"), idx_of("manual-specific.com"), idx_of("deepseek.com"), idx_of('"cn"')
+            self.assertGreater(i_ad, -1)
+            self.assertGreater(i_spec, -1)
+            self.assertGreater(i_ai, -1)
+            self.assertGreater(i_cn, -1)
+            self.assertLess(i_ad, i_spec, "reject splits first")
+            self.assertLess(i_spec, i_ai, "manual specific rules beat route splits")
+            self.assertLess(i_ai, i_cn, "splits precede geosite catch-all")
+
+    def test_apply_split_action_compiles_even_when_engine_down(self):
+        # Audit R-01/V-03: engine down -> persist rules AND refresh the compiled
+        # config.json once (profile.json untouched, no service restart); engine
+        # running -> config.json refresh + switch_proxy_engine hot-activate.
+        # Audit V-03: profile.json is NEVER rewritten on either path.
+        # Audit V-01: a PASSING check_proxy_config must not emit a warning.
+        import gw_proxy as gw_proxy_mod
+        import gw_binaries as gw_binaries_mod
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "split-rules.json"
+            profile = sb_profile.default_gateway_profile("sing-box")
+            profile["nodes"].append({"tag": "ss1", "name": "S1", "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"})
+            saved, switched, prof_saved = [], [], []
+            def fake_save(engine, content):
+                saved.append((engine, content))
+                return {"ok": True}
+            def fake_switch(eng):
+                switched.append(eng)
+                return {"ok": True, "message": f"activated {eng}"}
+            def fake_prof_save(prof, engine=""):
+                prof_saved.append(engine)
+                return prof
+            payload = {"action": "upsert", "rule": {"id": "c-1", "name": "x", "match": {"domain": ["a.com"]}, "target": "direct"}}
+            common = [
+                mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path),
+                mock.patch.object(gw_profile, "load_gateway_profile", return_value=profile),
+                mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"),
+                mock.patch.object(gw_profile, "save_gateway_profile", side_effect=fake_prof_save),
+                mock.patch.object(gw_proxy_mod, "save_proxy_config", side_effect=fake_save),
+                mock.patch.object(gw_proxy_mod, "check_proxy_config", return_value={"ok": True, "message": "sing-box configuration is valid."}),
+                mock.patch.object(gw_proxy_mod, "switch_proxy_engine", side_effect=fake_switch),
+                mock.patch.object(gw_binaries_mod, "get_binary_info", return_value={"installed": True}),
+            ]
+            for m in common:
+                m.start()
+            try:
+                with mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"running": False, "active_engine": ""}):
+                    res = gw_splitrules.apply_split_action(payload, activate=True)
+                self.assertFalse(res["applied"])
+                self.assertFalse(res["engine_running"])
+                self.assertEqual(switched, [], "no engine switch while engine is down")
+                self.assertEqual(prof_saved, [], "profile.json MUST NOT be rewritten (V-03)")
+                self.assertEqual(len(saved), 1, "config.json MUST be recompiled+written even when engine is down")
+                self.assertEqual(saved[0][0], "sing-box")
+                self.assertIn("a.com", saved[0][1])
+                self.assertEqual([w for w in res["warnings"] if "check" in w], [],
+                                 "passing config check must not warn (V-01)")
+                self.assertTrue(path.is_file())
+                with mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"running": True, "active_engine": "sing-box"}):
+                    res = gw_splitrules.apply_split_action(payload, activate=True)
+                self.assertTrue(res["applied"])
+                self.assertEqual(switched, ["sing-box"])
+                self.assertEqual(prof_saved, [], "live path must also never rewrite profile.json (V-03)")
+                self.assertEqual(len(saved), 2, "each action refreshes config.json exactly once")
+            finally:
+                for m in reversed(common):
+                    m.stop()
+
+    def test_split_apply_reports_config_check_failure(self):
+        # Audit V-10.2: a FAILING check_proxy_config surfaces as its own
+        # "config check failed" warning — never mislabelled as recompile failure.
+        import gw_proxy as gw_proxy_mod
+        import gw_binaries as gw_binaries_mod
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "split-rules.json"
+            profile = sb_profile.default_gateway_profile("sing-box")
+            profile["nodes"].append({"tag": "ss1", "name": "S1", "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"})
+            switched = []
+            payload = {"action": "upsert", "rule": {"id": "c-1", "name": "x", "match": {"domain": ["a.com"]}, "target": "direct"}}
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path), \
+                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=profile), \
+                 mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"), \
+                 mock.patch.object(gw_proxy_mod, "save_proxy_config", return_value={"ok": True}), \
+                 mock.patch.object(gw_proxy_mod, "check_proxy_config", side_effect=ValueError("bad rule at line 3")), \
+                 mock.patch.object(gw_proxy_mod, "switch_proxy_engine", side_effect=lambda e: switched.append(e) or {}), \
+                 mock.patch.object(gw_binaries_mod, "get_binary_info", return_value={"installed": True}), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"running": True, "active_engine": "sing-box"}):
+                res = gw_splitrules.apply_split_action(payload, activate=True)
+            self.assertFalse(res["applied"])
+            self.assertEqual(switched, [], "must not hot-activate a failing config")
+            self.assertTrue(any("config check failed" in w for w in res["warnings"]), res["warnings"])
+            self.assertFalse(any("recompile failed" in w for w in res["warnings"]), res["warnings"])
+
+    def test_upsert_preserves_rule_order_and_disable_orphan(self):
+        # Audit V-04: disabling an existing orphan rule must succeed without a
+        # valid target; re-enabling it still fails. Audit V-06.1: editing a
+        # rule replaces it IN PLACE (order == match precedence).
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "split-rules.json"
+            profile = sb_profile.default_gateway_profile("sing-box")
+            profile["nodes"].append({"tag": "ss1", "name": "S1", "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"})
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
+                gw_splitrules.upsert_split_rule({"id": "c-1", "name": "first", "match": {"domain": ["a.com"]}, "target": "direct"}, profile)
+                gw_splitrules.upsert_split_rule({"id": "c-2", "name": "second", "match": {"domain": ["b.com"]}, "target": "direct"}, profile)
+                gw_splitrules.upsert_split_rule({"id": "c-1", "name": "first-edited", "match": {"domain": ["a.com"]}, "target": "direct"}, profile)
+                cfg = gw_splitrules.load_split_rules()
+                self.assertEqual([r["id"] for r in cfg["rules"]], ["c-1", "c-2"], "editing must not reorder rules (V-06.1)")
+                self.assertEqual(cfg["rules"][0]["name"], "first-edited")
+                # now orphan c-2 by writing a ghost target directly
+                cfg["rules"][1]["target"] = "ghost-node"
+                gw_splitrules._atomic_save(cfg)
+                cfg2 = gw_splitrules.upsert_split_rule({"id": "c-2", "name": "second", "enabled": False, "match": {"domain": ["b.com"]}, "target": "ghost-node"}, profile)
+                self.assertFalse(cfg2["rules"][1]["enabled"], "disabling orphan must succeed (V-04)")
+                self.assertEqual(cfg2["rules"][1]["target"], "ghost-node", "target preserved while disabled")
+                with self.assertRaises(ValueError):
+                    gw_splitrules.upsert_split_rule({"id": "c-2", "name": "second", "enabled": True, "match": {"domain": ["b.com"]}, "target": "ghost-node"}, profile)
+
+    def test_split_overview_invalid_vs_target_missing(self):
+        # Audit V-10.1: unknown TARGET -> target_missing; valid target but corrupt
+        # match fields -> invalid flag (no false target_missing).
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "split-rules.json"
+            path.write_text(json.dumps({"schema_version": 1, "rules": [
+                {"id": "c-orphan", "name": "orphan", "enabled": True, "preset": "", "match": {"domain": ["a.com"]}, "target": "ghost-node"},
+                {"id": "c-bad", "name": "bad", "enabled": True, "preset": "", "match": {"domain": ["not a domain!!"]}, "target": "direct"},
+            ]}))
+            profile = sb_profile.default_gateway_profile("sing-box")
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path), \
+                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=profile), \
+                 mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"):
+                ov = gw_splitrules.get_split_overview("")
+            by_id = {r["id"]: r for r in ov["rules"]}
+            self.assertTrue(by_id["c-orphan"].get("target_missing"))
+            self.assertNotIn("invalid", by_id["c-orphan"])
+            self.assertTrue(by_id["c-bad"].get("invalid"))
+            self.assertNotIn("target_missing", by_id["c-bad"])
+
+
+class TestStaticIntegrity(unittest.TestCase):
+    """Audit F-01/F-08/F-16/F-17: structural gates against refactor regressions."""
+
+    def test_appliance_web_shebang_and_tls_wiring(self):
+        src = (SBIN_DIR / "appliance-web").read_text()
+        self.assertTrue(src.splitlines()[0].startswith("#!"),
+                        "appliance-web must keep its shebang on line 1 (audit F-01)")
+        # F-08: per-connection TLS handshake in the worker thread, never on the listen socket
+        self.assertIn("self._ssl_context.wrap_socket(request, server_side=True)", src)
+        self.assertNotIn("ctx.wrap_socket(tls_httpd.socket", src)
+        # F-17: listeners are closed in the finally block
+        self.assertIn("server_close()", src)
+
+    def test_cross_module_symbol_references(self):
+        # Audit F-16/R-07.4: every `module.attr` reference to a sibling lib module
+        # must resolve — catches split-refactor regressions, including names used
+        # inside f-strings (Python 3.11 tokenizer blind spot). Covers the
+        # python3-shebang scripts under usr/local/sbin too, plus `import x as y`
+        # aliases and `from mod import sym` existence.
+        import ast
+        modules = {}
+        for py in sorted(LIB_DIR.glob("*.py")):
+            modules[py.stem] = importlib.import_module(py.stem)
+        targets = sorted(LIB_DIR.glob("*.py"))
+        for py in sorted(SBIN_DIR.iterdir()):
+            if not py.is_file():
+                continue
+            try:
+                first = py.read_text(encoding="utf-8", errors="ignore").splitlines()[:1]
+            except OSError:
+                continue
+            if first and "python3" in first[0]:
+                targets.append(py)
+        missing = []
+        for py in targets:
+            tree = ast.parse(py.read_text(encoding="utf-8"), filename=str(py))
+            aliases = {}
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        if a.name in modules:
+                            aliases[a.asname or a.name] = a.name
+                elif isinstance(node, ast.ImportFrom) and node.module in modules:
+                    m = modules[node.module]
+                    for a in node.names:
+                        if a.name != "*" and not hasattr(m, a.name):
+                            missing.append(f"{py.name}:{node.lineno}: from {node.module} import {a.name}")
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+                    mname = aliases.get(node.value.id) or (node.value.id if node.value.id in modules else None)
+                    if mname and not hasattr(modules[mname], node.attr):
+                        missing.append(f"{py.name}:{node.lineno}: {node.value.id}.{node.attr}")
+        self.assertEqual(missing, [], "missing cross-module symbols:\n" + "\n".join(missing))
+
+    def test_tls_handshake_does_not_block_accept_loop(self):
+        # Audit R-07.1: a stalled TLS client (connected, sends nothing) must NOT
+        # freeze the accept loop — a second TLS request completes promptly and
+        # the connection semaphore is not leaked.
+        import socket as _sock
+        import ssl as _ssl
+        import threading
+        import time
+        mod = _load_appliance_web()
+        with tempfile.TemporaryDirectory() as td:
+            crt, key = mod.ensure_self_signed_tls_cert(Path(td), "localhost")
+            ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(str(crt), str(key))
+            handler = mod.make_handler(80)
+            srv = mod.ReusableThreadingHTTPServer(("127.0.0.1", 0), handler, ssl_context=ctx)
+            port = srv.server_address[1]
+            with mock.patch.object(mod, "REQUEST_SOCKET_TIMEOUT", 5):
+                t = threading.Thread(target=srv.serve_forever, daemon=True)
+                t.start()
+                stalled = None
+                tls2 = None
+                try:
+                    stalled = _sock.create_connection(("127.0.0.1", port))
+                    stalled.settimeout(8)
+                    c2 = _ssl.create_default_context()
+                    c2.check_hostname = False
+                    c2.verify_mode = _ssl.CERT_NONE
+                    s2 = _sock.create_connection(("127.0.0.1", port))
+                    s2.settimeout(5)
+                    tls2 = c2.wrap_socket(s2, server_hostname="localhost")
+                    t0 = time.monotonic()
+                    tls2.sendall(b"GET /api/auth/state HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+                    data = tls2.recv(4096)
+                    elapsed = time.monotonic() - t0
+                    self.assertIn(b"HTTP/1.1", data, "second TLS request must be served")
+                    self.assertLess(elapsed, 2.5, f"accept loop blocked by stalled handshake ({elapsed:.2f}s)")
+                finally:
+                    if tls2 is not None:
+                        try:
+                            tls2.close()
+                        except OSError:
+                            pass
+                    srv.shutdown()
+                    srv.server_close()
+                    if stalled is not None:
+                        try:
+                            stalled.close()
+                        except OSError:
+                            pass
+
+    def test_tls_saturated_listener_no_plaintext_503(self):
+        # Audit R-06/V-09: with the connection semaphore exhausted, a TLS
+        # listener must NOT reply with a plaintext "HTTP/1.1 503".
+        import socket as _sock
+        import ssl as _ssl
+        import threading
+        mod = _load_appliance_web()
+        with tempfile.TemporaryDirectory() as td:
+            crt, key = mod.ensure_self_signed_tls_cert(Path(td), "localhost")
+            ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = _ssl.TLSVersion.TLSv1_2
+            ctx.load_cert_chain(str(crt), str(key))
+            handler = mod.make_handler(80)
+            with mock.patch.object(mod, "MAX_CONCURRENT_CONNS", 1):
+                srv = mod.ReusableThreadingHTTPServer(("127.0.0.1", 0), handler, ssl_context=ctx)
+            port = srv.server_address[1]
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            # Occupy the single semaphore slot with a stalled raw connection,
+            # then connect once more: the busy-path must close silently.
+            busy = _sock.create_connection(("127.0.0.1", port))
+            busy.settimeout(3)
+            try:
+                extra = _sock.create_connection(("127.0.0.1", port))
+                extra.settimeout(3)
+                data = extra.recv(4096)
+                self.assertEqual(data, b"", "busy TLS connection must be closed, not plaintext 503")
+                extra.close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                try:
+                    busy.close()
+                except OSError:
+                    pass
 
 
 if __name__ == "__main__":

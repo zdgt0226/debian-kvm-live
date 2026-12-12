@@ -52,6 +52,31 @@ if [ "${#CR_FILES[@]}" -gt 0 ]; then
 fi
 ok "Pure LF line endings on executable scripts"
 
+# 3b. Every executable script carries a shebang (audit F-01/F-16/R-10: a lost
+# shebang silently breaks service startup AND excludes the file from every
+# downstream gate that keys off the interpreter line).
+NO_SHEBANG=()
+while IFS= read -r -d '' f; do
+    if ! head -c 2 "$f" 2>/dev/null | grep -q '^#!'; then
+        NO_SHEBANG+=("$f")
+    fi
+done < <(find auto config/hooks config/includes.chroot/usr/local/sbin config/includes.chroot/etc/initramfs-tools tools -type f -perm /111 -print0 2>/dev/null)
+if [ "${#NO_SHEBANG[@]}" -gt 0 ]; then
+    fail "Executable script(s) without shebang:\n${NO_SHEBANG[*]}"
+fi
+# Audit R-10: every regular file under usr/local/sbin must ALSO keep its +x bit,
+# otherwise it escapes gate 3/3b/4/5c entirely (chmod regression = broken service).
+NO_EXEC=()
+while IFS= read -r -d '' f; do
+    if [ ! -x "$f" ]; then
+        NO_EXEC+=("$f")
+    fi
+done < <(find config/includes.chroot/usr/local/sbin -type f -print0 2>/dev/null)
+if [ "${#NO_EXEC[@]}" -gt 0 ]; then
+    fail "File(s) under usr/local/sbin lost the executable bit:\n${NO_EXEC[*]}"
+fi
+ok "All executable scripts carry a shebang and sbin keeps +x"
+
 # 4. POSIX sh -n / bash -n syntax checks
 while IFS= read -r -d '' f; do
     first_line="$(head -n 1 "$f" 2>/dev/null || true)"
@@ -87,7 +112,7 @@ ok "No hardcoded appliance version in web assets"
 
 # 5c. Python static analysis (pyflakes): undefined names, unused imports, redefinitions
 if python3 -m pyflakes --version >/dev/null 2>&1; then
-    PY_TARGETS=(config/includes.chroot/usr/local/lib/appliance-web/*.py tests/test_v4_appliance.py)
+    PY_TARGETS=(config/includes.chroot/usr/local/lib/appliance-web/*.py tests/test_v4_appliance.py tools/*.py)
     while IFS= read -r f; do
         if head -n 1 "$f" 2>/dev/null | grep -q "python3"; then
             PY_TARGETS+=("$f")
