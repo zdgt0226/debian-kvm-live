@@ -170,8 +170,8 @@
       if (netState && netState.interfaces) renderInterfacesTable();
       if (activeTab === "netsec" && activeSub.netsec === "net-diag") renderActiveDiagPane();
       if (activeTab === "system" && activeSub.system === "sys-sysctl" && sysctlState) renderSysctlGroups();
-      // Audit F-15.2/R-05.2: split-rules tab is fully JS-rendered; refresh on language switch.
-      if (activeTab === "gateway" && activeSub.gateway === "gw-split") {
+      // Audit F-15.2/R-05.2: split-rules modal is fully JS-rendered; refresh on language switch.
+      if (activeTab === "gateway" && $("modalGwSplit") && !$("modalGwSplit").classList.contains("hidden")) {
         renderSplitPresetGrid();
         renderSplitRulesList();
         refreshSplitNewTargetSelect();
@@ -565,7 +565,7 @@
     });
     const map = {
       netsec: ["net-ifaces", "net-fw", "net-diag"],
-      gateway: ["gw-proxy", "gw-ss", "gw-bird", "gw-split"],
+      gateway: ["gw-proxy", "gw-ss", "gw-bird"],
       vms: ["vm-list", "vm-create", "vm-pci"],
       console: ["con-term", "con-logs"],
       system: ["sys-maint", "sys-ota", "sys-sysctl"]
@@ -578,7 +578,6 @@
     else if (subId === "gw-proxy") { loadGateway(gwProfileDirty); startGwTelemetryPoller(); }
     else if (subId === "gw-ss") { loadSsShare(false); startSsSharePoller(); }
     else if (subId === "gw-bird") loadGateway(gwProfileDirty);
-    else if (subId === "gw-split") loadSplitRules();
     else if (subId === "sys-maint") { refreshOverview(); loadSystemBackupTab(); }
     else if (subId === "sys-ota") loadOtaTab();
     else if (subId === "sys-sysctl") loadSysctlTab();
@@ -601,7 +600,7 @@
 
   const SUBTAB_MAP = {
     netsec: ["net-ifaces", "net-fw", "net-diag"],
-    gateway: ["gw-proxy", "gw-ss", "gw-bird", "gw-split"],
+    gateway: ["gw-proxy", "gw-ss", "gw-bird"],
     vms: ["vm-list", "vm-create", "vm-pci"],
     console: ["con-term", "con-logs"],
     system: ["sys-maint", "sys-ota", "sys-sysctl"]
@@ -1215,7 +1214,7 @@
   if ($("btnGoNetFromTopo")) $("btnGoNetFromTopo").addEventListener("click", () => { activeSub.netsec = "net-ifaces"; switchTab("netsec"); });
 
   // ==================== 2A. UNIFIED INTERFACES TABLE + MODAL OVERLAYS ====================
-  const ALL_MODAL_IDS = ["drawerBridge", "drawerVlan", "drawerPhys", "drawerWg", "modalNicEthtool", "drawerFwRule", "modalFwTable", "modalFwSet", "modalFwSubchain", "modalFwVmap", "modalFwDiff", "modalFwRecipes", "modalFwTrace", "modalFwRouting", "modalFwDeleteTable", "modalGwJsonPreview", "modalProxyBin", "modalGwSub", "modalGwGroup", "modalSbOutbound", "modalSbImport", "modalGwBatchDel", "modalSbRoute", "modalMrNode", "modalMrRoute", "modalSbRuleSet", "modalBirdRosScript", "modalExportBackup", "modalFactoryReset", "vmNicMgrCard", "vmXmlCard", "modalVmAddNic", "modalVmPickPci", "modalConfirm"];
+  const ALL_MODAL_IDS = ["drawerBridge", "drawerVlan", "drawerPhys", "drawerWg", "modalNicEthtool", "drawerFwRule", "modalFwTable", "modalFwSet", "modalFwSubchain", "modalFwVmap", "modalFwDiff", "modalFwRecipes", "modalFwTrace", "modalFwRouting", "modalFwDeleteTable", "modalGwJsonPreview", "modalProxyBin", "modalGwSub", "modalGwGroup", "modalSbOutbound", "modalSbImport", "modalGwBatchDel", "modalSbRoute", "modalMrNode", "modalMrRoute", "modalSbRuleSet", "modalBirdRosScript", "modalExportBackup", "modalFactoryReset", "vmNicMgrCard", "vmXmlCard", "modalVmAddNic", "modalVmPickPci", "modalConfirm", "modalGwSplit"];
   const _FOCUSABLE_SEL = 'button:not([disabled]):not(.hidden), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   let activeModalId = "";
   let lastFocusedBeforeModal = null;
@@ -7244,7 +7243,7 @@
   if ($("btnGwPrevSingbox")) $("btnGwPrevSingbox").addEventListener("click", () => setPreviewTab("singbox"));
 
   if ($("btnGwSplitManage")) {
-    $("btnGwSplitManage").addEventListener("click", () => switchSubTab("gateway", "gw-split"));
+    $("btnGwSplitManage").addEventListener("click", () => openSplitModal());
   }
   if ($("btnGwPreviewJson")) {
     $("btnGwPreviewJson").addEventListener("click", async () => {
@@ -7717,6 +7716,71 @@
     });
   }
 
+  function openSplitModal() {
+    // Split rules live INSIDE the routing & rule-set module as its advanced
+    // option (opened from the gwSecRoute header / complement bar), not as a
+    // standalone page — they complement the routing rules and depend on the
+    // selector + custom urltest groups maintained by subscriptions & nodes.
+    openModal("modalGwSplit");
+    loadSplitRules();
+  }
+
+  function renderSplitQuickGroupNodes() {
+    const wrap = $("splitQuickGroupNodes");
+    if (!wrap) return;
+    wrap.textContent = "";
+    const nodes = (splitState.nodes || []).filter((n) => n.enabled !== false && n.routable !== false);
+    if (!nodes.length) {
+      const d = document.createElement("div");
+      d.className = "muted";
+      d.style.fontSize = "12px";
+      d.textContent = t("split_qg_none");
+      wrap.appendChild(d);
+      return;
+    }
+    nodes.forEach((n) => {
+      const lab = document.createElement("label");
+      lab.className = "check-row";
+      lab.style.margin = "0";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.value = n.tag;
+      cb.className = "split-qg-node-cb";
+      const sp = document.createElement("span");
+      sp.textContent = n.name || n.tag;
+      sp.style.overflow = "hidden";
+      sp.style.textOverflow = "ellipsis";
+      sp.style.whiteSpace = "nowrap";
+      lab.appendChild(cb);
+      lab.appendChild(sp);
+      wrap.appendChild(lab);
+    });
+  }
+
+  async function createSplitQuickGroup() {
+    const nameEl = $("splitQuickGroupName");
+    const name = nameEl ? (nameEl.value || "").trim() : "";
+    const members = Array.from(document.querySelectorAll(".split-qg-node-cb:checked")).map((cb) => cb.value);
+    if (!members.length) { showToast("warn", t("split_qg_pick_nodes_required")); return; }
+    try {
+      const res = await api("/api/proxy/urltest-groups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, members, engine: splitState.engine || "" }),
+      });
+      const g = res && res.group;
+      if (!g || !g.tag) throw new Error((res && res.error) || "create failed");
+      splitState.groups = (splitState.groups || []).concat([{ tag: g.tag, name: g.name || g.tag, kind: "urltest" }]);
+      // Adopt the fresh group as the target of the rule currently being edited.
+      refreshSplitNewTargetSelect(g.tag);
+      renderSplitQuickGroupNodes();
+      if (nameEl) nameEl.value = "";
+      showToast("ok", t("split_qg_created").replace("{tag}", g.tag));
+    } catch (e) {
+      showToast("err", e.message || String(e));
+    }
+  }
+
   async function renderSplitComplement() {
     // Split rules are the complement layer of routing/rule-sets: surface a
     // slim summary on the proxy-engine (routing) subtab so they are no longer
@@ -7749,6 +7813,7 @@
       const badge = $("splitEngineBadge");
       if (badge) badge.textContent = splitState.engine;
       refreshSplitNewTargetSelect();
+      renderSplitQuickGroupNodes();
       renderSplitPresetGrid();
       renderSplitRulesList();
     } catch (e) {
@@ -7824,6 +7889,16 @@
     if (addBtn) addBtn.addEventListener("click", () => submitSplitRule());
     const cancelBtn = $("btnSplitCancelEdit");
     if (cancelBtn) cancelBtn.addEventListener("click", () => cancelSplitEdit());
+    // Routing-module entry points for the split-rules advanced modal.
+    const splitOpenBtn = $("btnGwSplitOpen");
+    if (splitOpenBtn) splitOpenBtn.addEventListener("click", () => openSplitModal());
+    const qgToggle = $("btnSplitQuickGroupToggle");
+    if (qgToggle) qgToggle.addEventListener("click", () => {
+      const panel = $("splitQuickGroupPanel");
+      if (panel) panel.classList.toggle("hidden");
+    });
+    const qgCreate = $("btnSplitQuickGroupCreate");
+    if (qgCreate) qgCreate.addEventListener("click", () => createSplitQuickGroup());
     // Audit E-06 (was P2-7): switching the match TYPE must stay in sync with
     // the values textarea — domain-family switches keep the text (most common
     // action: suffix -> exact domain), while a cross-family switch (domains

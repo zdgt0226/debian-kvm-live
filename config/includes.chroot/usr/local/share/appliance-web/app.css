@@ -1,4 +1,26 @@
 /* Debian KVM Live Appliance — Multi-Device Responsive UI (8px Grid, 60/30/10 Neutral Slate) */
+
+/* Bundled open-source fonts (SIL OFL 1.1, see fonts/LICENSE-OFL.txt):
+   Inter (latin subset, self-hosted for offline/air-gapped appliances — no
+   third-party font CDNs, no licensing risk). CJK intentionally falls back to
+   the per-platform system font (PingFang SC / Microsoft YaHei / Noto Sans CJK
+   SC): native CJK rendering is superior to any webfont on every platform and
+   avoids shipping a ~10 MB CJK blob in the read-only SquashFS layer. */
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url("fonts/inter-latin-400.woff2") format("woff2");
+}
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 600;
+  font-display: swap;
+  src: url("fonts/inter-latin-600.woff2") format("woff2");
+}
+
 :root {
   --bg: #0a0f17;
   --surface: #111824;
@@ -36,7 +58,7 @@
   --radius-md: 12px;
   --shadow: 0 8px 24px rgba(4, 10, 22, 0.42);
   --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
-  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --font: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", sans-serif;
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
 }
 

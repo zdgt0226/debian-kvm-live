@@ -1209,7 +1209,6 @@
           <button type="button" class="subtab active" data-sub="gw-proxy" data-i18n="sub_gw_proxy">Proxy Engine &amp; Config</button>
           <button type="button" class="subtab" data-sub="gw-ss" data-i18n="sub_gw_ss">Shadowsocks Share</button>
           <button type="button" class="subtab" data-sub="gw-bird" data-i18n="sub_gw_bird">BIRD 2 BGP</button>
-          <button type="button" class="subtab" data-sub="gw-split" data-i18n="sub_gw_split">Split Rules</button>
         </div>
 
         <!-- Sub 3A: Streamlined Transparent Gateway (Fixed TPROXY/eBPF · Subscriptions · Nodes & Monitor · Routing) -->
@@ -1412,6 +1411,7 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="btnGwPresetCn" data-i18n="gw_rule_cn">+ CN Direct</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btnSbAddRule" data-i18n="sb_add_rule">+ Add Rule</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnSbAddRuleSet" data-i18n="sb_add_rs">+ Rule Set</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnGwSplitOpen" data-i18n="gw_split_open_btn">Split Rules · Advanced</button>
               </div>
             </div>
             <div class="table-wrap" style="margin-bottom:12px;">
@@ -2566,7 +2566,13 @@
           </div>
         </div>
         <!-- Sub 3D: Split-Tunneling Rules (分流规则) — presets + custom rules with node targets -->
-        <div id="sub-gw-split" class="hidden">
+        <div id="modalGwSplit" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+          <div class="modal-dialog modal-lg" style="max-width:1000px;">
+            <div class="sb-modal-head">
+              <h2 style="margin:0; font-size:15px;" data-i18n="split_title">Split-Tunneling Rules</h2>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+            </div>
+            <div class="modal-body">
           <section class="card">
             <div class="card-head">
               <div class="row" style="gap:8px; flex-wrap:wrap;">
@@ -2593,12 +2599,29 @@
               </div>
               <div class="field"><label class="lbl" data-i18n="split_target">Target</label><select id="splitNewTarget"></select></div>
             </div>
+            <!-- Advanced: quick-compose a speed-test group from checked nodes
+                 and adopt it as this rule's target. Split rules complement the
+                 routing/rule-set module and depend on the selector + custom
+                 urltest groups maintained by subscriptions & exit nodes. -->
+            <div id="splitQuickGroupWrap" style="margin-top:8px;">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnSplitQuickGroupToggle" data-i18n="split_qg_toggle">Quick-create speed-test group ▾</button>
+              <div id="splitQuickGroupPanel" class="hidden" style="margin-top:8px; padding:10px; border:1px solid var(--border); border-radius:8px;">
+                <div class="field" style="margin-bottom:8px;"><label class="lbl" data-i18n="split_qg_name">Group name</label><input type="text" id="splitQuickGroupName" maxlength="80" placeholder="auto-hk"></div>
+                <div class="lbl" style="margin-bottom:4px;" data-i18n="split_qg_pick_nodes">Select nodes</div>
+                <div id="splitQuickGroupNodes" style="display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); gap:4px; max-height:160px; overflow:auto;"></div>
+                <div class="row" style="justify-content:flex-end; gap:8px; margin-top:8px;">
+                  <button type="button" class="btn btn-primary btn-sm" id="btnSplitQuickGroupCreate" data-i18n="split_qg_create">Create group &amp; use as target</button>
+                </div>
+              </div>
+            </div>
             <div class="field" style="margin-top:8px;"><label class="lbl" data-i18n="split_rule_values">Values (one per line)</label><textarea id="splitNewValues" rows="4" class="mono"></textarea></div>
             <div class="row" style="justify-content:flex-end; gap:8px; margin-top:10px;">
               <button type="button" class="btn btn-secondary btn-sm hidden" id="btnSplitCancelEdit" data-i18n="split_edit_cancel">Cancel editing</button>
               <button type="button" class="btn btn-primary btn-sm" id="btnSplitAdd" data-i18n="split_btn_add">Add rule</button>
             </div>
           </section>
+            </div>
+          </div>
         </div>
       </div>
 

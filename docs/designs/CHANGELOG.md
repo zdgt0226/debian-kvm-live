@@ -24,6 +24,25 @@
 
 ---
 
+## 2026-12-12 (分流规则融入路由模块 + 快速组建测速组 + 开源字体 Inter)
+
+### 1. 分流规则弹窗化：入驻「路由分流与规则集」模块作为高级选项
+- **原因**：用户反馈分流规则不应是独立子页签，而应作为路由分流与规则集模块的补充存在，并依赖订阅/出口节点中已有的 selector 与自定义测速组。
+- **变更**：`gw-split` 子页签移除；分流规则 UI 整体迁入 `modalGwSplit` 弹窗（复用 openModal/ALL_MODAL_IDS/_closeAllModals 体系）；「路由分流与规则集」卡片头部新增「分流规则（高级）」入口按钮；gw-proxy 补充栏的管理按钮改为打开弹窗；语言切换刷新逻辑改按弹窗可见性判定。
+- **关键文件**：`index.html`、`app.js`、`i18n.js`。
+
+### 2. 高级选项：快速勾选节点组建测速组并设为当前规则目标
+- **后端**：`gw_profile.create_urltest_group(name, member_tags, engine)` — 勾选节点 → `match_mode="manual"` + `manual_nodes` 冻结成员（订阅漂移不会重塑组），过滤 shadowtls/禁用/不存在节点，slug 去重生成 tag，Tier 1 持久化；sbin 新增 `POST /api/proxy/urltest-groups`（E-11 鉴权先行）。
+- **前端**：分流表单内折叠面板「快速组建测速组」：节点复选框 + 组名 + 创建 → 成功后自动加入 `splitState.groups` 并设为当前编辑规则的目标。
+- **测试**：`test_create_urltest_group_quick_widget`（成员过滤/去重 tag/持久化/成为合法分流目标/空输入报错）、`test_split_modal_and_font_wiring`（弹窗化结构 + 字体资产门禁）。
+
+### 3. 字体：内置 Inter（SIL OFL 1.1，开源免费可商用）
+- **原因**：避免后续字体授权麻烦，同时保证多平台浏览器观感。
+- **变更**：打包 Inter 拉丁子集 woff2（400/600 共 ~48 KB，`fonts/LICENSE-OFL.txt` 随附）；`--font` 栈改为 `"Inter", -apple-system, …, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", sans-serif`；中文有意回退各平台系统字体（原生 CJK 渲染优于任何 webfont，且避免向只读 SquashFS 注入 ~10 MB CJK 字体）；`STATIC_MIME` 增加 `.woff2: font/woff2`；无第三方字体 CDN（离线/气隙环境安全）。
+- **验证**：113/113 单测 OK；--pre-build 门禁全绿；热部署至 172.16.0.148：woff2 以 `font/woff2` 200 返回、弹窗/入口/快速组建面板上线、urltest-groups 端点未鉴权 401、app.js md5 三方一致。
+
+---
+
 ## 2026-12-12 (分流规则升级：路由/规则集补充层 + 测速组一等目标)
 
 ### 功能：分流规则融入路由体系，目标支持测速组/代理组

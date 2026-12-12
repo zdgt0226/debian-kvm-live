@@ -148,6 +148,7 @@ STATIC_MIME = {
     ".js": "application/javascript; charset=utf-8",
     ".svg": "image/svg+xml",
     ".json": "application/json; charset=utf-8",
+    ".woff2": "font/woff2",
 }
 def parse_ws_terminal_route(path: str):
     """
@@ -2063,6 +2064,19 @@ def make_handler(web_port):
                 try:
                     activate = bool(data.get("activate", True))
                     self._send_json(200, gw_splitrules.apply_split_action(data, activate=activate))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/urltest-groups":
+                try:
+                    name = str(data.get("name", "")).strip()
+                    members = data.get("members") if isinstance(data.get("members"), list) else []
+                    eng = str(data.get("engine", "")).strip()
+                    group = gw_profile.create_urltest_group(name, members, engine=eng)
+                    self._send_json(200, {"ok": True, "group": group})
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                 except Exception as exc:

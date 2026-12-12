@@ -278,3 +278,54 @@ def apply_gateway_profile(profile: dict, engine: str = "", activate: bool = Fals
         "warnings": comp["warnings"],
         "message": f"Saved profile & compiled {eng} config" + (f" ({chk_str})" if chk_str else "."),
     }
+
+def create_urltest_group(name: str, member_tags, engine: str = "") -> dict:
+    """Create a manual-membership urltest group (测速组) from checked nodes.
+
+    Powers the split-rules quick-group widget: check nodes -> form a group ->
+    the group becomes a first-class target for split rules and routing.
+    Membership is frozen via ``match_mode="manual"`` + ``manual_nodes`` so
+    subscription churn cannot silently reshape the group. Members are filtered
+    to enabled, engine-routable nodes; raises ValueError on empty input.
+    """
+    raw_members = member_tags if isinstance(member_tags, list) else []
+    wanted = []
+    for t in raw_members:
+        ts = str(t or "").strip()
+        if ts and ts not in wanted:
+            wanted.append(ts)
+    if not wanted:
+        raise ValueError("At least one node must be selected")
+    if len(wanted) > 64:
+        raise ValueError("Too many nodes (max 64 per group)")
+    gname = str(name or "").strip()[:80] or "Speed-test Group"
+
+    profile = load_gateway_profile(engine)
+    node_tags = set()
+    for n in profile.get("nodes") or []:
+        if not isinstance(n, dict) or n.get("enabled") is False:
+            continue
+        tag = str(n.get("tag") or "").strip()
+        ntype = str(n.get("type") or "").lower()
+        if tag and ntype != "shadowtls":
+            node_tags.add(tag)
+    members = [t for t in wanted if t in node_tags]
+    if not members:
+        raise ValueError("None of the selected nodes exist in the current profile")
+
+    groups = profile.get("urltest_groups")
+    if not isinstance(groups, list):
+        groups = []
+        profile["urltest_groups"] = groups
+    existing_tags = {str(g.get("tag") or "").strip() for g in groups if isinstance(g, dict)}
+    import re as _re
+    slug = _re.sub(r"[^a-z0-9]+", "-", gname.lower()).strip("-")[:24] or "ut"
+    tag = slug
+    i = 2
+    while tag in existing_tags:
+        tag = f"{slug}-{i}"
+        i += 1
+    group = {"tag": tag, "name": gname, "match_mode": "manual", "manual_nodes": members}
+    groups.append(group)
+    save_gateway_profile(profile, engine)
+    return group

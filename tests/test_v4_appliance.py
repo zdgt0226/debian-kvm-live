@@ -4289,6 +4289,8 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
 class TestSplitRules(unittest.TestCase):
     """Split-tunneling rules (分流规则): validation, presets, compile merge, API wiring."""
 
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
     def test_split_rule_validation(self):
         norm = gw_splitrules.validate_rule(
             {"id": "c-1", "name": "test", "match": {"domain_suffix": ["Example.COM", ".foo.org"]}, "target": "direct"},
@@ -4431,6 +4433,70 @@ class TestSplitRules(unittest.TestCase):
                 # be the final route split (proving splits sit in the catch-all slot)
                 last = json.dumps(rules[-1])
                 self.assertIn("ai-target.com", last)
+
+    def test_create_urltest_group_quick_widget(self):
+        """Quick-group widget backend: checked nodes -> manual-membership
+        urltest group persisted to the active profile; the group becomes a
+        first-class split-rule target. Members are filtered to enabled,
+        engine-routable nodes (shadowtls/disabled/ghost dropped)."""
+        with tempfile.TemporaryDirectory() as td:
+            prof_p = Path(td) / "profile.json"
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p):
+                seed = sb_profile.default_gateway_profile("sing-box")
+                seed["nodes"] = [
+                    {"tag": "n-hk", "name": "HK", "enabled": True, "type": "shadowsocks",
+                     "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"},
+                    {"tag": "n-jp", "name": "JP", "enabled": True, "type": "shadowsocks",
+                     "server": "10.0.0.2", "server_port": 8388, "method": "aes-256-gcm", "password": "x"},
+                    {"tag": "n-st", "name": "ST", "enabled": True, "type": "shadowtls",
+                     "server": "10.0.0.3", "server_port": 443},
+                    {"tag": "n-off", "name": "OFF", "enabled": False, "type": "shadowsocks",
+                     "server": "10.0.0.4", "server_port": 8388, "method": "aes-256-gcm", "password": "x"},
+                ]
+                gw_profile.save_gateway_profile(seed, "sing-box")
+                g = gw_profile.create_urltest_group(
+                    "auto test", ["n-hk", "n-jp", "n-st", "n-off", "ghost"], engine="sing-box")
+                self.assertEqual(g["match_mode"], "manual")
+                self.assertEqual(g["manual_nodes"], ["n-hk", "n-jp"])  # filtered
+                self.assertTrue(g["tag"].startswith("auto-test"))
+                g2 = gw_profile.create_urltest_group("", ["n-hk"], engine="sing-box")
+                self.assertNotEqual(g2["tag"], g["tag"])  # tag dedupe
+                prof = json.loads(prof_p.read_text())
+                tags = [x["tag"] for x in prof["urltest_groups"]]
+                self.assertIn(g["tag"], tags)
+                self.assertIn(g2["tag"], tags)
+                # the fresh group is a first-class split/routing target
+                eff = gw_splitrules._effective_targets(prof)
+                self.assertIn(g["tag"], eff["valid"])
+                with self.assertRaises(ValueError):
+                    gw_profile.create_urltest_group("x", [], engine="sing-box")
+                with self.assertRaises(ValueError):
+                    gw_profile.create_urltest_group("x", ["ghost"], engine="sing-box")
+
+    def test_split_modal_and_font_wiring(self):
+        """Split rules live inside the routing module (modal, no subtab) and
+        the UI bundles the OFL Inter font (open-source, commercial-safe)."""
+        html = (self.WEB_SHARE / "index.html").read_text()
+        js = (self.WEB_SHARE / "app.js").read_text()
+        css = (self.WEB_SHARE / "app.css").read_text()
+        sbin = (SBIN_DIR / "appliance-web").read_text()
+        # modal replaced the standalone subtab
+        self.assertIn('id="modalGwSplit"', html)
+        self.assertNotIn('data-sub="gw-split"', html)
+        self.assertNotIn('"gw-split"', js.split("const SUBTAB_MAP")[1].split("};")[0])
+        self.assertIn('id="btnGwSplitOpen"', html)  # routing-module header entry
+        self.assertIn('id="splitQuickGroupPanel"', html)  # quick-group widget
+        self.assertIn("openSplitModal", js)
+        self.assertIn("createSplitQuickGroup", js)
+        self.assertIn('"/api/proxy/urltest-groups"', js)
+        self.assertIn('"/api/proxy/urltest-groups"', sbin)  # backend route
+        # bundled open fonts (Inter, OFL) + woff2 MIME + CJK system fallback
+        self.assertIn('fonts/inter-latin-400.woff2', css)
+        self.assertIn('"Inter"', css)
+        self.assertIn("PingFang SC", css)
+        self.assertIn('".woff2": "font/woff2"', sbin)
+        for f in ("inter-latin-400.woff2", "inter-latin-600.woff2", "LICENSE-OFL.txt"):
+            self.assertTrue((self.WEB_SHARE / "fonts" / f).is_file(), f"missing bundled font asset {f}")
 
     def test_split_target_urltest_group_first_class(self):
         """Split-rule targets may be urltest groups (测速组): the group tag must
