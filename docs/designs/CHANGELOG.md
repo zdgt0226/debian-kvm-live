@@ -10,6 +10,20 @@
 
 ---
 
+## 2026-12-12 (外部审计建议收尾 + v4.7.7 固件重建)
+
+### 修复：监听器绑定解耦、pre-build 门禁提示、pre-init 边界文档化、固件重建
+- **原因**：外部审计收尾阶段发现 `btnGwSplitManage` 监听器绑定被误放进 `btnGwPreviewJson` 存在性判断内（未来任一按钮移除会静默失效）；`verify-release.sh --pre-build` 模式不校验发行物新鲜度导致「热部署类」提交可留下 stale 发行物；pre-init 免认证是产品决策但未在面向用户的文档中明示。
+- **变更**：
+  - `app.js`：`btnGwSplitManage` 与 `btnGwPreviewJson` 监听器拆分为两个独立 `if` 块；
+  - `verify-release.sh`：`--pre-build` 模式结束前输出 NOTE，明示本模式跳过产物新鲜度/体积/`.img.gz` 门禁，发布前需无参重跑；
+  - `README.md`：安全加固段落补充首启阶段（含出厂重置后）`restore`/`OTA`/`reboot` 免凭据为维护者管控场景的有意设计边界；
+  - **v4.7.7 固件重建**：`lb clean` + `lb config` + `lb build` + `build-disk-image.sh`，把 `cb14dc5`（测速组一等目标 UI）与上述修复一并封入发行物。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/app.js`、`tools/verify-release.sh`、`README.md`、`docs/designs/CHANGELOG.md`。
+- **验证**：`111/111` 单测通过；`tools/verify-release.sh`（无参）`ALL RELEASE GATES PASSED`（含 `Build artifact up-to-date`、`.img.gz` 新于 squashfs、包清单↔chroot dpkg 差集）；`unsquashfs` 抽取 squashfs 内 `app.js` md5 与 `config/includes.chroot` 源完全一致（`90f6c87c...`）；新固件 `debian-kvm-v4.7.7-amd64.img.gz`（270,693,211 字节）生成。
+
+---
+
 ## 2026-12-12 (分流规则升级：路由/规则集补充层 + 测速组一等目标)
 
 ### 功能：分流规则融入路由体系，目标支持测速组/代理组
