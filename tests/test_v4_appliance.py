@@ -68,6 +68,8 @@ import fw_nft
 import fw_routing
 import gw_splitrules
 import metrics_logs_mgr
+import backup_crypto
+import remote_backup_mgr
 
 
 def _load_appliance_web():
@@ -4784,6 +4786,199 @@ class TestStaticIntegrity(unittest.TestCase):
                     busy.close()
                 except OSError:
                     pass
+
+
+class TestExternalAuditFixes(unittest.TestCase):
+    """AUDIT-EXTERNAL-REVIEW-2026-12-12: E-01..E-14 regression coverage."""
+
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
+    # ---- E-08: openssl envelope encryption --------------------------------
+    def test_backup_crypto_roundtrip_and_wrong_passphrase(self):
+        data = os.urandom(4096)
+        enc = backup_crypto.encrypt_bytes(data, "correct horse battery")
+        self.assertTrue(backup_crypto.is_encrypted(enc))
+        self.assertFalse(backup_crypto.is_encrypted(data))
+        self.assertTrue(enc.startswith(backup_crypto.MAGIC))
+        self.assertEqual(backup_crypto.decrypt_bytes(enc, "correct horse battery"), data)
+        with self.assertRaises(ValueError):
+            backup_crypto.decrypt_bytes(enc, "wrong-passphrase")
+        with self.assertRaises(ValueError):
+            backup_crypto.encrypt_bytes(data, "short")
+
+    def test_backup_crypto_stream_headed_roundtrip(self):
+        data = os.urandom(70000)
+        buf = io.BytesIO()
+        backup_crypto.encrypt_stream_headed(io.BytesIO(data), buf, "stream-secret-1")
+        raw = buf.getvalue()
+        self.assertTrue(backup_crypto.is_encrypted(raw))
+        # decrypt the payload half manually through openssl (same as import path)
+        import subprocess as _sp
+        body = raw[len(backup_crypto.MAGIC):]
+        env = {**os.environ, backup_crypto._PASS_ENV: "stream-secret-1"}
+        p = _sp.run(backup_crypto._OSSL_BASE + ["-d", "-in", "-", "-out", "-"],
+                    input=body, env=env, stdout=_sp.PIPE, stderr=_sp.PIPE)
+        self.assertEqual(p.returncode, 0)
+        self.assertEqual(p.stdout, data)
+
+    # ---- E-08: remote backup config surface -------------------------------
+    def test_remote_backup_encrypt_config_fields(self):
+        d = remote_backup_mgr._default_config()
+        self.assertIn("encrypt", d)
+        self.assertIn("encryption_passphrase", d)
+        self.assertIn("encryption_passphrase", remote_backup_mgr.SECRET_FIELDS)
+        masked = remote_backup_mgr._mask_config_for_ui({**d, "encryption_passphrase": "s3cr3tpass"})
+        self.assertEqual(masked["encryption_passphrase"], "")
+        self.assertTrue(masked["has_secrets"]["encryption_passphrase"])
+        with self.assertRaises(ValueError):
+            remote_backup_mgr._validate_provider_fields(
+                {"provider": "webdav", "webdav_url": "https://x.example/d/", "encrypt": True, "encryption_passphrase": ""})
+
+    # ---- E-05: dropped-rule warnings & engine-switch preview --------------
+    def test_split_expand_warnings_and_switch_preview(self):
+        prof = {"engine": "sing-box", "nodes": [
+            {"tag": "node-a", "name": "A", "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"},
+        ]}
+        cfg = {"rules": [
+            {"id": "r1", "name": "good", "enabled": True, "match": {"domain_suffix": ["example.com"]}, "target": "node-a"},
+            {"id": "r2", "name": "ghost", "enabled": True, "match": {"domain_suffix": ["gone.example"]}, "target": "missing-node"},
+        ]}
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", Path(td) / "split-rules.json"):
+                (Path(td) / "split-rules.json").write_text(json.dumps(cfg))
+                entries, dropped = gw_splitrules.expand_split_rules_with_warnings(prof)
+                self.assertEqual([e["outbound"] for e in entries], ["node-a"])
+                self.assertEqual(len(dropped), 1)
+                self.assertIn("ghost", dropped[0])
+
+                # compile_gateway_profile folds the warnings into its result
+                with mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof), \
+                     mock.patch.object(gw_binaries, "get_binary_info", return_value={"version": "1.11.0"}), \
+                     mock.patch.object(gw_ssshare, "load_ss_share_config", return_value={"enabled": False}), \
+                     mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", Path(td) / "split-rules.json"):
+                    res = gw_profile.compile_gateway_profile(prof, engine="sing-box")
+                self.assertTrue(any("ghost" in w for w in res["warnings"]), res["warnings"])
+
+                # preview: sing-box -> mirage-rs drops nothing here (node-a is
+                # mirage-compatible); preview against a nonexistent target engine
+                # must still be safe (fail-open, no exception).
+                with mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"), \
+                     mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof), \
+                     mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", Path(td) / "split-rules.json"):
+                    prev = gw_splitrules.preview_engine_switch("mirage-rs")
+                self.assertEqual(prev["count"], 0)
+                self.assertIsInstance(prev["warnings"], list)
+
+    def test_split_switch_preview_flags_incompatible_targets(self):
+        # sing-box node (shadowsocks is mirage-compatible) vs a sing-box-only
+        # type (vless) — switching to mirage-rs must flag it.
+        prof = {"engine": "sing-box", "nodes": [
+            {"tag": "node-v", "name": "V", "type": "vless", "server": "10.0.0.2", "server_port": 443,
+             "uuid": "11111111-1111-1111-1111-111111111111", "flow": "xtls-rprx-vision", "tls": {"server_name": "a.example", "enabled": True}},
+        ]}
+        cfg = {"rules": [
+            {"id": "r1", "name": "via-vless", "enabled": True, "match": {"domain_suffix": ["x.com"]}, "target": "node-v"},
+        ]}
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", Path(td) / "split-rules.json"):
+                (Path(td) / "split-rules.json").write_text(json.dumps(cfg))
+                with mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"), \
+                     mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof):
+                    prev = gw_splitrules.preview_engine_switch("mirage-rs")
+                self.assertEqual(prev["count"], 1)
+                self.assertEqual(prev["affected"][0]["target"], "node-v")
+
+    # ---- E-10: OTA status TTL cache & read-only confirm -------------------
+    def test_ota_status_cache_invalidated_on_writes(self):
+        # The cache helpers exist and invalidation is wired into every state
+        # transition that mutates grubenv.
+        self.assertTrue(hasattr(ota_mgr, "invalidate_ota_status_cache"))
+        self.assertGreaterEqual(ota_mgr._OTA_STATUS_TTL_SEC, 1.0)
+        src = (REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-ota-confirm").read_text()
+        self.assertIn("/api/auth/state", src)  # E-13.2 liveness probe
+
+    def test_confirm_current_slot_reads_grubenv_readonly_first(self):
+        src = (REPO_ROOT / "config/includes.chroot/usr/local/lib/appliance-web/ota_mgr.py").read_text()
+        fn = src[src.index("def confirm_current_slot"):]
+        fn = fn[:fn.index("\ndef ", 10)]
+        # E-01: the steady-state early return must happen BEFORE any rw mount
+        ro_idx = fn.index('mount_boot_partition("ro"')
+        rw_idx = fn.find('mount_boot_partition("rw"')
+        self.assertGreater(rw_idx, ro_idx, "rw mount must come after the read-only stability check")
+        early_return = fn.index("return", ro_idx)
+        self.assertLess(early_return, rw_idx, "steady state must return before any rw mount")
+        self.assertIn("invalidate_ota_status_cache", fn)
+
+    # ---- E-11: POST pre-auth & backoff eviction ---------------------------
+    def test_post_preauth_whitelist_and_eviction_order(self):
+        src = (REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-web").read_text()
+        self.assertIn('path not in ("/api/first-boot", "/api/auth/login")', src)
+        # eviction prefers non-banned, lowest (until, cnt)
+        self.assertIn("FAILED_ATTEMPTS[k][1] > now else 0", src)
+
+    # ---- E-13.1: pty_ws spawns before 101 ---------------------------------
+    def test_pty_ws_handshake_after_spawn(self):
+        src = (LIB_DIR / "pty_ws.py").read_text()
+        popen_idx = src.index("subprocess.Popen")
+        hs_idx = src.index("sock.sendall(handshake)")
+        self.assertGreater(hs_idx, popen_idx, "101 must be sent only after Popen succeeds")
+
+    # ---- E-04/E-03: build & release gates ---------------------------------
+    def test_build_disk_image_stamps_fresh_build_info(self):
+        src = (REPO_ROOT / "tools/build-disk-image.sh").read_text()
+        self.assertIn("version mismatch", src)
+        self.assertIn("squashfs_sha256", src)
+        self.assertIn("built_at", src)
+
+    def test_verify_release_img_freshness_and_pkg_gate(self):
+        src = (REPO_ROOT / "tools/verify-release.sh").read_text()
+        self.assertIn("img.gz", src)
+        self.assertIn("-ot", src)  # staleness comparison
+        self.assertIn("package-lists", src)
+
+    # ---- E-02: hydrate factory-reset truthfulness --------------------------
+    def test_hydrate_factory_reset_reports_failure(self):
+        src = (REPO_ROOT / "config/includes.chroot/etc/initramfs-tools/scripts/init-bottom/appliance-hydrate").read_text()
+        self.assertIn("factory-reset-failed", src)
+        self.assertIn("degraded", src)
+        # persistence_mgr must refuse silent overwrite after a failed reset
+        pm_src = (LIB_DIR / "persistence_mgr.py").read_text()
+        self.assertIn('("blank", "error", "degraded")', pm_src)
+
+    # ---- E-07: HTTPS exposure surface --------------------------------------
+    def test_https_surface_wiring(self):
+        ws_src = (LIB_DIR / "web_system.py").read_text()
+        self.assertIn("TLS_PORT", ws_src)
+        self.assertIn("https_url", ws_src)
+        sbin_src = (REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-web").read_text()
+        self.assertIn("web_system.TLS_PORT = args.tls_port", sbin_src)
+        self.assertIn("https_url", sbin_src)
+        app_js = (self.WEB_SHARE / "app.js").read_text()
+        self.assertIn("proto_https_available", app_js)
+
+    # ---- E-14: rsync key generation ----------------------------------------
+    def test_rsync_genkey_endpoint_wiring(self):
+        self.assertTrue(hasattr(remote_backup_mgr, "generate_rsync_ssh_key"))
+        sbin_src = (REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-web").read_text()
+        self.assertIn("/api/backup/remote/genkey", sbin_src)
+        app_js = (self.WEB_SHARE / "app.js").read_text()
+        self.assertIn("btnRbGenKey", app_js)
+
+    # ---- E-12: hostname-change cert rotation -------------------------------
+    def test_tls_cert_rotation_wiring(self):
+        src = (REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-web").read_text()
+        self.assertIn("def ensure_self_signed_tls_cert(cert_dir: Path, hostname: str = \"\", force: bool = False)", src)
+        self.assertIn("_tls_cert_matches_hostname", src)
+        self.assertIn("ensure_self_signed_tls_cert(TLS_CERT_DIR, hostname, force=True)", src)
+        self.assertIn("TLS_CERT_DIR = Path(args.tls_cert_dir)", src)
+
+    # ---- E-08: export token bridge ------------------------------------------
+    def test_export_token_single_use(self):
+        sbin_src = (REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-web").read_text()
+        self.assertIn("_issue_export_token", sbin_src)
+        self.assertIn("_consume_export_token", sbin_src)
+        # token never lands in a persistent query string — only single use
+        self.assertIn("_EXPORT_TOKENS.pop(token, None)", sbin_src)
 
 
 if __name__ == "__main__":

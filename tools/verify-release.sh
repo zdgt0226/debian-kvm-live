@@ -138,7 +138,15 @@ if [ "${PRE_BUILD}" -eq 0 ]; then
     SQUASHFS="binary/live/filesystem.squashfs"
     [ -f "${SQUASHFS}" ] || fail "Missing ${SQUASHFS} (run with --pre-build before lb build)"
 
-    STALE="$(find config -type f -newer "${SQUASHFS}" -print)"
+    # Audit E-03 self-review: `lb config` REWRITES these five fragment files on
+    # every build (derived deterministically from auto/config), and live-build
+    # normalizes artifact mtimes to the build-start second — so they would
+    # always compare "newer" than filesystem.squashfs. Exclude them; edits to
+    # them must go through auto/config anyway.
+    STALE="$(find config -type f \
+        ! -path config/binary ! -path config/bootstrap ! -path config/chroot \
+        ! -path config/common ! -path config/source \
+        -newer "${SQUASHFS}" -print)"
     if [ -n "${STALE}" ]; then
         fail "Stale build: config files newer than ${SQUASHFS}:\n${STALE}"
     fi
@@ -159,6 +167,47 @@ if [ "${PRE_BUILD}" -eq 0 ]; then
         fail "${INITRD} exceeds 50 MiB (${INITRD_BYTES} bytes)"
     fi
     ok "$(basename "${INITRD}") size OK ($((INITRD_BYTES / 1024 / 1024)) MiB <= 50 MiB)"
+
+    # 7b. Audit E-03 (was P1-1): the published firmware archive MUST be newer
+    # than the squashfs it is built from — otherwise a rebuilt squashfs could be
+    # shipped inside a stale .img.gz while this gate stays green.
+    IMG_VER="$(tr -d '[:space:]' < config/includes.chroot/etc/appliance/version 2>/dev/null || true)"
+    [ -n "${IMG_VER}" ] || fail "Cannot read appliance version for .img.gz freshness gate"
+    IMG_GZ="debian-kvm-${IMG_VER}-amd64.img.gz"
+    if [ ! -f "${IMG_GZ}" ]; then
+        fail "Missing release artifact ${IMG_GZ} (run tools/build-disk-image.sh after lb build)"
+    fi
+    if [ "${IMG_GZ}" -ot "${SQUASHFS}" ]; then
+        fail "Stale release archive: ${IMG_GZ} is OLDER than ${SQUASHFS} — re-run tools/build-disk-image.sh"
+    fi
+    ok "${IMG_GZ} is newer than filesystem.squashfs"
+
+    # 7c. Audit E-03 (was P3-4/P1-1): every package listed in package-lists must
+    # actually be installed in the built chroot (catches the 'rsync listed in the
+    # manifest but missing from the image' class of regressions). Deliberately
+    # purged build-tool packages (DKMS/headers) are exempted.
+    if [ -f chroot/var/lib/dpkg/status ]; then
+        INSTALLED="$(dpkg-query --admindir=chroot/var/lib/dpkg -W -f='${Package}\n' 2>/dev/null || true)"
+        if [ -n "${INSTALLED}" ]; then
+            PURGE_WHITELIST="build-essential dkms r8168-dkms r8125-dkms linux-headers-amd64 ifupdown dhcpcd-base"
+            MISSING=()
+            while IFS= read -r pkg; do
+                case " ${PURGE_WHITELIST} " in *" ${pkg} "*) continue ;; esac
+                case "${pkg}" in linux-headers-*|linux-kbuild-*) continue ;; esac
+                if ! printf '%s\n' "${INSTALLED}" | grep -qxF "${pkg}"; then
+                    MISSING+=("${pkg}")
+                fi
+            done < <(cat config/package-lists/*.list.chroot 2>/dev/null | sed -e 's/#.*//' -e 's/[^a-z0-9.+-]//g' | grep -E '^[a-z0-9][a-z0-9.+-]+$' | sort -u)
+            if [ "${#MISSING[@]}" -gt 0 ]; then
+                fail "Packages listed in config/package-lists but NOT installed in chroot/:\n${MISSING[*]}"
+            fi
+            ok "package-lists <-> chroot dpkg cross-check passed"
+        else
+            echo "[SKIP] dpkg-query unavailable; skipped package-list cross-check"
+        fi
+    else
+        echo "[SKIP] chroot/var/lib/dpkg/status not found; skipped package-list cross-check (run full build first)"
+    fi
 fi
 
 echo "ALL RELEASE GATES PASSED."

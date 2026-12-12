@@ -45,10 +45,18 @@ for f in "${VMLINUZ}" "${INITRD}" "${SQUASHFS}"; do
     fi
 done
 
-VER_FILE="${CHROOT_DIR}/etc/appliance/version"
-[ -f "${VER_FILE}" ] || VER_FILE="${REPO_ROOT}/config/includes.chroot/etc/appliance/version"
-VERSION="$(tr -d '[:space:]' < "${VER_FILE}" 2>/dev/null || echo 'v4.7')"
-BUILD_INFO="${CHROOT_DIR}/etc/appliance/build-info.json"
+VER_FILE_C="${CHROOT_DIR}/etc/appliance/version"
+VER_FILE_SRC="${REPO_ROOT}/config/includes.chroot/etc/appliance/version"
+[ -f "${VER_FILE_C}" ] || VER_FILE_C="${VER_FILE_SRC}"
+[ -f "${VER_FILE_SRC}" ] || VER_FILE_SRC="${VER_FILE_C}"
+VERSION="$(tr -d '[:space:]' < "${VER_FILE_C}" 2>/dev/null || echo 'v4.7')"
+# Audit E-04 (was P2-8): refuse to stamp a mismatched version into the firmware.
+VER_SRC_VAL="$(tr -d '[:space:]' < "${VER_FILE_SRC}" 2>/dev/null || echo "")"
+VER_CHROOT_VAL="$(tr -d '[:space:]' < "${VER_FILE_C}" 2>/dev/null || echo "")"
+if [ -n "${VER_SRC_VAL}" ] && [ -n "${VER_CHROOT_VAL}" ] && [ "${VER_SRC_VAL}" != "${VER_CHROOT_VAL}" ]; then
+    echo "[build-disk-image][ERROR] version mismatch: chroot='${VER_CHROOT_VAL}' vs config source='${VER_SRC_VAL}' (re-run 'lb build')" >&2
+    exit 1
+fi
 
 P2_START_SEC=4096
 P2_SECTORS=$((P2_SIZE_MIB * 2048))
@@ -197,8 +205,8 @@ set slot_version="${VERSION}"
 set slot_kargs="${KARGS}"
 EOF
 
-if [ -f "${BUILD_INFO}" ]; then
-    cp "${BUILD_INFO}" "${SLOT_A}/build-info.json"
+if [ -f "${CHROOT_DIR}/etc/appliance/build-info.json" ]; then
+    cp "${CHROOT_DIR}/etc/appliance/build-info.json" "${SLOT_A}/build-info.json"
     if ! grep -q '"layout_version"' "${SLOT_A}/build-info.json"; then
         sed -i '0,/{/s/{/{\n  "layout_version": 1,/' "${SLOT_A}/build-info.json"
     fi
@@ -212,6 +220,36 @@ else
   "kernel": "${KVER}"
 }
 EOF
+fi
+# Audit E-04: always RE-STAMP version/built_at and add live-artifact checksums,
+# even when a stale chroot build-info.json existed — otherwise a re-run of this
+# script (or 'lb binary' only) would ship an outdated built_at/kernel as "signed"
+# OTA metadata. built_at reflects THIS image build; hashes cover the exact
+# binary/live/ artifacts embedded into the slot.
+KVER_FINAL="$(ls -1 "${CHROOT_DIR}/lib/modules" 2>/dev/null | head -n1 || echo 'unknown')"
+BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+SQ_SHA="$(sha256sum "${SQUASHFS}" | awk '{print $1}')"
+VLI_SHA="$(sha256sum "${VMLINUZ}" | awk '{print $1}')"
+IRD_SHA="$(sha256sum "${INITRD}" | awk '{print $1}')"
+if command -v python3 >/dev/null 2>&1; then
+    python3 - "${SLOT_A}/build-info.json" <<PYEOF || true
+import json, sys
+p = sys.argv[1]
+try:
+    with open(p) as f:
+        d = json.load(f)
+except Exception:
+    d = {}
+d["version"] = "${VERSION}"
+d["built_at"] = "${BUILT_AT}"
+d.setdefault("kernel", "${KVER_FINAL}")
+d["squashfs_sha256"] = "${SQ_SHA}"
+d["vmlinuz_sha256"] = "${VLI_SHA}"
+d["initrd_sha256"] = "${IRD_SHA}"
+with open(p, "w") as f:
+    json.dump(d, f, indent=2)
+    f.write("\n")
+PYEOF
 fi
 
 (

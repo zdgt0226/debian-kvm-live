@@ -686,7 +686,10 @@ def save_state(force: bool = False) -> dict:
         with mount_persistence("rw") as (mnt, dev):
             v2 = mnt / "v2"
             existing_state = v2 / "state.tar.gz"
-            if degraded_status in ("blank", "error") and existing_state.is_file() and not force:
+            # Audit E-02: "degraded" = the boot-time factory reset FAILED on
+            # read-only media and left state.tar.gz in place — refuse the
+            # silent overwrite (force=true still available).
+            if degraded_status in ("blank", "error", "degraded") and existing_state.is_file() and not force:
                 raise ValueError(
                     f"Refusing to overwrite existing /v2/state.tar.gz on {dev} after degraded boot "
                     f"(boot status: '{degraded_status}'). Confirm with force=true to archive the previous "

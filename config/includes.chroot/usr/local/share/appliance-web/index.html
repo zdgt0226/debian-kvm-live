@@ -2943,6 +2943,11 @@
                 <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
               </div>
               <p class="muted" style="margin:10px 0;" data-i18n="export_modal_desc"></p>
+              <p class="muted" style="margin:0 0 10px; color:var(--warn, #d97706);" data-i18n="export_sensitive_warn"></p>
+              <label style="display:flex; align-items:center; gap:8px; margin:0 0 12px; font-size:13px;">
+                <input type="checkbox" id="exportEncryptChk">
+                <span data-i18n="export_encrypt_label">Encrypt with passphrase (openssl AES-256)</span>
+              </label>
               <div id="exportVmImgList" class="sub-card mono" style="font-size:12px; margin-bottom:12px;"></div>
               <div class="row" style="justify-content:flex-end; gap:8px;">
                 <button type="button" class="btn btn-secondary btn-sm" id="btnExportCfgOnly" data-i18n="export_cfg_only">Config Only</button>
@@ -3137,7 +3142,12 @@
               </div>
               <div class="field" style="margin:0;">
                 <label class="lbl" data-i18n="rb_rsync_ssh_key">SSH Private Key Path (Optional)</label>
-                <input type="text" id="rbRsyncSshKey" class="mono" placeholder="/root/.ssh/id_ed25519">
+                <div class="row" style="gap:6px;">
+                  <input type="text" id="rbRsyncSshKey" class="mono" placeholder="/root/.ssh/id_ed25519" style="flex:1;">
+                  <!-- Audit E-14 (was P3-8): one-click dedicated ed25519 keypair -->
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnRbGenKey" data-i18n="rb_genkey">Generate Key</button>
+                </div>
+                <div id="rbGenKeyPub" class="mono muted hidden" style="font-size:11px; word-break:break-all; margin-top:4px;"></div>
               </div>
               <div class="field" style="margin:0; display:flex; align-items:flex-end;">
                 <label class="check-row" style="margin:0;"><input type="checkbox" id="rbRsyncCompress" checked><span data-i18n="rb_rsync_compress">Compress transfer (-z, SSH only)</span></label>
@@ -3147,7 +3157,12 @@
           </div>
 
           <div class="row-between" style="gap:10px; flex-wrap:wrap; margin-bottom:8px;">
-            <label class="check-row" style="margin:0;"><input type="checkbox" id="rbTlsVerify" checked><span data-i18n="rb_tls_verify">Verify HTTPS TLS Certificate</span></label>
+            <div class="row" style="gap:12px; flex-wrap:wrap; align-items:center;">
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="rbTlsVerify" checked><span data-i18n="rb_tls_verify">Verify HTTPS TLS Certificate</span></label>
+              <!-- Audit E-08 (was P2-5): optional openssl envelope encryption for remote pushes -->
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="rbEncrypt"><span data-i18n="rb_encrypt">Encrypt backup (openssl AES-256)</span></label>
+              <input type="password" id="rbEncryptPass" class="mono" autocomplete="new-password" style="display:none; max-width:260px;" data-i18n-placeholder="rb_encrypt_pass_ph">
+            </div>
             <div class="row" style="gap:8px;">
               <span class="mono" id="rbMeta" style="font-size:12px; color:var(--muted);"></span>
               <button type="button" class="btn btn-secondary btn-sm" id="btnRbList" data-i18n="rb_list_btn">List Remote Backups</button>

@@ -17,6 +17,7 @@ from pathlib import Path
 
 import persistence_mgr
 import pm_boot
+import backup_crypto
 
 
 class _BoundedReader:
@@ -103,13 +104,57 @@ def list_exportable_vm_images(include_usb: bool = True) -> dict:
         "total_size": sum(int(i["size"]) for i in items),
     }
 
-def stream_backup_export(out_stream, include_images: bool = False, root_dir: Path = persistence_mgr.ROOT_DIR) -> dict:
-    """Stream Tier 1 config backup (and optionally Tier 3 VM disk images under v2/images/) to out_stream."""
+def stream_backup_export(out_stream, include_images: bool = False, root_dir: Path = persistence_mgr.ROOT_DIR,
+                         passphrase: str = "") -> dict:
+    """Stream Tier 1 config backup (and optionally Tier 3 VM disk images under v2/images/) to out_stream.
+
+    Audit E-08 (was P2-5): when `passphrase` is non-empty the whole bundle is
+    wrapped in an openssl AES-256-CBC/PBKDF2 envelope (magic APPLNC1) — import
+    auto-detects the magic and prompts for the passphrase. Streaming is used
+    so large VM-image bundles are never buffered whole in RAM.
+    """
+    if passphrase:
+        if not include_images:
+            raw, sha_hex, meta = persistence_mgr.build_tar_bytes("tier1", root_dir=root_dir)
+            backup_crypto.encrypt_stream_headed(io.BytesIO(raw), out_stream, passphrase)
+            return {**meta, "sha256": sha_hex, "includes_images": False, "image_count": 0, "images": [], "encrypted": True}
+
+        # Encrypted streaming for the image bundle: _write_bundle_to() feeds an
+        # os.pipe; openssl consumes it and we pump ciphertext to out_stream.
+        import threading
+        r_fd, w_fd = os.pipe()
+        holder = {}
+
+        def _writer():
+            try:
+                with os.fdopen(w_fd, "wb") as wbin:
+                    holder["meta"] = _write_bundle_to(wbin, root_dir=root_dir)
+            except Exception as exc:  # surface writer errors to the pump join below
+                holder["error"] = exc
+
+        th = threading.Thread(target=_writer, daemon=True)
+        th.start()
+        pipe_r = os.fdopen(r_fd, "rb")
+        try:
+            backup_crypto.encrypt_stream_headed(pipe_r, out_stream, passphrase)
+        finally:
+            pipe_r.close()
+        th.join(timeout=600)
+        if "error" in holder:
+            raise holder["error"]
+        if th.is_alive():
+            raise RuntimeError("backup bundle writer stalled")
+        meta = holder.get("meta") or {}
+        meta["encrypted"] = True
+        return meta
     if not include_images:
         raw, sha_hex, meta = persistence_mgr.build_tar_bytes("tier1", root_dir=root_dir)
         out_stream.write(raw)
         return {**meta, "sha256": sha_hex, "includes_images": False, "image_count": 0, "images": []}
+    return _write_bundle_to(out_stream, root_dir=root_dir)
 
+def _write_bundle_to(out_stream, root_dir: Path = persistence_mgr.ROOT_DIR) -> dict:
+    """Write the full (config + VM images) backup bundle to out_stream; return meta."""
     manifest = persistence_mgr.load_manifest()
     paths = manifest.get("tier1_paths", [])
     excludes = manifest.get("tier1_excludes", [])
@@ -352,8 +397,48 @@ def _import_backup_buffered(raw_buf: bytes, allowed_roots, excludes) -> dict:
         "message": f"Validated & staged /v2/state.tar.gz ({info['file_count']} files){img_note} on {dev}. Reboot to activate.",
     }
 
-def import_backup_stream(rfile, content_length: int) -> dict:
-    """Stream-validate & atomically restore Tier 1 state.tar.gz AND any bundled VM images (v2/images/*)."""
+def _stream_decrypt_bounded(bounded, remaining: int, passphrase: str):
+    """Feed `remaining` bytes from a BoundedReader through openssl -d; return the Popen.
+
+    Caller reads decrypted plaintext from proc.stdout and MUST proc.wait()
+    afterwards: rc != 0 means wrong passphrase / corrupt ciphertext.
+    """
+    import threading
+    r_fd, w_fd = os.pipe()
+
+    def _pump():
+        left = remaining
+        with os.fdopen(w_fd, "wb") as wbin:
+            try:
+                while left > 0:
+                    chunk = bounded.read(min(65536, left))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                    wbin.write(chunk)
+            except Exception:
+                pass
+
+    th = threading.Thread(target=_pump, daemon=True)
+    th.start()
+    env = {**os.environ, backup_crypto._PASS_ENV: passphrase}
+    proc = backup_crypto.subprocess.Popen(
+        backup_crypto._OSSL_BASE + ["-d", "-in", "-", "-out", "-"],
+        stdin=r_fd,
+        stdout=backup_crypto.subprocess.PIPE,
+        stderr=backup_crypto.subprocess.DEVNULL,
+        env=env,
+    )
+    os.close(r_fd)
+    return proc
+
+def import_backup_stream(rfile, content_length: int, passphrase: str = "") -> dict:
+    """Stream-validate & atomically restore Tier 1 state.tar.gz AND any bundled VM images (v2/images/*).
+
+    Audit E-08 (was P2-5): backups wrapped in the APPLNC1 openssl envelope are
+    decrypted on the fly (streamed for >16 MiB bundles, buffered for state-only
+    ones); the passphrase arrives via the X-Backup-Passphrase request header.
+    """
     if content_length <= 0 or content_length > persistence_mgr.MAX_BACKUP_BUNDLE_UPLOAD_BYTES:
         raise ValueError(
             f"Backup archive must be between 1 B and {persistence_mgr.MAX_BACKUP_BUNDLE_UPLOAD_BYTES // (1024 * 1024)} MiB."
@@ -365,10 +450,19 @@ def import_backup_stream(rfile, content_length: int) -> dict:
 
     bounded = _BoundedReader(rfile, content_length)
 
+    # Audit E-08: detect the encryption envelope from the first bytes.
+    head = bounded.read(len(backup_crypto.MAGIC))
+    encrypted = head == backup_crypto.MAGIC
+    if encrypted:
+        if not passphrase:
+            raise ValueError("This backup is encrypted (openssl AES-256). Provide the passphrase to restore it.")
+
     # Standard Tier 1 backups (<= 16 MiB): slurp slow network stream into RAM first,
     # validate outside appliance_lock(), and lock only for the fast atomic commit.
     if content_length <= 16 * 1024 * 1024:
-        raw_buf = bounded.read()
+        raw_buf = head + bounded.read()
+        if encrypted:
+            raw_buf = backup_crypto.decrypt_bytes(raw_buf, passphrase)
         return _import_backup_buffered(raw_buf, allowed_roots, excludes)
 
     staged_images = []  # list of (tmp_path, dst_path, sha_hex, size, clean_name)
@@ -377,12 +471,19 @@ def import_backup_stream(rfile, content_length: int) -> dict:
     total_members = 0
     orig_meta = {}
 
+    decrypt_proc = None
+    tar_source = bounded
+    if encrypted:
+        remaining = content_length - len(head)
+        decrypt_proc = _stream_decrypt_bounded(bounded, remaining, passphrase)
+        tar_source = decrypt_proc.stdout
+
     with persistence_mgr.appliance_lock():
         with persistence_mgr.mount_persistence("rw") as (mnt, dev):
             v2_dir = mnt / "v2"
             img_dir = v2_dir / "images"
             try:
-                with tarfile.open(fileobj=bounded, mode="r|gz") as tf:
+                with tarfile.open(fileobj=tar_source, mode="r|gz") as tf:
                     for member in tf:
                         total_members += 1
                         if total_members > persistence_mgr.MAX_TAR_MEMBERS:
@@ -457,6 +558,8 @@ def import_backup_stream(rfile, content_length: int) -> dict:
                         tier1_entries.append((name, (member.mode & 0o777) or 0o644, member.mtime or int(time.time()), data))
 
                 if not tier1_entries:
+                    if decrypt_proc is not None and decrypt_proc.poll() is not None and decrypt_proc.returncode != 0:
+                        raise ValueError("Decryption failed — wrong passphrase or corrupted backup.")
                     raise ValueError("Archive contains no valid Tier 1 configuration files.")
 
                 # Rebuild a clean pure-Tier-1 state.tar.gz so /v2/state.tar.gz stays slim for initramfs hydration
@@ -508,6 +611,20 @@ def import_backup_stream(rfile, content_length: int) -> dict:
                     tmp.unlink(missing_ok=True)
                 raise
 
+    # Audit E-08: a wrong passphrase surfaces as openssl rc != 0 AFTER tarfile
+    # hits EOF on the (empty) plaintext — reject before committing anything.
+    if decrypt_proc is not None:
+        try:
+            decrypt_proc.stdout.close()
+        except OSError:
+            pass
+        try:
+            rc = decrypt_proc.wait(timeout=30)
+        except Exception:
+            rc = decrypt_proc.poll()
+        if rc != 0:
+            raise ValueError("Decryption failed — wrong passphrase or corrupted backup.")
+
     # Drain any trailing padding bytes so browser XHR receives response cleanly
     while bounded.remaining > 0:
         if not bounded.read(min(65536, bounded.remaining)):
@@ -526,9 +643,9 @@ def import_backup_stream(rfile, content_length: int) -> dict:
         "message": f"Validated & staged /v2/state.tar.gz ({info['file_count']} files){img_note} on {dev}. Reboot to activate.",
     }
 
-def import_state_bytes(raw: bytes) -> dict:
+def import_state_bytes(raw: bytes, passphrase: str = "") -> dict:
     """Validate uploaded Tier 1 state.tar.gz (or unified backup bundle) and stage to USB."""
-    return import_backup_stream(io.BytesIO(raw), len(raw))
+    return import_backup_stream(io.BytesIO(raw), len(raw), passphrase=passphrase)
 
 def _validate_image_name(name: str) -> str:
     clean = Path(name).name

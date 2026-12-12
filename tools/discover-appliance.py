@@ -132,6 +132,10 @@ def main():
         web_url = f"http://{ip}:{web_port}"
         if not first_url:
             first_url = web_url
+        # Audit E-07 (was P2-4/P3-5): print the HTTPS entry point when the
+        # appliance advertises one (self-signed cert — expect a browser warning).
+        tls_port = int(h.get("tls_port") or 0)
+        https_url = h.get("https_url") or (f"https://{ip}:{tls_port}" if tls_port > 0 else "")
 
         nics_desc = ", ".join(
             f"{n.get('name')}({n.get('driver')}/{n.get('state')})"
@@ -144,6 +148,8 @@ def main():
         print(f"    网卡   : {nics_desc}")
         print(f"    持久化 : {h.get('persistence_dev') or '未检测到 LABEL=persistence'}")
         print(f"    管理页 : {web_url}  (或 http://{mdns}:{web_port})")
+        if https_url:
+            print(f"    HTTPS  : {https_url}  (自签名证书)")
         print(f"    SSH    : ssh root@{ip}")
         print()
 

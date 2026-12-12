@@ -37,6 +37,11 @@ _STATUS_CACHE_LOCK = threading.Lock()
 
 STATUS_CACHE_TTL_SEC = 3.0
 
+# Audit E-07 (was P2-4): set by appliance-web main() from --tls-port so that
+# status JSON, /run/issue.d and UDP discovery can all expose the HTTPS entry
+# point (self-signed cert -> users must be told the URL exists).
+TLS_PORT = 0
+
 def invalidate_status_cache():
     with _STATUS_CACHE_LOCK:
         _STATUS_CACHE.clear()
@@ -130,6 +135,8 @@ def _compute_system_status(web_port=8080):
         "ssh_port": 22,
         "web_port": web_port,
         "web_url": f"http://{ips[0]}:{web_port}" if ips else f"http://10.254.1.2:{web_port}",
+        "tls_port": TLS_PORT,
+        "https_url": (f"https://{ips[0]}:{TLS_PORT}" if ips else f"https://10.254.1.2:{TLS_PORT}") if TLS_PORT > 0 else "",
     }
 
 def apply_hostname(new_hostname: str):
@@ -190,12 +197,19 @@ def update_console_issue(web_port=8080):
             for ip in ips:
                 tag = " (Fallback)" if ip == "10.254.1.2" else ""
                 lines.append(f"  Web Management : http://{ip}:{web_port}{tag}")
+                # Audit E-07 (was P2-4): surface the HTTPS entry point on the
+                # physical console too — a self-signed cert is invisible to
+                # operators otherwise.
+                if TLS_PORT > 0:
+                    lines.append(f"  Web Management : https://{ip}:{TLS_PORT}  (self-signed cert)")
                 if initialized:
                     lines.append(f"  SSH Login      : ssh root@{ip}")
             if not initialized:
                 lines.append("  SSH Login      : disabled until Web/TTY1 setup completes")
         else:
             lines.append(f"  Fallback URL   : http://10.254.1.2:{web_port}")
+            if TLS_PORT > 0:
+                lines.append(f"  Fallback URL   : https://10.254.1.2:{TLS_PORT}  (self-signed cert)")
             if not initialized:
                 lines.append("  SSH Login      : disabled until Web/TTY1 setup completes")
         lines.append(f"  mDNS URL       : http://{hostname}.local:{web_port}")

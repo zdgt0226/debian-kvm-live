@@ -2,7 +2,7 @@
 # Debian KVM Live Appliance v4 — TPROXY Routing & Isolated nftables Table Manager
 # Owns ONLY `table inet appliance_proxy` + reserved policy routing table 200 (fwmark 1).
 # Delegates to `/usr/local/sbin/appliance-sb-ebpf` when engine == `sing-box-ebpf`.
-# Never touches `table inet appliance_fw` (owned by wg_fw_mgr.py).
+# Never touches `table inet appliance_fw` (owned by fw_nft.py / fw_rules.py).
 set -eu
 
 TPROXY_PORT="${TPROXY_PORT:-7893}"

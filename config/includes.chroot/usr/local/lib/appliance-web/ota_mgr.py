@@ -58,6 +58,16 @@ _OTA_STATE = {
 }
 _LAST_SLOTS_CACHE = {}
 
+# Audit E-10: TTL snapshot for the idle /api/ota/status path (10s).
+_OTA_STATUS_TTL_SEC = 10.0
+_OTA_STATUS_CACHE = {"ts": 0.0, "data": {}}
+
+
+def invalidate_ota_status_cache():
+    """Drop the idle OTA status snapshot (call after any slot/grubenv mutation)."""
+    _OTA_STATUS_CACHE.clear()
+    _OTA_STATUS_CACHE.update({"ts": 0.0, "data": {}})
+
 
 def _run(cmd, timeout=60):
     return subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
@@ -85,6 +95,9 @@ def _sha256_file(path: Path) -> str:
 def _set_ota_state(**kwargs):
     _OTA_STATE.update(kwargs)
     _OTA_STATE["updated_ts"] = int(time.time())
+    # Audit E-10: ANY state transition (start/staged/error) must drop the TTL
+    # status snapshot so the 1.5 s UI poller sees it immediately.
+    invalidate_ota_status_cache()
     try:
         OTA_STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
         tmp = OTA_STATUS_FILE.with_suffix(".json.tmp")
@@ -309,9 +322,39 @@ def verify_slot_dir(slot_dir: Path, check_hashes: bool = True) -> dict:
 
 
 def get_ota_status(verify_standby_hashes: bool = False) -> dict:
+    progress = get_ota_progress()
+    # Audit E-10 (was P2-3): the OTA-write fast path must not fork blkid
+    # (find_boot_device) at all — serve straight from the cached snapshot.
+    if _OTA_LOCK.locked() or progress.get("running"):
+        cached = dict(_LAST_SLOTS_CACHE)
+        return {
+            "ok": True,
+            "ota_supported": cached.get("ota_supported", True),
+            "boot_device": cached.get("boot_device", ""),
+            "running_slot": get_running_slot() or "a",
+            "target_slot": cached.get("target_slot", ""),
+            "active_slot": cached.get("active_slot", "a"),
+            "try_slot": cached.get("try_slot", ""),
+            "boot_ok": cached.get("boot_ok", True),
+            "pending_confirm": cached.get("pending_confirm", False),
+            "pending_reboot": cached.get("pending_reboot", False),
+            "slots": cached.get("slots", {"a": {"valid": False, "error": "Updating..."}, "b": {"valid": False, "error": "Updating..."}}),
+            "progress": progress,
+            "layout_version": CURRENT_LAYOUT_VERSION,
+            "signature_enforced": OTA_PUBKEY_PATH.is_file(),
+            "message": progress.get("message") or "OTA upgrade in progress...",
+        }
+    # Audit E-10: 10s TTL snapshot for the idle path — the OTA tab polls at
+    # 1.5s, and without a cache every poll forked blkid + mounted FAT32 under
+    # the global appliance lock (churning a possibly U3-suspended USB stick).
+    now = time.monotonic()
+    if not verify_standby_hashes and _OTA_STATUS_CACHE.get("ts") and (now - _OTA_STATUS_CACHE["ts"]) < _OTA_STATUS_TTL_SEC:
+        cached = dict(_OTA_STATUS_CACHE["data"])
+        cached["progress"] = progress
+        return cached
     boot_dev = find_boot_device()
     running_slot = get_running_slot()
-    progress = get_ota_progress()
+
     if not boot_dev:
         return {
             "ok": True,
@@ -333,27 +376,6 @@ def get_ota_status(verify_standby_hashes: bool = False) -> dict:
     running = running_slot or "a"
     target = "b" if running == "a" else "a"
 
-    # Never block on appliance_lock / FAT32 mount while an OTA write is actively running
-    if _OTA_LOCK.locked() or progress.get("running"):
-        cached = dict(_LAST_SLOTS_CACHE)
-        return {
-            "ok": True,
-            "ota_supported": True,
-            "boot_device": boot_dev,
-            "running_slot": running,
-            "target_slot": target,
-            "active_slot": cached.get("active_slot", running),
-            "try_slot": cached.get("try_slot", ""),
-            "boot_ok": cached.get("boot_ok", True),
-            "pending_confirm": cached.get("pending_confirm", False),
-            "pending_reboot": cached.get("pending_reboot", False),
-            "slots": cached.get("slots", {"a": {"valid": False, "error": "Updating..."}, "b": {"valid": False, "error": "Updating..."}}),
-            "progress": progress,
-            "layout_version": CURRENT_LAYOUT_VERSION,
-            "signature_enforced": OTA_PUBKEY_PATH.is_file(),
-            "message": progress.get("message") or "OTA upgrade in progress...",
-        }
-
     grubenv = {}
     slots = {}
     with persistence_mgr.appliance_lock():
@@ -370,6 +392,9 @@ def get_ota_status(verify_standby_hashes: bool = False) -> dict:
     pending_reboot = bool(try_slot and try_slot != running and not boot_ok)
     pending_confirm = bool((try_slot == running and not boot_ok) or (active_cfg != running))
     _LAST_SLOTS_CACHE.update({
+        "ota_supported": True,
+        "boot_device": boot_dev,
+        "target_slot": target,
         "active_slot": active_cfg,
         "try_slot": try_slot,
         "boot_ok": boot_ok,
@@ -378,7 +403,7 @@ def get_ota_status(verify_standby_hashes: bool = False) -> dict:
         "slots": slots,
     })
 
-    return {
+    result = {
         "ok": True,
         "ota_supported": True,
         "boot_device": boot_dev,
@@ -394,6 +419,9 @@ def get_ota_status(verify_standby_hashes: bool = False) -> dict:
         "layout_version": CURRENT_LAYOUT_VERSION,
         "signature_enforced": OTA_PUBKEY_PATH.is_file(),
     }
+    if not verify_standby_hashes:
+        _OTA_STATUS_CACHE.update({"ts": time.monotonic(), "data": result})
+    return result
 
 
 # ==============================================================================
@@ -1054,15 +1082,24 @@ def confirm_current_slot() -> dict:
         return {"ok": True, "changed": False, "message": "No APPLIANCE boot partition (legacy ISO); skipped."}
     running = get_running_slot() or "a"
     with persistence_mgr.appliance_lock():
-        with mount_boot_partition("rw", device=boot_dev) as (mnt, dev):
+        # Audit E-01 (was P2-2): read grubenv READ-ONLY first. The steady-state
+        # "nothing to confirm" path must never touch fsck.vfat / rw-mount the
+        # boot partition — that contradicts the read-only wear-protection design
+        # and slowed every single boot.
+        with mount_boot_partition("ro", device=boot_dev) as (mnt, _dev):
             ge_path = mnt / "boot" / "grub" / "grubenv"
             ge = parse_grubenv(ge_path.read_bytes()) if ge_path.is_file() else {}
             if ge.get("active_slot") == running and ge.get("boot_ok") == "1" and not ge.get("try_slot"):
                 return {"ok": True, "changed": False, "active_slot": running, "message": f"Slot {running.upper()} already confirmed."}
+        # Only an actual promotion needs the read-write mount (+ fsck.vfat).
+        with mount_boot_partition("rw", device=boot_dev) as (mnt, dev):
+            ge_path = mnt / "boot" / "grub" / "grubenv"
+            ge = parse_grubenv(ge_path.read_bytes()) if ge_path.is_file() else {}
             ge["active_slot"] = running
             ge["try_slot"] = ""
             ge["boot_ok"] = "1"
             write_grubenv_atomic(ge_path, ge)
+    invalidate_ota_status_cache()
     return {
         "ok": True,
         "changed": True,
@@ -1094,6 +1131,7 @@ def switch_to_standby_slot(target_slot: str = "") -> dict:
             ge["boot_ok"] = "0"
             write_grubenv_atomic(ge_path, ge)
 
+    invalidate_ota_status_cache()
     return {
         "ok": True,
         "target_slot": target,

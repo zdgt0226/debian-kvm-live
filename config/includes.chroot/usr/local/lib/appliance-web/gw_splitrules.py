@@ -12,6 +12,7 @@ oversized file degrades to "no split rules" with a logged warning instead of
 breaking profile compilation.
 """
 
+import copy
 import ipaddress
 import json
 import os
@@ -437,19 +438,30 @@ def replace_all_rules(rules, profile) -> dict:
 # ---------------------------------------------------------------------------
 # Compile-time expansion
 # ---------------------------------------------------------------------------
-def expand_split_rules(profile) -> list:
-    """Return route.rules entries derived from split-rules.json (fail-open)."""
+def expand_split_rules_with_warnings(profile) -> tuple:
+    """Return (route_entries, dropped_warnings) derived from split-rules.json.
+
+    Audit E-05 (was P2-1/P2-6): rules skipped because their target vanished
+    (subscription churn / engine switch) are now reported instead of silently
+    dropped — compile_gateway_profile() folds the warnings into its result so
+    the UI can toast them and the engine-switch flow can pre-check impact.
+    Fail-open: a corrupt file degrades to (no entries, one warning).
+    """
+    entries = []
+    dropped = []
     try:
         cfg = load_split_rules()
         valid_tags = _node_tags(profile)
-        out = []
         for r in cfg["rules"]:
             if not isinstance(r, dict) or r.get("enabled") is False:
                 continue
+            rid = str(r.get("id") or "?")
+            rname = str(r.get("name") or rid)
             try:
                 norm = validate_rule(r, valid_tags | set(SPECIAL_TARGETS))
             except ValueError as exc:
-                log.warning("skipping invalid split rule '%s': %s", r.get("id"), exc)
+                log.warning("skipping invalid split rule '%s': %s", rid, exc)
+                dropped.append(f"Split rule '{rname}' skipped: {exc}")
                 continue
             match = norm["match"]
             if not any(match.values()):
@@ -462,11 +474,60 @@ def expand_split_rules(profile) -> list:
             for mk in ("domain_suffix", "domain", "domain_keyword", "ip_cidr"):
                 if match[mk]:
                     entry[mk] = match[mk]
-            out.append(entry)
-        return out
+            entries.append(entry)
     except Exception as exc:
         log.warning("split-rule expansion failed (%s); continuing without split rules", exc)
-        return []
+        dropped.append(f"Split-rule expansion failed ({exc}); compiled without split rules")
+    return entries, dropped
+
+
+def expand_split_rules(profile) -> list:
+    """Return route.rules entries derived from split-rules.json (fail-open)."""
+    return expand_split_rules_with_warnings(profile)[0]
+
+
+def preview_engine_switch(target_engine: str) -> dict:
+    """Audit E-05 (was P2-6): pre-flight what would break when switching engines.
+
+    Returns {"engine": target, "affected": [{id,name,target}], "count": N,
+             "warnings": [...]} — rules whose target exists on the CURRENT
+    engine but not on the target engine. Pure read-only; the caller (UI)
+    decides whether to require confirmation.
+    """
+    import gw_profile
+
+    target_engine = str(target_engine or "").strip()
+    result = {"engine": target_engine, "affected": [], "count": 0, "warnings": []}
+    try:
+        cfg = load_split_rules()
+        current_eng = gw_profile.resolve_active_engine("")
+        prof = gw_profile.load_gateway_profile(current_eng)
+        current_valid = _effective_targets(prof)["valid"] | set(SPECIAL_TARGETS)
+        # Normalized copy carrying the TARGET engine so _effective_targets sees
+        # the right protocol whitelist.
+        tgt_profile = copy.deepcopy(prof)
+        tgt_profile["engine"] = target_engine if target_engine in ("sing-box", "sing-box-ebpf", "mirage-rs") else current_eng
+        target_valid = _effective_targets(tgt_profile)["valid"] | set(SPECIAL_TARGETS)
+        for r in cfg["rules"]:
+            if not isinstance(r, dict) or r.get("enabled") is False:
+                continue
+            tgt = str(r.get("target") or "").strip()
+            if tgt in current_valid and tgt not in target_valid:
+                result["affected"].append({
+                    "id": str(r.get("id") or ""),
+                    "name": str(r.get("name") or r.get("id") or "?"),
+                    "target": tgt,
+                })
+        result["count"] = len(result["affected"])
+        names = ", ".join(a["name"] for a in result["affected"][:5])
+        if result["count"]:
+            more = f" (+{result['count'] - 5} more)" if result["count"] > 5 else ""
+            result["warnings"].append(
+                f"Switching to {target_engine}: {result['count']} split rule(s) will be disabled: {names}{more}")
+    except Exception as exc:
+        log.warning("split-rule switch preview failed (%s)", exc)
+        result["warnings"].append(f"Split-rule switch preview failed: {exc}")
+    return result
 
 
 # ---------------------------------------------------------------------------

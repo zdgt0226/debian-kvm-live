@@ -41,6 +41,7 @@ import appinfo
 import applog
 import persistence_mgr
 import pm_backup_stream
+import backup_crypto
 
 log = applog.get_logger(__name__)
 
@@ -261,10 +262,13 @@ def _default_config() -> dict:
         "rsync_ssh_port": 22,
         "rsync_ssh_key": "",
         "rsync_compress": True,
+        # Audit E-08 (was P2-5): optional openssl envelope encryption for pushes.
+        "encrypt": False,
+        "encryption_passphrase": "",
     }
 
 
-SECRET_FIELDS = ("webdav_password", "s3_secret_key", "http_password", "http_token", "http_header_value")
+SECRET_FIELDS = ("webdav_password", "s3_secret_key", "http_password", "http_token", "http_header_value", "encryption_passphrase")
 
 
 def load_remote_backup_config() -> dict:
@@ -411,6 +415,9 @@ def _normalize_and_merge_config(patch: dict, base_cfg: dict = None) -> dict:
 
 
 def _validate_provider_fields(cfg: dict) -> None:
+    # Audit E-08 (was P2-5): encryption requires a usable passphrase.
+    if cfg.get("encrypt") and len(str(cfg.get("encryption_passphrase") or "")) < 8:
+        raise ValueError("Backup encryption is enabled — a passphrase of at least 8 characters is required.")
     prov = cfg["provider"]
     if prov == "webdav":
         _validate_http_url(cfg.get("webdav_url", ""), "WebDAV URL")
@@ -963,6 +970,38 @@ def _prune_old_backups(cfg: dict) -> int:
     return pruned
 
 
+def generate_rsync_ssh_key() -> dict:
+    """Audit E-14 (was P3-8): one-click dedicated ed25519 keypair for rsync SSH.
+
+    Writes to the Tier-1-persisted /etc/appliance/rsync-ssh/ (0700/0600) so the
+    key survives reboots; the .pub content is returned for the user to append
+    to the remote host's authorized_keys. Refuses to clobber an existing key.
+    """
+    RSYNC_SSH_DIR.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(RSYNC_SSH_DIR, 0o700)
+    except OSError:
+        pass
+    priv = RSYNC_SSH_DIR / "id_ed25519"
+    if priv.exists():
+        raise ValueError(
+            f"SSH key already exists at {priv} — keep it, or remove it manually before generating a new one."
+        )
+    r = _run(
+        ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", f"appliance-rsync@{socket.gethostname() or 'appliance'}", "-f", str(priv)],
+        timeout=15,
+    )
+    if r.returncode != 0:
+        raise RuntimeError(f"ssh-keygen failed: {(r.stderr or r.stdout or '').strip()[:200] or 'unknown error'}")
+    try:
+        os.chmod(priv, 0o600)
+    except OSError:
+        pass
+    pub_path = RSYNC_SSH_DIR / "id_ed25519.pub"
+    pub = pub_path.read_text(encoding="utf-8").strip() if pub_path.is_file() else ""
+    return {"ok": True, "private_key_path": str(priv), "public_key": pub}
+
+
 def push_remote_backup(trigger: str = "manual") -> dict:
     """Build current Tier 1 state.tar.gz in RAM and upload it to the configured remote storage."""
     cfg = load_remote_backup_config()
@@ -978,6 +1017,15 @@ def push_remote_backup(trigger: str = "manual") -> dict:
             pass
         with persistence_mgr.config_lock():
             raw, sha_hex, files = persistence_mgr.build_tar_bytes("tier1")
+
+        # Audit E-08 (was P2-5): optional openssl envelope encryption before push.
+        # The .sha256 sidecar always hashes the FINAL (possibly encrypted) payload.
+        if cfg.get("encrypt"):
+            pw = str(cfg.get("encryption_passphrase") or "")
+            if not pw:
+                raise ValueError("Remote backup encryption is enabled but no passphrase is set.")
+            raw = backup_crypto.encrypt_bytes(raw, pw)
+            sha_hex = hashlib.sha256(raw).hexdigest()
 
         filename = _backup_filename(cfg)
         sha_body = f"{sha_hex}  {filename}\n".encode("utf-8")
@@ -1190,6 +1238,14 @@ def restore_remote_backup(filename: str = "") -> dict:
         st, _, raw = _http_request("GET", url, headers=_custom_http_headers(cfg), tls_verify=verify, timeout=60, max_resp_bytes=persistence_mgr.MAX_STATE_UPLOAD_BYTES)
         if not (200 <= st < 300):
             raise RuntimeError(f"HTTP GET failed (HTTP {st}).")
+
+    # Audit E-08: auto-detect the openssl envelope and decrypt with the
+    # configured passphrase before validating/staging.
+    if backup_crypto.is_encrypted(raw):
+        pw = str(cfg.get("encryption_passphrase") or "")
+        if not pw:
+            raise ValueError("Remote backup is encrypted (openssl AES-256) but no encryption_passphrase is configured.")
+        raw = backup_crypto.decrypt_bytes(raw, pw)
 
     imp = pm_backup_stream.import_state_bytes(raw)
     imp["source"] = target_name or url

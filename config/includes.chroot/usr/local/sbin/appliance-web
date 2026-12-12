@@ -76,10 +76,14 @@ from web_system import (
     NOAUTOLOGIN_CONF, invalidate_status_cache, get_system_status, apply_hostname,
     write_sshd_policy, update_console_issue, _start_boot_issue_refresher,
 )
+import web_system
 
 STATIC_DIR = Path("/usr/local/share/appliance-web")
 XTERM_DIR = Path("/usr/share/javascript/xterm")
 RUN_VM_DIR = Path("/run/vm")
+# Audit E-12 (was P3-5): set from --tls-cert-dir in main() so first-boot can
+# rotate the self-signed cert after a hostname change.
+TLS_CERT_DIR = Path("/etc/appliance/tls")
 DISCOVER_MAGIC = b"DEBIAN-KVM-DISCOVER"
 MAX_STATE_UPLOAD_BYTES = 16 * 1024 * 1024  # 16 MiB cap for Tier 1 state.tar.gz in RAM
 MAX_BACKUP_BUNDLE_UPLOAD_BYTES = persistence_mgr.MAX_BACKUP_BUNDLE_UPLOAD_BYTES
@@ -89,6 +93,48 @@ HEADER_READ_TIMEOUT = REQUEST_SOCKET_TIMEOUT
 WS_CONN_SEM = threading.BoundedSemaphore(8)
 _PREINIT_REBOOT_ARMED = False
 http.client._MAXHEADERS = 100
+
+# Audit E-08 (was P2-5): one-time, short-lived tokens bridging the passphrase
+# from an authenticated POST to the browser-navigation GET download (an <a>
+# download cannot set custom headers). Tokens hold NO secret — only a random
+# id that maps in-memory to the passphrase for <= 2 minutes, single use.
+_EXPORT_TOKENS = {}
+_EXPORT_TOKEN_TTL_SEC = 120.0
+
+def _issue_export_token(passphrase: str) -> str:
+    import secrets
+    now = time.monotonic()
+    with AUTH_LOCK:
+        for k in [k for k, (_p, exp) in _EXPORT_TOKENS.items() if exp <= now]:
+            _EXPORT_TOKENS.pop(k, None)
+        tok = secrets.token_urlsafe(24)
+        _EXPORT_TOKENS[tok] = (passphrase, now + _EXPORT_TOKEN_TTL_SEC)
+    return tok
+
+def _consume_export_token(token: str) -> str:
+    now = time.monotonic()
+    with AUTH_LOCK:
+        ent = _EXPORT_TOKENS.pop(token, None)
+    if not ent:
+        return ""
+    pw, exp = ent
+    return pw if exp > now else ""
+
+def _tls_cert_matches_hostname(crt_path: Path, hostname: str) -> bool:
+    """Audit E-12 (was P3-5): True when the existing self-signed cert's SAN
+    already covers <hostname>.local (fail-closed on parse errors → rotate)."""
+    try:
+        r = subprocess.run(
+            ["openssl", "x509", "-in", str(crt_path), "-noout", "-text"],
+            capture_output=True, text=True, timeout=10,
+        )
+        if r.returncode != 0:
+            return False
+        return f"DNS:{hostname}.local" in r.stdout
+    except Exception:
+        return False
+
+
 def _arm_preinit_reboot():
     global _PREINIT_REBOOT_ARMED
     with AUTH_LOCK:
@@ -134,12 +180,16 @@ def find_xterm_asset(filename: str):
         if p.is_file():
             return p
     return None
-def ensure_self_signed_tls_cert(cert_dir: Path, hostname: str = ""):
-    """Create (if missing) a self-signed EC P-256 server.crt/server.key pair via openssl."""
+def ensure_self_signed_tls_cert(cert_dir: Path, hostname: str = "", force: bool = False):
+    """Create (if missing) a self-signed EC P-256 server.crt/server.key pair via openssl.
+
+    Audit E-12 (was P3-5): force=True regenerates even when a pair exists —
+    used after a hostname change so CN/SAN cover the new name.
+    """
     cert_dir = Path(cert_dir)
     crt = cert_dir / "server.crt"
     key = cert_dir / "server.key"
-    if crt.is_file() and key.is_file():
+    if crt.is_file() and key.is_file() and not force:
         return crt, key
     host = re.sub(r"[^A-Za-z0-9.-]", "", hostname or socket.gethostname()) or "localhost"
     cert_dir.mkdir(parents=True, exist_ok=True)
@@ -594,7 +644,11 @@ def make_handler(web_port):
             except OSError:
                 pass
             try:
-                res = pm_backup_stream.import_backup_stream(self.rfile, length)
+                # Audit E-08 (was P2-5): optional openssl-encrypted backup upload.
+                res = pm_backup_stream.import_backup_stream(
+                    self.rfile, length,
+                    passphrase=str(self.headers.get("X-Backup-Passphrase", "") or ""),
+                )
                 if was_preinit:
                     _arm_preinit_reboot()
                 self._send_json(200, res)
@@ -1011,6 +1065,18 @@ def make_handler(web_port):
                     self._send_json(500, {"error": str(exc)})
                 return
 
+            # Audit E-05 (was P2-6): read-only pre-flight for engine switches —
+            # lists split rules that would be disabled on the target engine.
+            if path == "/api/proxy/split-rules/switch-preview":
+                if not self._require_auth():
+                    return
+                eng = (qs.get("engine") or [""])[0].strip()
+                try:
+                    self._send_json(200, gw_splitrules.preview_engine_switch(eng))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
             if path == "/api/proxy/telemetry":
                 if not self._require_auth():
                     return
@@ -1044,12 +1110,31 @@ def make_handler(web_port):
                 if not self._require_auth():
                     return
                 include_images = (qs.get("include_images") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                # Audit E-08 (was P2-5): optional openssl envelope encryption of
+                # the export. Passphrase arrives via header (API clients) or a
+                # one-time token from POST /api/backup/export-token (browser
+                # <a> download). Never in the persistent query string.
+                exp_passphrase = str(self.headers.get("X-Backup-Passphrase", "") or "")
+                _tok = (qs.get("token") or [""])[0].strip()
+                if _tok:
+                    exp_passphrase = _consume_export_token(_tok)
+                    if not exp_passphrase:
+                        # A requested-but-invalid/expired token must NOT silently
+                        # degrade to a plaintext export (user thinks it is safe).
+                        self._send_json(410, {"error": "Export token expired or invalid. Retry the export."})
+                        return
                 headers_sent = False
                 try:
                     persistence_mgr.sync_credentials_shadow()
                     stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
                     if not include_images:
                         raw, _sha, _cnt = persistence_mgr.build_tar_bytes("tier1")
+                        if exp_passphrase:
+                            import io as _io
+                            import backup_crypto as _bc
+                            buf = _io.BytesIO()
+                            _bc.encrypt_stream_headed(_io.BytesIO(raw), buf, exp_passphrase)
+                            raw = buf.getvalue()
                         fname = f"{socket.gethostname()}-state-{stamp}.tar.gz"
                         self._send_bytes_download(raw, fname, mime="application/gzip")
                     else:
@@ -1066,7 +1151,7 @@ def make_handler(web_port):
                         self.send_header("Connection", "close")
                         headers_sent = True
                         self.end_headers()
-                        pm_backup_stream.stream_backup_export(self.wfile, include_images=True)
+                        pm_backup_stream.stream_backup_export(self.wfile, include_images=True, passphrase=exp_passphrase)
                         self.wfile.flush()
                 except Exception as exc:
                     if headers_sent:
@@ -1315,6 +1400,17 @@ def make_handler(web_port):
                 )
                 return
 
+            # Audit E-11 (was P3-2): authenticate BEFORE parsing the (up to
+            # 1 MiB) JSON body for every non-whitelisted POST — unauthenticated
+            # clients must not be able to force body buffering/parsing.
+            # Whitelist: first-boot setup, login, and the pre-init reboot path
+            # (both do their own _require_preinit_or_auth() / backoff checks).
+            if path not in ("/api/first-boot", "/api/auth/login") and not (
+                path == "/api/system/reboot" and (not INIT_MARKER.exists()) and _preinit_reboot_armed()
+            ):
+                if not self._require_auth():
+                    return
+
             try:
                 data = self._read_json()
             except OverflowError as exc:
@@ -1348,6 +1444,15 @@ def make_handler(web_port):
                         return
                 try:
                     apply_hostname(hostname)
+                    # Audit E-12 (was P3-5): rotate the self-signed TLS cert so
+                    # CN/SAN cover the new hostname. Takes effect with the
+                    # reboot that follows initialization (or next web start).
+                    try:
+                        _crt = TLS_CERT_DIR / "server.crt"
+                        if _crt.is_file() and not _tls_cert_matches_hostname(_crt, hostname):
+                            ensure_self_signed_tls_cert(TLS_CERT_DIR, hostname, force=True)
+                    except Exception as _texc:
+                        print(f"[appliance-web] TLS cert rotation skipped: {_texc}", file=sys.stderr, flush=True)
                     chp = run_cmd(["chpasswd"], input_text=f"root:{root_pw}\n")
                     if chp.returncode != 0:
                         raise RuntimeError(chp.stderr.strip() or "chpasswd failed")
@@ -1428,10 +1533,18 @@ def make_handler(web_port):
                         cnt += 1
                         wait_s = LOGIN_BACKOFF_STEPS[min(cnt - 5, len(LOGIN_BACKOFF_STEPS) - 1)] if cnt >= 5 else 0.0
                         if client_ip not in FAILED_ATTEMPTS and len(FAILED_ATTEMPTS) >= MAX_FAILED_ATTEMPT_IPS:
+                            # Audit E-11 (was P3-1): first drop expired ban
+                            # windows; if still full, evict the NON-banned
+                            # entry with the lowest (until, cnt) — never drop
+                            # an active ban or a high-frequency attacker.
                             for k in [k for k, (_c, u) in FAILED_ATTEMPTS.items() if u <= now]:
                                 FAILED_ATTEMPTS.pop(k, None)
                             while len(FAILED_ATTEMPTS) >= MAX_FAILED_ATTEMPT_IPS:
-                                FAILED_ATTEMPTS.pop(min(FAILED_ATTEMPTS, key=lambda k: FAILED_ATTEMPTS[k][1]), None)
+                                victim = min(
+                                    FAILED_ATTEMPTS,
+                                    key=lambda k: (1 if FAILED_ATTEMPTS[k][1] > now else 0, FAILED_ATTEMPTS[k][1], FAILED_ATTEMPTS[k][0]),
+                                )
+                                FAILED_ATTEMPTS.pop(victim, None)
                         FAILED_ATTEMPTS[client_ip] = (cnt, now + wait_s)
                     time.sleep(0.5)
                     self._send_json(401, {"error": "Invalid root password."})
@@ -2111,6 +2224,24 @@ def make_handler(web_port):
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            # Audit E-08 (was P2-5): mint a one-time token carrying the export
+            # passphrase (header or JSON body) for the subsequent GET download.
+            if path == "/api/backup/export-token":
+                pw = str(self.headers.get("X-Backup-Passphrase", "") or data.get("passphrase") or "")
+                if not pw or len(pw) < 8:
+                    self._send_json(400, {"error": "Passphrase must be at least 8 characters."})
+                    return
+                self._send_json(200, {"ok": True, "token": _issue_export_token(pw)})
+                return
+
+            # Audit E-14 (was P3-8): one-click ed25519 keypair for rsync SSH auth.
+            if path == "/api/backup/remote/genkey":
+                try:
+                    self._send_json(200, remote_backup_mgr.generate_rsync_ssh_key())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
             if path == "/api/backup/remote/restore":
                 try:
                     self._send_json(200, remote_backup_mgr.restore_remote_backup(str(data.get("filename", "")).strip()))
@@ -2258,6 +2389,10 @@ def run_discovery_responder(udp_port=18899, web_port=8080, stop_event=None):
                     "initialized": INIT_MARKER.exists(),
                     "web_port": web_port,
                     "web_url": f"http://{ips[0]}:{web_port}" if ips else f"http://10.254.1.2:{web_port}",
+                    # Audit E-07 (was P2-4): advertise the HTTPS entry point so
+                    # discover tooling can print it instead of hiding 8443.
+                    "tls_port": web_system.TLS_PORT,
+                    "https_url": (f"https://{ips[0]}:{web_system.TLS_PORT}" if ips else "") if web_system.TLS_PORT > 0 else "",
                     "ssh_port": 22,
                 }
                 cached_payload = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -2280,6 +2415,12 @@ def main():
     args = parser.parse_args()
 
     stop_event = threading.Event()
+    # Audit E-07 (was P2-4): publish the TLS port to web_system BEFORE anything
+    # reads it (status JSON /run/issue.d / UDP discovery all expose it).
+    web_system.TLS_PORT = args.tls_port
+    # Audit E-12 (was P3-5): expose the cert dir to the first-boot handler.
+    global TLS_CERT_DIR
+    TLS_CERT_DIR = Path(args.tls_cert_dir)
     httpd = None
     tls_httpd_ref = []
 

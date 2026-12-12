@@ -176,8 +176,10 @@ def handle_pty_websocket(handler, mode: str, vm_name: str = "", session_token: s
 
     sock = handler.connection
     handler.close_connection = True
-    sock.sendall(handshake)
 
+    # Audit E-11 (was P2-5): spawn the shell FIRST — if the sandbox/unit setup
+    # fails we can still answer with a real HTTP error instead of a 101 that
+    # claims a WebSocket session exists while no process backs it.
     master_fd, slave_fd = pty.openpty()
     set_pty_size(master_fd, 100, 30)
 
@@ -201,18 +203,35 @@ def handle_pty_websocket(handler, mode: str, vm_name: str = "", session_token: s
 
     proc = None
     try:
-        proc = subprocess.Popen(
-            spawn_cmd,
-            stdin=slave_fd,
-            stdout=slave_fd,
-            stderr=slave_fd,
-            env=env,
-            cwd="/root" if os.path.isdir("/root") else "/",
-            close_fds=True,
-            start_new_session=plain,
-        )
-        os.close(slave_fd)
-        slave_fd = -1
+        try:
+            proc = subprocess.Popen(
+                spawn_cmd,
+                stdin=slave_fd,
+                stdout=slave_fd,
+                stderr=slave_fd,
+                env=env,
+                cwd="/root" if os.path.isdir("/root") else "/",
+                close_fds=True,
+                start_new_session=plain,
+            )
+            os.close(slave_fd)
+            slave_fd = -1
+        except Exception as exc:
+            # Audit E-11 (was P2-5): spawn failed BEFORE any 101 was sent —
+            # answer with a real HTTP error instead of a phantom WebSocket.
+            try:
+                body = f"terminal spawn failed: {exc}".encode("utf-8")
+                handler.send_response(500)
+                handler.send_header("Content-Type", "text/plain; charset=utf-8")
+                handler.send_header("Content-Length", str(len(body)))
+                handler.end_headers()
+                handler.wfile.write(body)
+            except OSError:
+                pass
+            return
+
+        # Only now (spawn succeeded) upgrade the protocol.
+        sock.sendall(handshake)
 
         os.set_blocking(master_fd, False)
         sock.setblocking(False)

@@ -12,6 +12,20 @@ if ! systemctl is-active --quiet appliance-web.service; then
     exit 1
 fi
 
+# Audit E-13 (was P3-7): also verify the Python web process actually RESPONDS —
+# is-active alone passes even on a wedged process. Optional services
+# (sing-box/mirage-rs/libvirtd) are deliberately NOT a confirmation condition.
+for _probe in 1 2 3 4 5; do
+    if curl -fsS -o /dev/null --max-time 5 http://127.0.0.1:8080/api/auth/state 2>/dev/null; then
+        break
+    fi
+    if [ "${_probe}" = "5" ]; then
+        echo "[appliance-ota-confirm] appliance-web did not answer /api/auth/state; leaving Try-Once unconfirmed." >&2
+        exit 1
+    fi
+    sleep 3
+done
+
 PYTHONPATH=/usr/local/lib/appliance-web python3 - <<'PYEOF'
 import ota_mgr
 res = ota_mgr.confirm_current_slot()

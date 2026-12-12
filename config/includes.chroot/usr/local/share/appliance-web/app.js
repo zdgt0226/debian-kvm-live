@@ -100,9 +100,21 @@
     const el = $("topProtoBadge");
     if (!el) return;
     const isHttps = window.location && window.location.protocol === "https:";
-    el.textContent = isHttps ? "HTTPS" : "HTTP";
-    el.className = isHttps ? "badge ok mono" : "bento-pill mono";
-    el.title = isHttps ? t("proto_https_title") : t("proto_http_title");
+    // Audit E-07 (was P2-4): when the server also listens on a TLS port, make
+    // it visible/clickable instead of hiding 8443 from HTTP visitors.
+    const srvHttps = appStatus && Number(appStatus.tls_port) > 0;
+    const httpsUrl = (appStatus && appStatus.https_url) || "";
+    el.textContent = isHttps ? "HTTPS" : (srvHttps ? "HTTP + HTTPS" : "HTTP");
+    el.className = isHttps ? "badge ok mono" : (srvHttps ? "badge warn mono clickable" : "bento-pill mono");
+    if (srvHttps && httpsUrl && !isHttps) {
+      el.title = t("proto_https_available").replace("{url}", httpsUrl);
+      el.onclick = () => { window.open(httpsUrl, "_blank", "noopener"); };
+      el.style.cursor = "pointer";
+    } else {
+      el.title = isHttps ? t("proto_https_title") : t("proto_http_title");
+      el.onclick = null;
+      el.style.cursor = "";
+    }
   }
 
   const ICON_SUN = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
@@ -7752,6 +7764,37 @@
     if (addBtn) addBtn.addEventListener("click", () => submitSplitRule());
     const cancelBtn = $("btnSplitCancelEdit");
     if (cancelBtn) cancelBtn.addEventListener("click", () => cancelSplitEdit());
+    // Audit E-06 (was P2-7): switching the match TYPE must stay in sync with
+    // the values textarea — domain-family switches keep the text (most common
+    // action: suffix -> exact domain), while a cross-family switch (domains
+    // <-> ip_cidr) clears it with a placeholder hint instead of letting stale
+    // domains fail as "invalid CIDR" on submit.
+    const typeSel = $("splitNewType");
+    if (typeSel) {
+      let lastType = "";
+      const DOMAIN_TYPES = ["domain_suffix", "domain", "domain_keyword"];
+      const applyPlaceholder = (typ) => {
+        const v = $("splitNewValues");
+        if (v) v.placeholder = t(typ === "ip_cidr" ? "split_values_placeholder_cidr" : "split_values_placeholder_domain");
+      };
+      typeSel.addEventListener("change", () => {
+        const newType = typeSel.value;
+        const prevType = lastType || splitEditingOrigType;
+        lastType = newType;
+        const vals = $("splitNewValues");
+        if (!vals) return;
+        // While editing a multi-type rule, show the target type's existing values
+        const mm = (splitEditingRule && splitEditingRule.id === splitEditingId && splitEditingRule.match) || {};
+        if (newType !== splitEditingOrigType && Array.isArray(mm[newType]) && mm[newType].length) {
+          vals.value = mm[newType].join("\n");
+          applyPlaceholder(newType);
+          return;
+        }
+        const crossFamily = DOMAIN_TYPES.includes(prevType) !== DOMAIN_TYPES.includes(newType);
+        if (crossFamily) vals.value = "";
+        applyPlaceholder(newType);
+      });
+    }
   });
 
   async function loadGateway(preserveDraft, explicitEngine) {
@@ -7801,7 +7844,23 @@
     } catch (e) { showAlert("gwProxyMsg", "err", e.message); }
   }
 
-  $("gwEngineSel").addEventListener("change", () => {
+  // Audit E-05 (was P2-6): confirm with the user when an engine switch would
+  // silently disable split rules (fail-open: preview errors never block).
+  async function checkSplitImpactBeforeSwitch(nextEng) {
+    try {
+      const prev = await api("/api/proxy/split-rules/switch-preview?engine=" + encodeURIComponent(nextEng));
+      if (prev && Number(prev.count) > 0) {
+        return await confirmAction({
+          title: t("split_switch_warn_title"),
+          message: (prev.warnings || []).join("\n"),
+          danger: true,
+        });
+      }
+    } catch (e) { /* fail-open */ }
+    return true;
+  }
+
+  $("gwEngineSel").addEventListener("change", async () => {
     const nextEng = $("gwEngineSel").value;
     const nextBucket = nextEng === "mirage-rs" ? "mirage-rs" : "sing-box";
     // Save current engine's draft into its own bucket BEFORE switching workspace
@@ -7812,6 +7871,13 @@
       syncActiveProfileCache();
     }
     if (nextBucket !== gwActiveBucket) {
+      // Ask BEFORE mutating any state so a cancel can cleanly revert the select.
+      const prevEng = gwActiveBucket === "mirage-rs" ? "mirage-rs" : "sing-box";
+      const goOn = await checkSplitImpactBeforeSwitch(nextEng);
+      if (!goOn) {
+        $("gwEngineSel").value = prevEng;
+        return;
+      }
       gwNodeSelectedSet.clear();
       gwTelemetry = { running: gwTelemetry.running, active_engine: gwTelemetry.active_engine, selected_now: "", urltest_now: "", group_now: {}, group_best: {}, active_conns: 0, total_upload: 0, total_download: 0, nft_tproxy: { packets: 0, bytes: 0 }, nodes: {} };
     } else if (gwProfile && gwProfile.engine !== nextEng) {
@@ -9444,8 +9510,42 @@
     });
   }
 
-  function triggerBackupDownload(includeImages) {
-    const url = includeImages ? "/api/backup/export?include_images=1" : "/api/backup/export?include_images=0";
+  // Audit E-08 (was P2-5): when the encryption checkbox is set, mint a
+  // one-time export token (passphrase sent via header, never in the URL) and
+  // append it to the download URL so the <a> navigation can consume it.
+  async function getExportTokenIfNeeded() {
+    const chk = $("exportEncryptChk");
+    if (!chk || !chk.checked) return "";
+    const pw = await promptAction({
+      title: { zh: "加密备份导出", en: "Encrypted backup export" },
+      message: { zh: "将使用 openssl AES-256（PBKDF2）加密导出包。请设置口令并妥善保存——忘记口令将无法恢复备份。", en: "The export will be encrypted with openssl AES-256 (PBKDF2). Set a passphrase and keep it safe — a lost passphrase means an unrecoverable backup." },
+      label: { zh: "加密口令（至少 8 位）", en: "Passphrase (min 8 chars)" },
+      placeholder: "••••••••",
+    });
+    if (!pw || pw.length < 8) {
+      showAlert("backupMsg", "err", L("已取消导出或口令不足 8 位。", "Export cancelled or passphrase shorter than 8 characters."));
+      return null;
+    }
+    try {
+      const r = await api("/api/backup/export-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Backup-Passphrase": pw },
+        body: JSON.stringify({}),
+      });
+      return (r && r.token) || null;
+    } catch (e) {
+      showAlert("backupMsg", "err", e.message);
+      return null;
+    }
+  }
+
+  async function triggerBackupDownload(includeImages, encrypt) {
+    let url = includeImages ? "/api/backup/export?include_images=1" : "/api/backup/export?include_images=0";
+    if (encrypt) {
+      const tok = await getExportTokenIfNeeded();
+      if (tok === null) return;
+      if (tok) url += "&token=" + encodeURIComponent(tok);
+    }
     if (includeImages) {
       showToast("ok", L("正在流式打包配置文件与虚拟机镜像，请等待浏览器开始下载…", "Streaming configuration + VM disk images; download will start shortly..."), 5000);
     }
@@ -9462,8 +9562,10 @@
       try {
         const info = await api("/api/backup/export-info");
         const imgs = (info && info.images) || [];
+        const encOn = !!($("exportEncryptChk") && $("exportEncryptChk").checked);
         if (!imgs.length) {
-          triggerBackupDownload(false);
+          window._closeAllModals();
+          await triggerBackupDownload(false, encOn);
           return;
         }
         const totalStr = fmtSize(info.total_size || 0);
@@ -9474,34 +9576,54 @@
         }
         openModal("modalExportBackup");
       } catch (_) {
-        triggerBackupDownload(false);
+        await triggerBackupDownload(false, false);
       } finally {
         btn.disabled = false;
       }
     });
   }
   if ($("btnExportCfgOnly")) {
-    $("btnExportCfgOnly").addEventListener("click", () => {
+    $("btnExportCfgOnly").addEventListener("click", async () => {
+      const encOn = !!($("exportEncryptChk") && $("exportEncryptChk").checked);
       window._closeAllModals();
-      triggerBackupDownload(false);
+      await triggerBackupDownload(false, encOn);
     });
   }
   if ($("btnExportWithImgs")) {
-    $("btnExportWithImgs").addEventListener("click", () => {
+    $("btnExportWithImgs").addEventListener("click", async () => {
+      const encOn = !!($("exportEncryptChk") && $("exportEncryptChk").checked);
       window._closeAllModals();
-      triggerBackupDownload(true);
+      await triggerBackupDownload(true, encOn);
     });
   }
 
-  function uploadRestoreArchive(fileInputId, msgId, progWrapId, progBarId, progTextId) {
+  // Audit E-08 (was P2-5): make uploadRestoreArchive async so an encrypted
+  // backup (APPLNC1 envelope) can prompt for its passphrase before sending.
+  async function uploadRestoreArchive(fileInputId, msgId, progWrapId, progBarId, progTextId) {
     hideAlert(msgId);
     const inp = $(fileInputId);
     if (!inp.files || !inp.files.length) return showAlert(msgId, "err", L("请先选择备份归档文件（.tar.gz）。", "Select a backup archive (.tar.gz) first."));
     const isPreInit = !appStatus || !appStatus.initialized;
     const file = inp.files[0];
+    // Detect the openssl envelope magic ("APPLNC1\n") in the first 8 bytes.
+    let uploadPassphrase = "";
+    try {
+      const headBuf = new Uint8Array(await file.slice(0, 8).arrayBuffer());
+      const magic = [0x41, 0x50, 0x50, 0x4c, 0x4e, 0x43, 0x31, 0x0a]; // APPLNC1\n
+      if (magic.every((b, i) => headBuf[i] === b)) {
+        uploadPassphrase = (await promptAction({
+          title: { zh: "备份已加密", en: "Backup is encrypted" },
+          message: { zh: "该备份使用 openssl AES-256 加密，请输入解密口令。", en: "This backup is encrypted with openssl AES-256. Enter the decryption passphrase." },
+          label: { zh: "解密口令", en: "Passphrase" },
+          placeholder: "••••••••",
+        })) || "";
+        if (!uploadPassphrase) return;
+      }
+    } catch (_) { /* unreadable head → treat as plaintext */ }
     if (progWrapId && $(progWrapId)) { $(progWrapId).classList.remove("hidden"); $(progBarId).style.width = "0%"; }
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", "/api/backup/restore", true);
+    if (uploadPassphrase) xhr.setRequestHeader("X-Backup-Passphrase", uploadPassphrase);
     xhr.upload.onprogress = (e) => {
       if (progWrapId && $(progWrapId) && e.lengthComputable) {
         const pct = Math.round((e.loaded / e.total) * 100);
@@ -9618,6 +9740,9 @@
       rsync_ssh_port: Number(($("rbRsyncSshPort") && $("rbRsyncSshPort").value) || 22),
       rsync_ssh_key: ($("rbRsyncSshKey") && $("rbRsyncSshKey").value || "").trim(),
       rsync_compress: !!($("rbRsyncCompress") && $("rbRsyncCompress").checked),
+      // Audit E-08 (was P2-5): optional openssl envelope encryption
+      encrypt: !!($("rbEncrypt") && $("rbEncrypt").checked),
+      encryption_passphrase: ($("rbEncryptPass") && $("rbEncryptPass").value) || "",
     };
   }
 
@@ -9659,6 +9784,15 @@
       if ($("rbRsyncSshPort")) $("rbRsyncSshPort").value = String(cfg.rsync_ssh_port ?? 22);
       if ($("rbRsyncSshKey")) $("rbRsyncSshKey").value = cfg.rsync_ssh_key || "";
       if ($("rbRsyncCompress")) $("rbRsyncCompress").checked = cfg.rsync_compress !== false;
+      if ($("rbEncrypt")) {
+        $("rbEncrypt").checked = !!cfg.encrypt;
+        const ep = $("rbEncryptPass");
+        if (ep) {
+          ep.style.display = cfg.encrypt ? "" : "none";
+          ep.value = "";
+          ep.placeholder = hs.encryption_passphrase ? keptPh : "";
+        }
+      }
       syncRemoteBackupPanes();
     }
 
@@ -9686,6 +9820,36 @@
   ["rbProvider", "rbHttpMethod", "rbHttpBodyMode", "rbHttpAuth", "rbNameMode"].forEach((id) => {
     if ($(id)) $(id).addEventListener("change", syncRemoteBackupPanes);
   });
+
+  // Audit E-08: show/hide the passphrase field with the encryption checkbox.
+  if ($("rbEncrypt")) {
+    $("rbEncrypt").addEventListener("change", () => {
+      const ep = $("rbEncryptPass");
+      if (ep) ep.style.display = $("rbEncrypt").checked ? "" : "none";
+    });
+  }
+
+  // Audit E-14 (was P3-8): one-click dedicated ed25519 keypair for rsync SSH.
+  if ($("btnRbGenKey")) {
+    $("btnRbGenKey").addEventListener("click", async () => {
+      hideAlert("rbMsg");
+      const btn = $("btnRbGenKey"); btn.disabled = true;
+      try {
+        const r = await api("/api/backup/remote/genkey", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+        if ($("rbRsyncSshKey")) $("rbRsyncSshKey").value = r.private_key_path || "/etc/appliance/rsync-ssh/id_ed25519";
+        const pubEl = $("rbGenKeyPub");
+        if (pubEl && r.public_key) {
+          pubEl.textContent = r.public_key;
+          pubEl.classList.remove("hidden");
+        }
+        showAlert("rbMsg", "ok", L(
+          `密钥已生成。请把下面的公钥追加到远端主机的 ~/.ssh/authorized_keys：\n${r.public_key}`,
+          `Key generated. Append this public key to the remote host's ~/.ssh/authorized_keys:\n${r.public_key}`,
+        ));
+      } catch (e) { showAlert("rbMsg", "err", e.message); }
+      finally { btn.disabled = false; }
+    });
+  }
 
   if ($("btnRbSave")) {
     $("btnRbSave").addEventListener("click", async () => {

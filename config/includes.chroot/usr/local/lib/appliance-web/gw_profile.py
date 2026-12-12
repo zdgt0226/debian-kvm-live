@@ -80,7 +80,10 @@ def compile_gateway_profile(profile: dict, engine: str = "") -> dict:
     # so ad-blocking/AI presets are not preempted AND hand-written specific rules
     # keep priority over broad split rules.
     try:
-        extra = gw_splitrules.expand_split_rules(norm)
+        # Audit E-05 (was P2-1): surface silently-dropped split rules as
+        # compile warnings instead of swallowing them in a log line.
+        extra, split_warnings = gw_splitrules.expand_split_rules_with_warnings(norm)
+        warnings_pre = list(split_warnings)
         if extra:
             rules = norm.setdefault("route", {}).setdefault("rules", [])
             front, specific, catchall = [], [], []
@@ -108,6 +111,7 @@ def compile_gateway_profile(profile: dict, engine: str = "") -> dict:
             norm["route"]["rules"] = front + splits_block + specific + splits_route + catchall
     except Exception as exc:
         log.warning("split-rule merge failed (%s); compiling without split rules", exc)
+        warnings_pre = [f"Split-rule merge failed ({exc}); compiled without split rules"]
     ss_share = gw_ssshare.load_ss_share_config()
     if eng in ("sing-box", "sing-box-ebpf"):
         ver = gw_binaries.get_binary_info("sing-box").get("version", "")
@@ -119,7 +123,7 @@ def compile_gateway_profile(profile: dict, engine: str = "") -> dict:
         "engine": eng,
         "compiled": compiled,
         "content": json.dumps(compiled, indent=2, ensure_ascii=False) + "\n",
-        "warnings": warnings,
+        "warnings": warnings_pre + warnings,
     }
 
 def resolve_active_engine(requested: str = "") -> str:

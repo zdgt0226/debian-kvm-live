@@ -1,6 +1,6 @@
-# Debian KVM Live Appliance (v4.7.6)
+# Debian KVM Live Appliance (v4.7.7)
 
-全内存驻留的 Debian 13 (Trixie) KVM 虚拟化宿主机 + 透明网关旁路由固件。基于 `live-build` 构建只读 SquashFS，采用三层清单持久化、A/B 双槽在线升级与可热切换的透明代理引擎，全部功能整合为单一固件镜像（`debian-kvm-v4.7.6-amd64.img.gz`，约 270 MB）。
+全内存驻留的 Debian 13 (Trixie) KVM 虚拟化宿主机 + 透明网关旁路由固件。基于 `live-build` 构建只读 SquashFS，采用三层清单持久化、A/B 双槽在线升级与可热切换的透明代理引擎，全部功能整合为单一固件镜像（`debian-kvm-v4.7.7-amd64.img.gz`，约 270 MB）。
 
 ---
 
@@ -70,13 +70,13 @@ flowchart TB
 
 ```bash
 # 校验固件完整性
-sha256sum -c debian-kvm-v4.7.6-amd64.img.gz.sha256
+sha256sum -c debian-kvm-v4.7.7-amd64.img.gz.sha256
 
 # 只读探测，确认目标设备号（如 /dev/sdX 或 /dev/nvme0n1）
 lsblk -d -o NAME,MODEL,SIZE,TRAN,RM,RO
 
 # 确认无误后刷写（将 /dev/sdX 替换为实际目标整盘设备号）：
-# sudo gzip -dc debian-kvm-v4.7.6-amd64.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
+# sudo gzip -dc debian-kvm-v4.7.7-amd64.img.gz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
 ```
 
 刷写后从该介质启动（BIOS 需关闭 Secure Boot）。引导菜单 3 秒自动进入系统；首次启动自动将 persistence 分区无损扩满整盘。

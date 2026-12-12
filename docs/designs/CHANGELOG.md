@@ -10,6 +10,41 @@
 
 ---
 
+## 2026-12-12 (阶段 4：v4.7.7 升版重建与全门禁放行)
+
+### 发布：v4.7.7 固件构建 + 完整发布门禁全绿
+- **原因**：E-01~E-14 修复完成后按既定流程升版重建，产出可发布的统一固件包。
+- **变更**：
+  - 版本号升版 `v4.7.6` → `v4.7.7`（单一数据源 `config/includes.chroot/etc/appliance/version`；README/AGENTS/设计文档同步）；
+  - `lb clean --purge && lb build` 全新构建（TUNA 源，chroot 含 `rsync` 与 37 个 appliance-web 模块，修复 P1-1 的包清单缺失）；`build-disk-image.sh` 产出 `debian-kvm-v4.7.7-amd64.img.gz`（259 MB，GPT 三分区，UEFI+Legacy 双引导）；
+  - 镜像内 `/slots/a/build-info.json` 实测为新鲜源（`built_at=2026-12-12T04:27:06Z`，三产物 SHA-256 与 `binary/live/` 逐一吻合，E-04 实机验证）；
+  - 删除陈旧 `debian-kvm-v4.7.6-amd64.img.gz`（即 P1-1 所指陈旧固件）；
+  - **门禁自审修复**：`verify-release.sh` 7a “Stale build” 对 `lb config` 每次重写的 5 个确定性片段（`config/{binary,bootstrap,chroot,common,source}`）加入排除——live-build 将产物 mtime 规范化到构建起始秒，不排除则每次全新构建后必然误报。
+- **关键文件**：`config/includes.chroot/etc/appliance/version`、`README.md`、`AGENTS.md`、`docs/designs/v4-slim-manifest-gateway.md`、`tools/verify-release.sh`、`debian-kvm-v4.7.7-amd64.img.gz{,.sha256}`。
+- **验证**：`sha256sum -c` 通过；完整 `bash tools/verify-release.sh`（不带 `--pre-build`）**14 项门禁全部通过**（含新增 7b `.img.gz` 新鲜度与 7c 包清单↔dpkg 差集）；单测 109/109；squashfs 204 MiB ≤ 320 MiB、initrd 40 MiB ≤ 50 MiB。
+
+---
+
+## 2026-12-12 (外部审计修复批次：E-01 ~ E-14 全部完成，E-09 Won't Fix)
+
+### 修复：`AUDIT-EXTERNAL-REVIEW-2026-12-12.md` 全量可修复项
+- **原因**：DeepSeek-flash v4.1 外部审计报告经逐项核验后提出 14 项可修复发现（含 1 项升格 P1 的防磨损违背与 1 项发布阻塞门禁缺失），需全部闭环并附回归测试。
+- **变更**：
+  - **E-01/E-10**：`ota_mgr.py` — `confirm_current_slot()` 先只读判稳早退（稳态零 `fsck`/零 rw 挂载）；`get_ota_status()` fast-path 不再 fork `blkid`，新增 10s TTL 快照缓存；`_set_ota_state()` 统一失效缓存；
+  - **E-02**：`appliance-hydrate` 出厂重置仅在真实写入成功后报 `blank`，失败写 `degraded/factory-reset-failed`；`save_state()` 拒绝名单扩含 `degraded`；
+  - **E-03/E-04**：`verify-release.sh` 新增 `.img.gz` 新鲜度与包清单↔dpkg 差集两条门禁；`build-disk-image.sh` 校验版本一致性并无条件重打 `build-info.json`（含内核/三产物 SHA-256）；
+  - **E-05/E-06**：分流规则丢弃告警上抛到编译 warnings + 引擎切换预检 API/确认弹窗；`#splitNewType` 切换联动（同族保留/跨族清空/多类型展示）；
+  - **E-07**：`web_system.TLS_PORT` 全链路暴露 HTTPS（状态 JSON/issue.d/UDP 发现/发现工具/可点击 protoBadge）；
+  - **E-08**：新模块 `backup_crypto.py`（openssl AES-256-CBC + PBKDF2，`APPLNC1` 信封），导出/远端备份可选加密（流式）、导入自动识别、一次性 export-token 桥接 `<a>` 下载（过期→410 不降级明文）、远端配置 `encrypt/encryption_passphrase` 入 `SECRET_FIELDS`、敏感内容警告；本地 U 盘 `state.tar.gz` 仍永不加密；
+  - **E-11**：POST 统一在解析 body 前 `_require_auth()`（白名单仅 first-boot/login/pre-init reboot）；`FAILED_ATTEMPTS` 满表淘汰改为未封禁优先；
+  - **E-12**：改名后自签名证书 SAN 不匹配则强制轮换；
+  - **E-13**：`pty_ws` 先 spawn 后发 101；`appliance-ota-confirm` 增加 HTTP 探活；清理 3 处 `wg_fw_mgr` 过期注释；
+  - **E-14**：rsync 专用 ed25519 密钥一键生成（`generate_rsync_ssh_key` + UI 按钮）。
+- **关键文件**：`ota_mgr.py`、`appliance-hydrate`、`persistence_mgr.py`、`tools/verify-release.sh`、`tools/build-disk-image.sh`、`gw_splitrules.py`、`gw_profile.py`、`web_system.py`、`backup_crypto.py`（新）、`pm_backup_stream.py`、`remote_backup_mgr.py`、`pty_ws.py`、`sbin/appliance-web`、`sbin/appliance-ota-confirm`、`app.js`、`index.html`、`i18n.js`、`tools/discover-appliance.py`、`tests/test_v4_appliance.py`、`docs/designs/AUDIT-EXTERNAL-REVIEW-2026-12-12.md`。
+- **验证**：新增 `TestExternalAuditFixes` 16 项回归；单测 **109/109 OK**（`-W error::ResourceWarning` 零告警）；`verify-release.sh --pre-build` ALL GATES PASSED；`backup_crypto` 加解密/错误口令/流式往返实测；shell/JS 语法全过；无 `__pycache__`/`.pyc` 残留；E-09 按拍板永久关闭。
+
+---
+
 ## 2026-12-12 (三次审计修复批次：V-01 ~ V-10 全部完成)
 
 ### 修复：`AUDIT-REVIEW-2026-12-12.md` 全量问题（P1×3 + P2×5 + P3×2）

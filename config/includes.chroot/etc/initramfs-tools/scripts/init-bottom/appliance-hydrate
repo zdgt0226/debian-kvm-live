@@ -126,14 +126,28 @@ if mount -n -t ext4 -o ro "${DEV}" "${MNT}" 2>/dev/null; then
     V2="${MNT}/v2"
     if [ -f "${V2}/.factory-reset" ]; then
         log_begin_msg "Factory reset marker detected on ${DEV}; clearing /v2 state and cache"
+        # Audit E-02 (was P2-9): only report success when the remount+rmtree
+        # actually happened. On write-protected media the old code still
+        # claimed "Factory reset completed" while leaving .factory-reset behind
+        # (repeating the reset loop and blocking save_state with contradictory
+        # "degraded + existing state" errors).
+        reset_ok=0
         if mount -n -o remount,rw "${MNT}" 2>/dev/null; then
             rm -f "${V2}"/state.tar.gz "${V2}"/state.tar.gz.prev "${V2}"/state.tar.gz.sha256 "${V2}"/state.tar.gz.prev.sha256
             rm -f "${V2}"/cache.tar.gz "${V2}"/cache.tar.gz.prev "${V2}"/cache.tar.gz.sha256 "${V2}"/cache.tar.gz.prev.sha256
             rm -f "${V2}/.factory-reset"
             sync
-            mount -n -o remount,ro "${MNT}" 2>/dev/null || true
+            if [ ! -f "${V2}/.factory-reset" ]; then
+                reset_ok=1
+                mount -n -o remount,ro "${MNT}" 2>/dev/null || true
+                write_status "blank" "factory-reset" "${DEV}" "Factory reset completed"
+            fi
         fi
-        write_status "blank" "factory-reset" "${DEV}" "Factory reset completed"
+        if [ "${reset_ok}" -eq 0 ]; then
+            mount -n -o remount,ro "${MNT}" 2>/dev/null || true
+            write_status "degraded" "factory-reset-failed" "${DEV}" "Factory reset FAILED: persistence partition is read-only or write-protected; existing state was NOT cleared"
+            klog "ERROR: factory reset could not write to ${DEV} (read-only / write-protected media)"
+        fi
         log_end_msg
     elif [ -f "${V2}/state.tar.gz" ] || [ -f "${V2}/state.tar.gz.prev" ]; then
         log_begin_msg "Hydrating appliance Tier 1 state from ${DEV}"
