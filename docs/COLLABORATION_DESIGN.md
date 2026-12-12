@@ -263,6 +263,31 @@ flowchart LR
   4. `lb build` 全量重建后校验：`ls chroot/lib/modules/` 必须**只含一个**内核目录，`binary/live/vmlinuz` 与 `initrd.img` 的 inode 必须与目标内核文件相同（`stat -c '%i'`）。
 * **构建后强制校验（新增门禁建议）**：发版前执行 `find binary/live -name 'vmlinuz-*' | wc -l` 与 `ls chroot/lib/modules/ | wc -l`，两者均应为 `1`；若 `> 1` 说明缓存污染，回到上述恢复流程。
 
+#### 5.4.2 已知构建陷阱：增量 `lb build` 静默跳过重建（2026-12-12 热部署实测复盘）
+
+> 2026-12-12 修复 `app.js` 的 TDZ 崩溃后直接重跑 `lb build`（未清理），日志显示 `Build completed successfully` 仅用时 ~2 分钟，但产物完全未更新——已发布的 `v4.7.7` 镜像因此包含了修复前的有缺陷 `app.js`，直到测试机热部署实测暴露。
+
+* **症状**（三者同时出现即可确诊）：
+  1. 日志出现 `W: Skipping binary_rootfs, already done`，`binary/live/filesystem.squashfs` mtime 保持不变；
+  2. `lb chroot_cache restore` 还原的 `chroot/` **不包含**最新 `config/includes.chroot/` 内容（实测 `chroot/usr/local/share/appliance-web/` 回退到只剩基础目录）；
+  3. 构建耗时异常短（正常全量 ~11 分钟，增量假成功仅 ~2 分钟）。
+* **根因**：live-build 的 `.build/` 阶段标记与 `chroot_cache`  tar 快照会把「上次构建完成」当作幂等依据；`config/includes.chroot/` 的内容变更**不会**使这些标记失效，于是 `binary_rootfs`（squashfs 打包）被跳过、chroot 被旧快照覆盖——产生「构建成功但产物未更新」的假象（与 5.4.1 中 `.build/` 标记导致跳过 chroot 安装同源，但触发面更广：任何 includes 变更都会中招，不限于包/DKMS/内核）。
+* **强制规则**：
+  * 凡修改过 `config/includes.chroot/` 下任何文件，**禁止直接增量 `lb build`**；必须 `lb clean`（仅当涉及包列表/DKMS/内核变更时才需要 `--purge`）后全量 `lb build`；
+  * 只想快速验证单个文件时，走 5.4 步骤 2 的手动 `mksquashfs` 增量路径（先同步到 `chroot/` 再重建 squashfs），不要依赖 `lb build` 的幂等性；
+  * 发版前必须做**产物内容抽检**（不能只看 `Build completed successfully`）：
+    ```bash
+    # 1) chroot 内源文件 md5 必须与 config/includes.chroot/ 一致
+    md5sum chroot/usr/local/share/appliance-web/app.js \
+           config/includes.chroot/usr/local/share/appliance-web/app.js
+    # 2) squashfs 内单文件抽取抽检（unsquashfs 属开发工具，不入运行时镜像）
+    unsquashfs -d /tmp/sqcheck -f binary/live/filesystem.squashfs \
+        usr/local/share/appliance-web/app.js && md5sum /tmp/sqcheck/usr/local/share/appliance-web/app.js
+    # 3) 重新打包后完整跑一遍 tools/verify-release.sh（不带 --pre-build）
+    ```
+* **关联门禁修正**：live-build 会将产物 mtime 规范化到构建起始秒，而 `lb config` 每次都会重写 `config/{binary,bootstrap,chroot,common,source}` 5 个确定性片段（时间戳必然晚于 squashfs）——`verify-release.sh` 的 “Stale build” 门禁已排除这 5 个路径，避免每次全新构建后必然误报；若未来新增同类 lb 托管文件，需同步维护该排除列表。
+* **教训归档**：任何「构建成功」结论在发版前都必须以**产物内容校验**（md5/unsquashfs 抽检/门禁全绿）为准，日志文本不构成证据。
+
 ---
 
 ## 6. Git 协同规范、测试门禁与后续演进路线图

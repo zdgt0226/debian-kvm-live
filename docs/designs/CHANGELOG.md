@@ -10,6 +10,16 @@
 
 ---
 
+## 2026-12-12 (开发文档：增量 lb build 陷阱归档)
+
+### 文档：`COLLABORATION_DESIGN.md` 新增 5.4.2「增量 `lb build` 静默跳过重建」陷阱条目
+- **原因**：v4.7.7 发版后才发现增量 `lb build` 会跳过 `binary_rootfs` 并用旧 chroot 缓存覆盖 includes 变更，导致已发布镜像携带缺陷代码——该陷阱必须沉淀为强制规则防止重蹈。
+- **变更**：新增 5.4.2 小节：症状三特征（`Skipping binary_rootfs, already done` / chroot 回退 / 耗时异常短）、根因（`.build/` 标记与 `chroot_cache` 快照对 includes 变更不敏感）、强制规则（includes 变更必须 `lb clean` 后全量重建；快速验证走手动 mksquashfs 路径）、发版前产物内容抽检命令（md5 + `unsquashfs` 单文件抽取 + 完整门禁）、以及 live-build mtime 规范化与 7a 门禁排除列表的关联说明。
+- **关键文件**：`docs/COLLABORATION_DESIGN.md`。
+- **验证**：纯 LF；与 5.4.1（双内核 DKMS 事故）及 `verify-release.sh` 7a 门禁修正互相引用一致。
+
+---
+
 ## 2026-12-12 (热部署实测回归：节点测速 TDZ 崩溃修复)
 
 ### 修复：`runDelayProbe()` 重复声明 `const eng` 导致节点测速必崩
