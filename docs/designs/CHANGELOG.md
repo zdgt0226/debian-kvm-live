@@ -10,6 +10,20 @@
 
 ---
 
+## 2026-12-12 (分流规则升级：路由/规则集补充层 + 测速组一等目标)
+
+### 功能：分流规则融入路由体系，目标支持测速组/代理组
+- **原因**：分流规则此前是独立孤岛；按设计它应是路由与规则集的补充层，且目标应能直接选用测速组（urltest/selector），让分流流量riding延迟测试后的最优组——与主路由规则共享同一出站体系。
+- **变更**：
+  - **后端**：`_effective_targets` 的 `valid` 集已包含活跃 urltest 组与 selector tag（R-04 遗留能力），本次确认全链路可用：组目标可通过 `validate_rule`/`upsert_split_rule`，`expand_split_rules` 生成 `outbound=<组 tag>` 路由规则，sing-box（urltest 出站）与 mirage-rs（`valid_ob_tags` 含全部编译出站）均原生支持，无需引擎特判。
+  - **UI**：目标下拉改为 `<optgroup>` 分层——「测速组 / 代理组」/「节点」/「直连/屏蔽」，测速组作为一等目标显式呈现；`gw-proxy`（路由）子页新增分流规则补充栏（启用/总数/失效目标计数 + 「管理」跳转 `gw-split`），语言切换同步刷新。
+  - **i18n**：新增 `gw_split_complement_*` 与 `split_optgroup_*` 共 7 键，en/zh 对齐。
+  - **测试**：新增 `test_split_target_urltest_group_first_class`（组目标验证 + 展开为组出站 + overview 暴露组）。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/{app.js,i18n.js,index.html}`、`tests/test_v4_appliance.py`。
+- **验证**：111/111 单测 OK；`--pre-build` 门禁全绿；三文件热部署至 172.16.0.148（md5 一致，补充栏/新函数已上线）。
+
+---
+
 ## 2026-12-12 (开发文档：增量 lb build 陷阱归档)
 
 ### 文档：`COLLABORATION_DESIGN.md` 新增 5.4.2「增量 `lb build` 静默跳过重建」陷阱条目

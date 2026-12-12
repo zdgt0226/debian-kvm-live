@@ -4432,6 +4432,49 @@ class TestSplitRules(unittest.TestCase):
                 last = json.dumps(rules[-1])
                 self.assertIn("ai-target.com", last)
 
+    def test_split_target_urltest_group_first_class(self):
+        """Split-rule targets may be urltest groups (测速组): the group tag must
+        validate, expand into a route rule riding the group outbound, and the
+        overview must expose groups for the UI dropdown."""
+        profile = sb_profile.default_gateway_profile("sing-box")
+        profile["nodes"] = [
+            {"tag": "node-a", "name": "A", "enabled": True, "type": "shadowsocks",
+             "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm",
+             "password": "x", "in_urltest": True},
+        ]
+        profile["groups"]["selector_tag"] = "sel-main"
+        profile["urltest_groups"] = [{"tag": "auto-best", "name": "Auto", "match_mode": "all"}]
+        eff = gw_splitrules._effective_targets(profile)
+        self.assertIn("auto-best", eff["valid"])
+        self.assertIn("sel-main", eff["valid"])
+        # A rule may target the speed-test group itself (not just a node).
+        norm = gw_splitrules.validate_rule(
+            {"id": "grp-1", "name": "grp", "match": {"domain_suffix": ["example.com"]},
+             "target": "auto-best"},
+            eff["valid"] | set(gw_splitrules.SPECIAL_TARGETS))
+        self.assertEqual(norm["target"], "auto-best")
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "split-rules.json"
+            cfg = {"schema_version": 1, "rules": [
+                {"id": "grp-1", "name": "grp", "enabled": True, "preset": "",
+                 "match": {"domain_suffix": ["example.com"]}, "target": "auto-best"},
+            ]}
+            path.write_text(json.dumps(cfg))
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
+                entries = gw_splitrules.expand_split_rules(profile)
+        route = next((e for e in entries if e.get("outbound") == "auto-best"), None)
+        self.assertIsNotNone(route, "group-target rule must expand to the group outbound")
+        # Overview exposes the group for the target dropdown (optgroup source).
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "split-rules.json"
+            path.write_text(json.dumps(cfg))
+            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path), \
+                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=profile), \
+                 mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"):
+                ov = gw_splitrules.get_split_overview("")
+        self.assertIn("auto-best", {g["tag"] for g in ov["groups"]})
+        self.assertEqual(ov["rules"][0]["target"], "auto-best")
+
     def test_split_overview_groups_and_orphan_rules(self):
         # Audit F-09/R-04: only engine-supported, enabled, non-shadowtls nodes are
         # routable; orphaned targets stay visible with target_missing.

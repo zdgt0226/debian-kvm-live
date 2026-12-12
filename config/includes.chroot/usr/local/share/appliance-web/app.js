@@ -177,6 +177,9 @@
         refreshSplitNewTargetSelect();
         updateSplitFormButtons();
       }
+      if (activeTab === "gateway" && activeSub.gateway === "gw-proxy") {
+        renderSplitComplement();
+      }
       const etDlg = $("modalNicEthtool");
       if (etDlg && !etDlg.classList.contains("hidden") && ethtoolState) renderEthtoolModal();
       renderUnsavedIndicator(latestUnsavedDiff);
@@ -7241,6 +7244,7 @@
   if ($("btnGwPrevSingbox")) $("btnGwPrevSingbox").addEventListener("click", () => setPreviewTab("singbox"));
 
   if ($("btnGwPreviewJson")) {
+    $("btnGwSplitManage").addEventListener("click", () => switchSubTab("gateway", "gw-split"));
     $("btnGwPreviewJson").addEventListener("click", async () => {
       collectInlineProfileFields();
       const eng = currentGwEngine();
@@ -7427,11 +7431,25 @@
   let splitEditingRule = null;
   let splitEditingOrigType = "";  // Audit V-02: match type the form loaded for the rule being edited
 
+  function splitTargetGroups() {
+    // Split-rule targets are the complement layer of the routing/rule-set
+    // system: urltest groups (and the selector) are first-class targets —
+    // traffic matched by a split rule can ride a latency-tested group, the
+    // same outbounds the profile routing rules select from. Groups are kept
+    // visually separate from plain nodes so the hierarchy is obvious.
+    const out = [];
+    const gItems = (splitState.groups || []).map((g) => ({ value: g.tag, label: g.name || g.tag }));
+    if (gItems.length) out.push({ key: "split_optgroup_groups", items: gItems });
+    const nItems = splitState.nodes
+      .filter((n) => n.enabled !== false && n.routable !== false)
+      .map((n) => ({ value: n.tag, label: n.name || n.tag }));
+    if (nItems.length) out.push({ key: "split_optgroup_nodes", items: nItems });
+    return out;
+  }
+
   function splitTargetOptions() {
     const opts = [];
-    splitState.nodes.filter((n) => n.enabled !== false && n.routable !== false)
-      .forEach((n) => opts.push({ value: n.tag, label: n.name || n.tag }));
-    (splitState.groups || []).forEach((g) => opts.push({ value: g.tag, label: g.name || g.tag }));
+    splitTargetGroups().forEach((g) => g.items.forEach((i) => opts.push(i)));
     return opts;
   }
 
@@ -7447,26 +7465,32 @@
   function splitBuildTargetSelect(selected, onChange) {
     const el = document.createElement("select");
     el.style.maxWidth = "200px";
-    const opts = splitTargetOptions();
-    const known = new Set(opts.map((o) => o.value));
+    const groups = splitTargetGroups();
+    const known = new Set();
+    groups.forEach((g) => g.items.forEach((i) => known.add(i.value)));
     known.add("direct");
     known.add("block");
-    const mkOpt = (value, label, sel) => {
+    const mkOpt = (parent, value, label, sel) => {
       const op = document.createElement("option");
       op.value = value;
       op.textContent = label;
       if (sel) op.selected = true;
-      el.appendChild(op);
+      parent.appendChild(op);
     };
     // Audit F-10.2: never let the browser silently land on "direct" — when the
     // current selection is empty (preset default) or vanished (orphaned rule),
     // show an explicit placeholder first.
     if (!selected || !known.has(selected)) {
-      mkOpt("", selected ? `${t("split_target_missing")}: ${selected}` : t("split_target_placeholder"), true);
+      mkOpt(el, "", selected ? `${t("split_target_missing")}: ${selected}` : t("split_target_placeholder"), true);
     }
-    opts.forEach((o) => mkOpt(o.value, o.label, o.value === selected));
-    mkOpt("direct", t("split_target_direct"), selected === "direct");
-    mkOpt("block", t("split_target_block"), selected === "block");
+    groups.forEach((g) => {
+      const og = document.createElement("optgroup");
+      og.label = t(g.key);
+      g.items.forEach((i) => mkOpt(og, i.value, i.label, i.value === selected));
+      el.appendChild(og);
+    });
+    mkOpt(el, "direct", t("split_target_direct"), selected === "direct");
+    mkOpt(el, "block", t("split_target_block"), selected === "block");
     if (onChange) el.addEventListener("change", () => onChange(el.value));
     return el;
   }
@@ -7483,20 +7507,26 @@
       ? String(preferredTarget || "")
       : (nt.value || (splitEditingId && splitEditingRule && splitEditingRule.target ? String(splitEditingRule.target) : ""));
     nt.textContent = "";
-    const opts = splitTargetOptions();
-    const known = new Set(opts.map((o) => o.value));
+    const groups = splitTargetGroups();
+    const known = new Set();
+    groups.forEach((g) => g.items.forEach((i) => known.add(i.value)));
     known.add("direct");
     known.add("block");
-    const mk = (v, l) => {
+    const mk = (parent, v, l) => {
       const op = document.createElement("option");
       op.value = v;
       op.textContent = l;
-      nt.appendChild(op);
+      parent.appendChild(op);
     };
-    if (!cur || !known.has(cur)) mk("", cur ? `${t("split_target_missing")}: ${cur}` : t("split_target_placeholder"));
-    opts.forEach((o) => mk(o.value, o.label));
-    mk("direct", t("split_target_direct"));
-    mk("block", t("split_target_block"));
+    if (!cur || !known.has(cur)) mk(nt, "", cur ? `${t("split_target_missing")}: ${cur}` : t("split_target_placeholder"));
+    groups.forEach((g) => {
+      const og = document.createElement("optgroup");
+      og.label = t(g.key);
+      g.items.forEach((i) => mk(og, i.value, i.label));
+      nt.appendChild(og);
+    });
+    mk(nt, "direct", t("split_target_direct"));
+    mk(nt, "block", t("split_target_block"));
     if (cur && known.has(cur)) nt.value = cur;
     else nt.value = "";
   }
@@ -7685,6 +7715,31 @@
     });
   }
 
+  async function renderSplitComplement() {
+    // Split rules are the complement layer of routing/rule-sets: surface a
+    // slim summary on the proxy-engine (routing) subtab so they are no longer
+    // an isolated island; the manage button jumps to the full editor.
+    const badge = $("gwSplitBadge");
+    const summary = $("gwSplitSummary");
+    if (!badge || !summary) return;
+    badge.textContent = t("gw_split_complement_label");
+    try {
+      const data = await api("/api/proxy/split-rules");
+      const rules = data.rules || [];
+      if (!rules.length) {
+        summary.textContent = t("gw_split_complement_empty");
+        return;
+      }
+      const enabled = rules.filter((r) => r.enabled !== false).length;
+      const orphan = rules.filter((r) => r.target_missing).length;
+      let txt = `${enabled}/${rules.length} ${t("gw_split_complement_enabled")}`;
+      if (orphan) txt += ` · ${orphan} ${t("gw_split_complement_orphan")}`;
+      summary.textContent = txt;
+    } catch (_) {
+      summary.textContent = "";
+    }
+  }
+
   async function loadSplitRules() {
     try {
       const data = await api("/api/proxy/split-rules");
@@ -7802,6 +7857,7 @@
 
   async function loadGateway(preserveDraft, explicitEngine) {
     hideAlert("gwProxyMsg"); hideAlert("gwBirdMsg");
+    renderSplitComplement();  // complement bar: split rules sit alongside routing
     const reqEng = explicitEngine || ((gwLoadedOnce && $("gwEngineSel")) ? $("gwEngineSel").value : "");
     try {
       const [p, b] = await Promise.all([
