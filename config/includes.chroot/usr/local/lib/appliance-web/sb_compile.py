@@ -83,11 +83,19 @@ def _resolve_all_urltest_groups(urltest_groups: list, compat_nodes: list, fallba
     pairs = []
     active_tags = []
     warns = []
+    # Phase 2 P5 (honk 'final'): an explicit final target takes precedence over
+    # the implicit first-group fallback for zero-member groups. Valid finals:
+    # 'direct', 'block', or a compatible-node tag (save-time validation in
+    # gw_profile._validate_group_finals rejects unknown targets first).
+    final_ok = {"direct", "block"} | {str(c.get("tag") or "").strip() for c in (compat_nodes or []) if c.get("tag")}
     for idx, g in enumerate(groups):
         gtag = g["tag"]
         mems = resolved_map.get(gtag) or []
         if not mems:
-            if idx == 0:
+            fin = str(g.get("final") or "").strip()
+            if fin in final_ok:
+                mems = [fin]
+            elif idx == 0:
                 mems = list(fallback_first)
             else:
                 warns.append(f"URLTest group '{gtag}' matched 0 enabled compatible nodes; skipped in compiled config.")

@@ -24,6 +24,23 @@
 
 ---
 
+## 2026-12-13 (Phase 2：revision 乐观并发 + 组级 final 兜底)
+
+### P4 乐观并发（honk If-Match 语义）
+- **原因**：整 profile 保存时订阅刷新/其他会话可能互相覆盖；honk 的受限 PATCH 要求强 If-Match。
+- **变更**：`gw_profile._profile_revision()`（磁盘原始字节 sha256 前 16 位，缺文件时默认 profile 确定性哈希）；overview/apply 响应携带 `revision`；`apply_gateway_profile(expected_revision=...)` 不匹配抛 `ProfileRevisionConflict`（携带当前 revision）；sbin 捕获 → **409**；前端 `gwProfileRevision` 跟踪并在 409 时提示「rev X→Y」+ 自动重新加载引导 Diff 合并；旧客户端（无 revision）保持兼容。
+- **关键文件**：`gw_profile.py`、`appliance-web`（sbin）、`app.js`。
+
+### P5 组级 `final`（honk invalid-group-final-target 语义）
+- **变更**：urltest 组新增可选 `final`（direct/block/节点 tag）；`sb_profile._normalize_urltest_groups` 透传 final（修复了 normalize 丢弃新字段的隐患）；`_validate_group_finals` 在 apply 期拒绝未知目标；`_resolve_all_urltest_groups` 中**显式 final 优先于隐式首组兜底**（零成员组编译为单成员 urltest 兜底到 final，而非静默跳过/回退 direct）；sing-box 与 mirage-rs 共享该解析器（mirage 也有 block 出站）；组卡片显示 `final:X`，编辑器新增 final 输入框，空组预览文案同步更新。
+- **健康兜底不模拟**：sing-box 无组级健康兜底原语，final 仅覆盖零成员场景（文档已说明）。
+- **关键文件**：`gw_profile.py`、`sb_compile.py`、`sb_profile.py`、`app.js`、`index.html`、`i18n.js`（`gw_grp_final`）。
+
+### 验证
+- 新增 `TestPhase2ConcurrencyAndFinal`（3 测试：revision 冲突/兼容/旧客户端、final 验证/编译兜底/首组兜底保留/idx>0 跳过、sbin+前端接线）；118/118 单测 OK；--pre-build 门禁全绿；热部署至 172.16.0.148（服务 active，三模块导入 OK）。
+
+---
+
 ## 2026-12-13 (Phase 1.5：节点表 doona-lite 对齐三快赢项)
 
 ### 功能：节点表来源分组表头 + 协议筛选 + 结果计数

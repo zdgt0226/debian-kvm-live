@@ -2055,7 +2055,16 @@ def make_handler(web_port):
                     prof = data.get("profile") if isinstance(data.get("profile"), dict) else {}
                     eng = str(data.get("engine", "")).strip()
                     activate = bool(data.get("activate", False))
-                    self._send_json(200, gw_profile.apply_gateway_profile(prof, engine=eng, activate=activate))
+                    expected_rev = str(data.get("revision", "")).strip()
+                    self._send_json(200, gw_profile.apply_gateway_profile(
+                        prof, engine=eng, activate=activate, expected_revision=expected_rev))
+                except gw_profile.ProfileRevisionConflict as exc:
+                    # Phase 2 P4 (honk If-Match): 409 + current revision so the
+                    # UI can show 'rev X -> Y' and guide a Diff-merge retry.
+                    self._send_json(409, {
+                        "error": "profile revision conflict: the profile changed since it was loaded (subscription refresh or another session)",
+                        "revision": exc.revision,
+                    })
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return

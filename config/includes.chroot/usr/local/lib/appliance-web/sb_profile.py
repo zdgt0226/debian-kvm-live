@@ -122,6 +122,7 @@ def _normalize_urltest_groups(raw_groups, legacy_grp: dict, selector_tag: str) -
             "url": str((legacy_grp or {}).get("urltest_url") or "https://www.gstatic.com/generate_204"),
             "interval": str((legacy_grp or {}).get("urltest_interval") or "5m"),
             "tolerance": int((legacy_grp or {}).get("urltest_tolerance") or 50),
+            "final": "",
         }
     ]
     for idx, g in enumerate(src):
@@ -158,11 +159,14 @@ def _normalize_urltest_groups(raw_groups, legacy_grp: dict, selector_tag: str) -
             "url": str(g.get("url") or "https://www.gstatic.com/generate_204").strip() or "https://www.gstatic.com/generate_204",
             "interval": str(g.get("interval") or "5m").strip() or "5m",
             "tolerance": max(0, int(g.get("tolerance") if g.get("tolerance") is not None else 50)),
+            # Phase 2 P5 (honk 'final'): empty-group fallback target, passed
+            # through as-is; apply_gateway_profile validates it.
+            "final": str(g.get("final") or "").strip(),
         })
     if not out:
         out.append({
             "tag": "auto", "match_mode": "manual", "pattern": "", "exclude": "", "manual_nodes": [],
-            "mode": "http", "url": "https://www.gstatic.com/generate_204", "interval": "5m", "tolerance": 50,
+            "mode": "http", "url": "https://www.gstatic.com/generate_204", "interval": "5m", "tolerance": 50, "final": "",
         })
     return out
 

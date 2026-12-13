@@ -4792,6 +4792,7 @@
   let gwOverview = { engine: "sing-box", status: {}, binary: {}, binaries: {}, compiled_warnings: [] };
   let gwProfile = null;
   let gwProfileDirty = false;
+  let gwProfileRevision = "";  // Phase 2 P4: optimistic-concurrency token (honk If-Match)
   let gwSingboxProfile = null;
   let gwSingboxDirty = false;
   let gwMirageProfile = null;
@@ -5169,7 +5170,7 @@
             </div>
             <span class="bento-pill">${countPill}</span>
           </div>
-          <div class="muted mono" style="font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(ruleLbl + (g.exclude ? ` | !${g.exclude}` : ""))}">${esc(ruleLbl)}${g.exclude ? ` · !${esc(g.exclude)}` : ""}</div>
+          <div class="muted mono" style="font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(ruleLbl + (g.exclude ? ` | !${g.exclude}` : ""))}">${esc(ruleLbl)}${g.exclude ? ` · !${esc(g.exclude)}` : ""}${g.final ? ` · final:${esc(g.final)}` : ""}</div>
           ${emptyWarn}
           <div class="gw-ut-status mono" title="${esc(nowNode || "")}">${statusHtml}</div>
           <div class="gw-ut-actions">
@@ -5686,7 +5687,7 @@
     // honk's empty-subgroup diagnostic: make the zero-match case explicit
     // instead of a silent "0 selected".
     const emptyNote = res.tags.length === 0
-      ? `<div style="color:#fbbf24; font-size:11.5px; margin-top:4px;">${L("⚠ 当前无匹配节点——保存后该组将在编译时被跳过", "⚠ No nodes match — the group will be skipped at compile time")}</div>`
+      ? `<div style="color:#fbbf24; font-size:11.5px; margin-top:4px;">${L("⚠ 当前无匹配节点——保存后该组将在编译时被跳过（若设置了 final 则空组兜底到 final）", "⚠ No nodes match — the group will be skipped at compile time (unless a final target is set, in which case the empty group falls back to it)")}</div>`
       : "";
     box.innerHTML = `
       <div class="row-between" style="margin-bottom:${res.tags.length ? "6px" : "0"};">
@@ -5745,6 +5746,7 @@
     $("gwGrpUrl").value = (g && g.url) || "https://www.gstatic.com/generate_204";
     $("gwGrpInterval").value = (g && g.interval) || "5m";
     $("gwGrpTol").value = (g && g.tolerance !== undefined) ? g.tolerance : 50;
+    $("gwGrpFinal").value = (g && g.final) || "";
     updateGwGroupPreview();
     openModal("modalGwGroup");
   };
@@ -5764,6 +5766,7 @@
         url: $("gwGrpUrl").value.trim() || "https://www.gstatic.com/generate_204",
         interval: $("gwGrpInterval").value.trim() || "5m",
         tolerance: Math.max(0, Number($("gwGrpTol").value) || 0),
+        final: ($("gwGrpFinal") ? $("gwGrpFinal").value.trim() : ""),
       };
       if (gwEditGroupIdx >= 0) gwProfile.urltest_groups[gwEditGroupIdx] = item;
       else gwProfile.urltest_groups.push(item);
@@ -8008,6 +8011,7 @@
         api("/api/bird/status")
       ]);
       gwOverview = p || {};
+      gwProfileRevision = (p && p.revision) || "";
       lastBirdOverview = b || null;
       const resolvedEng = reqEng || p.engine || "sing-box";
       const targetBucket = resolvedEng === "mirage-rs" ? "mirage-rs" : "sing-box";
@@ -8099,9 +8103,10 @@
     try {
       const r = await api("/api/proxy/profile/apply", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ profile: gwProfile, engine: eng, activate }),
+        body: JSON.stringify({ profile: gwProfile, engine: eng, activate, revision: gwProfileRevision }),
       });
       if (r.profile) { gwProfile = ensureGwProfile(r.profile); gwProfile.engine = eng; }
+      if (r.revision) gwProfileRevision = r.revision;
       gwProfileDirty = false;
       syncActiveProfileCache();
       if (r.fw_state) gwOverview.fw_state = r.fw_state;
@@ -8115,7 +8120,21 @@
       renderGatewayPipeline();
       pollGwTelemetry();
       refreshOverview();
-    } catch (e) { showAlert("gwProxyMsg", "err", e.message); }
+    } catch (e) {
+      // Phase 2 P4 (honk If-Match): 409 revision conflict — the profile was
+      // changed by a subscription refresh or another session. Reload the
+      // latest profile and guide the user through the Diff preview.
+      if (e && e.status === 409 && e.data && e.data.revision) {
+        gwProfileDirty = true;
+        showAlert("gwProxyMsg", "warn", L(
+          `配置版本冲突：服务器已更新到 revision ${e.data.revision}（订阅刷新或其他会话修改）。正在重新加载最新配置——请用「Diff 预览」确认后重新保存。`,
+          `Revision conflict: the server moved to revision ${e.data.revision} (subscription refresh or another session). Reloading the latest profile — review the Diff preview, then save again.`
+        ));
+        await loadGateway(false);
+        return;
+      }
+      showAlert("gwProxyMsg", "err", e.message);
+    }
     finally { if (btn) btn.disabled = false; }
   }
   $("btnProxySave").addEventListener("click", () => submitGatewayProfile(false));

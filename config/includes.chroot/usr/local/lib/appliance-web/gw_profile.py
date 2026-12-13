@@ -2,6 +2,7 @@
 Unified 5-layer gateway profile (/etc/appliance/proxy/profile.json): load/save/compile, live proxy-firewall reconciliation and profile application.
 """
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -33,6 +34,33 @@ EBPF_FW_STATE = Path("/run/appliance-ebpf-fw.json")
 
 def _profile_path_for(engine: str = "") -> Path:
     return MIRAGE_PROFILE_CONF if str(engine or "").strip() == "mirage-rs" else PROFILE_CONF
+
+
+class ProfileRevisionConflict(Exception):
+    """Raised when an apply carries an ``expected_revision`` that no longer
+    matches the on-disk profile (subscription refresh or another session
+    wrote it first). honk's If-Match semantics: the client must re-read and
+    merge (via the Diff preview) before retrying. Carries the current
+    revision so the UI can show '39 -> 40'-style transition info."""
+
+    def __init__(self, current_revision: str):
+        super().__init__(f"profile revision conflict (current: {current_revision})")
+        self.revision = current_revision
+
+
+def _profile_revision(engine: str = "") -> str:
+    """16-hex revision token of the current on-disk profile (first 16 chars
+    of sha256 over the raw file). Missing file -> deterministic hash of the
+    default profile, so first-save flows still see a stable token."""
+    path = _profile_path_for(engine)
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    except OSError:
+        default = (sb_profile.default_mirage_profile() if str(engine or "").strip() == "mirage-rs"
+                   else sb_profile.default_gateway_profile("sing-box"))
+        return hashlib.sha256(
+            json.dumps(default, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        ).hexdigest()[:16]
 
 def load_gateway_profile(engine: str = "") -> dict:
     eng = str(engine or "").strip()
@@ -228,6 +256,7 @@ def get_gateway_profile_overview(engine: str = "") -> dict:
     return {
         "profile": prof,
         "engine": eng,
+        "revision": _profile_revision(eng),
         "status": st,
         "fw_state": _read_proxy_firewall_state(),
         "binary": bins["sing-box"] if eng in ("sing-box", "sing-box-ebpf") else bins["mirage-rs"],
@@ -237,10 +266,46 @@ def get_gateway_profile_overview(engine: str = "") -> dict:
         "configured_autostart": autostart_eng,
     }
 
-def apply_gateway_profile(profile: dict, engine: str = "", activate: bool = False) -> dict:
+def _validate_group_finals(profile: dict) -> None:
+    """honk's ``invalid-group-final-target`` semantics at save time: a group
+    ``final`` must be 'direct', 'block', or an enabled engine-routable node
+    tag of the same profile. Unknown targets are rejected instead of being
+    silently ignored at compile time."""
+    allowed = {"direct", "block"}
+    for n in profile.get("nodes") or []:
+        if not isinstance(n, dict) or n.get("enabled") is False:
+            continue
+        if str(n.get("type") or "").lower() == "shadowtls":
+            continue
+        tag = str(n.get("tag") or "").strip()
+        if tag:
+            allowed.add(tag)
+    for g in profile.get("urltest_groups") or []:
+        if not isinstance(g, dict):
+            continue
+        fin = str(g.get("final") or "").strip()
+        if fin and fin not in allowed:
+            raise ValueError(
+                f"invalid group final target '{fin}' for group "
+                f"'{g.get('tag') or '?'}' (allowed: direct, block, or an existing node tag)"
+            )
+
+
+def apply_gateway_profile(profile: dict, engine: str = "", activate: bool = False,
+                          expected_revision: str = "") -> dict:
     norm = sb_profile.normalize_gateway_profile(profile)
     eng = engine if engine in sb_profile.SUPPORTED_ENGINES else norm["engine"]
     norm["engine"] = eng
+    # Phase 2 P4 (honk If-Match): optimistic concurrency. Only enforced when
+    # the client supplies a revision; legacy callers stay compatible.
+    expected_revision = str(expected_revision or "").strip()
+    if expected_revision:
+        current = _profile_revision(eng)
+        if expected_revision != current:
+            raise ProfileRevisionConflict(current)
+    # Phase 2 P5 (honk invalid-group-final-target): reject unknown group
+    # final targets before anything is written.
+    _validate_group_finals(norm)
     save_gateway_profile(norm, engine=eng)
 
     comp = compile_gateway_profile(norm, engine=eng)
@@ -262,6 +327,7 @@ def apply_gateway_profile(profile: dict, engine: str = "", activate: bool = Fals
             "fw_state": _read_proxy_firewall_state(),
             "compiled_content": comp["content"],
             "warnings": comp["warnings"],
+            "revision": _profile_revision(eng),
             "message": sw.get("message", f"Compiled and activated {eng}."),
         }
 
@@ -276,6 +342,7 @@ def apply_gateway_profile(profile: dict, engine: str = "", activate: bool = Fals
         "fw_state": _read_proxy_firewall_state(),
         "compiled_content": comp["content"],
         "warnings": comp["warnings"],
+        "revision": _profile_revision(eng),
         "message": f"Saved profile & compiled {eng} config" + (f" ({chk_str})" if chk_str else "."),
     }
 

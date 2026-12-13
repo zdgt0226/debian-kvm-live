@@ -5202,5 +5202,97 @@ class TestExternalAuditFixes(unittest.TestCase):
         self.assertIn("_EXPORT_TOKENS.pop(token, None)", sbin_src)
 
 
+class TestPhase2ConcurrencyAndFinal(unittest.TestCase):
+    """Phase 2 (honk absorption): P4 revision/If-Match optimistic concurrency
+    + P5 per-group `final` (honk invalid-group-final-target semantics)."""
+
+    def test_revision_in_overview_and_conflict_on_apply(self):
+        with tempfile.TemporaryDirectory() as td:
+            prof_p = Path(td) / "profile.json"
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p):
+                # overview exposes a revision token
+                prof_p.write_text(json.dumps(sb_profile.default_gateway_profile("sing-box")))
+                ov = gw_profile.get_gateway_profile_overview("sing-box")
+                self.assertRegex(ov["revision"], r"^[0-9a-f]{16}$")
+                rev = ov["revision"]
+                # wrong revision -> 409-style conflict carrying the current one
+                with self.assertRaises(gw_profile.ProfileRevisionConflict) as ctx:
+                    gw_profile.apply_gateway_profile(
+                        sb_profile.default_gateway_profile("sing-box"),
+                        engine="sing-box", activate=False, expected_revision="deadbeef")
+                self.assertEqual(ctx.exception.revision, rev)
+                # correct revision -> passes
+                res = gw_profile.apply_gateway_profile(
+                    sb_profile.default_gateway_profile("sing-box"),
+                    engine="sing-box", activate=False, expected_revision=rev)
+                self.assertTrue(res["ok"])
+                self.assertRegex(res["revision"], r"^[0-9a-f]{16}$")
+                # legacy callers (no revision) stay compatible
+                res2 = gw_profile.apply_gateway_profile(
+                    sb_profile.default_gateway_profile("sing-box"), engine="sing-box", activate=False)
+                self.assertTrue(res2["ok"])
+
+    def test_group_final_validation_and_compile_emulation(self):
+        with tempfile.TemporaryDirectory() as td:
+            prof_p = Path(td) / "profile.json"
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p):
+                prof = sb_profile.default_gateway_profile("sing-box")
+                prof["nodes"] = [
+                    {"tag": "n-hk", "name": "HK", "enabled": True, "type": "shadowsocks",
+                     "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"},
+                ]
+                # unknown final target -> rejected at apply time (honk semantics)
+                prof["urltest_groups"] = [{"tag": "g1", "match_mode": "all", "final": "ghost-group"}]
+                with self.assertRaises(ValueError):
+                    gw_profile.apply_gateway_profile(prof, engine="sing-box", activate=False)
+                # valid finals accepted; empty group + final compiles as
+                # single-member urltest instead of being silently dropped
+                prof["urltest_groups"] = [{"tag": "g1", "match_mode": "all", "final": "direct"}]
+                res = gw_profile.apply_gateway_profile(prof, engine="sing-box", activate=False)
+                content = json.loads(res["compiled_content"])
+                ut = [o for o in content.get("outbounds", [])
+                      if o.get("type") == "urltest" and o.get("tag") == "g1"]
+                self.assertEqual(len(ut), 1)
+                self.assertEqual(ut[0]["outbounds"], ["direct"])
+                # node-tag final also compiles
+                prof["urltest_groups"] = [{"tag": "g2", "match_mode": "all", "final": "n-hk"}]
+                res = gw_profile.apply_gateway_profile(prof, engine="sing-box", activate=False)
+                content = json.loads(res["compiled_content"])
+                ut2 = [o for o in content.get("outbounds", [])
+                       if o.get("type") == "urltest" and o.get("tag") == "g2"]
+                self.assertEqual(len(ut2), 1)
+                self.assertEqual(ut2[0]["outbounds"], ["n-hk"])
+                # empty group WITHOUT final: idx 0 keeps the legacy
+                # fallback_first behaviour ([direct]); idx>0 is skipped.
+                prof["urltest_groups"] = [{"tag": "g3", "match_mode": "all"}]
+                res = gw_profile.apply_gateway_profile(prof, engine="sing-box", activate=False)
+                content = json.loads(res["compiled_content"])
+                g3 = [o for o in content.get("outbounds", [])
+                      if o.get("type") == "urltest" and o.get("tag") == "g3"]
+                self.assertEqual(len(g3), 1)
+                self.assertEqual(g3[0]["outbounds"], ["direct"])  # legacy first-group fallback
+                prof["urltest_groups"] = [{"tag": "gA", "match_mode": "all", "final": "direct"},
+                                           {"tag": "gB", "match_mode": "all"}]
+                res = gw_profile.apply_gateway_profile(prof, engine="sing-box", activate=False)
+                content = json.loads(res["compiled_content"])
+                self.assertFalse([o for o in content.get("outbounds", [])
+                                  if o.get("type") == "urltest" and o.get("tag") == "gB"])
+
+    def test_phase2_wiring(self):
+        sbin_src = (SBIN_DIR / "appliance-web").read_text()
+        js = (TestSplitRules.WEB_SHARE / "app.js").read_text()
+        html = (TestSplitRules.WEB_SHARE / "index.html").read_text()
+        # sbin: apply route forwards revision + catches the conflict as 409
+        self.assertIn('data.get("revision", "")', sbin_src)
+        self.assertIn("gw_profile.ProfileRevisionConflict", sbin_src)
+        self.assertIn("_send_json(409", sbin_src)
+        # frontend: revision tracked, sent, and handled on 409
+        self.assertIn("gwProfileRevision", js)
+        self.assertIn("e.status === 409", js)
+        # group editor has the final field, save/load wired
+        self.assertIn('id="gwGrpFinal"', html)
+        self.assertIn('final: ($("gwGrpFinal")', js)
+
+
 if __name__ == "__main__":
     unittest.main()
