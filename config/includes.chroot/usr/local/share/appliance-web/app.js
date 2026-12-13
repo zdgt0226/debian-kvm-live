@@ -5084,6 +5084,20 @@
       sel.innerHTML = opts.join("");
       sel.value = Array.from(sel.options).some((o) => o.value === prev) ? prev : "all";
     }
+
+    // Phase 1.5 (doona-lite parity): protocol filter dropdown, options follow
+    // the active engine's supported node types.
+    const protoSel = wsEl("gwNodeProtoFilter", "mrNodeProtoFilter");
+    if (protoSel) {
+      const prev = protoSel.value || "all";
+      const typeSet = isMrEngine() ? MIRAGE_NODE_TYPES : SINGBOX_NODE_TYPES;
+      const opts = [
+        `<option value="all">${esc(L("全部协议", "All Protocols"))}</option>`,
+        ...Array.from(typeSet).sort().map((t) => `<option value="${esc(t)}">${esc(t)}</option>`),
+      ];
+      protoSel.innerHTML = opts.join("");
+      protoSel.value = Array.from(protoSel.options).some((o) => o.value === prev) ? prev : "all";
+    }
   }
 
   let gwNodeSelectedSet = new Set();
@@ -5172,14 +5186,26 @@
     const nodes = (gwProfile && gwProfile.nodes) || [];
     const sfEl = wsEl("gwNodeSubFilter", "mrNodeSubFilter");
     const srEl = wsEl("gwNodeSearch", "mrNodeSearch");
+    const pfEl = wsEl("gwNodeProtoFilter", "mrNodeProtoFilter");
+    const pf = (pfEl && pfEl.value) || "all";
     const srcFilter = (sfEl && sfEl.value) || "all";
     const q = (srEl && srEl.value || "").trim().toLowerCase();
     return nodes.map((n, idx) => ({ n, idx })).filter(({ n }) => {
+      if (pf !== "all" && String(n.type || "") !== pf) return false;
       if (srcFilter === "manual" && n.sub_id) return false;
       if (srcFilter !== "all" && srcFilter !== "manual" && n.sub_id !== srcFilter) return false;
       if (!q) return true;
       return `${n.tag || ""} ${n.type || ""} ${n.server || ""}`.toLowerCase().includes(q);
     });
+  }
+
+  // Phase 1.5 (doona-lite parity): source-group header rows in the node table.
+  function gwNodeGroupHeaderHtml(groupKey, subMap, count) {
+    if (groupKey === "manual") {
+      return `<tr class="gw-node-grp-head"><td colspan="8"><strong>${esc(L("手动 / 粘贴节点", "Manually added"))}</strong> <span class="muted" style="font-size:11px;">(${count})</span></td></tr>`;
+    }
+    const sid = groupKey.slice(4);
+    return `<tr class="gw-node-grp-head"><td colspan="8"><strong>${esc(subMap[sid] || sid)}</strong> <span class="muted" style="font-size:11px;">(${count})</span> <span class="muted" style="font-size:11px;">· ${esc(L("订阅节点随订阅更新自动刷新", "refreshed with the subscription"))}</span></td></tr>`;
   }
 
   function renderGwNodesTable() {
@@ -5217,6 +5243,23 @@
     if (!tbody) return;
     const filtered = getFilteredGwNodes();
 
+    // Phase 1.5: result counter (doona shows "125 results").
+    const rcEl = wsEl("gwNodeResultCount", "mrNodeResultCount");
+    if (rcEl) {
+      const filtering = filtered.length !== nodes.length;
+      rcEl.textContent = filtering
+        ? L(`${filtered.length} / ${nodes.length} 个节点`, `${filtered.length} / ${nodes.length} nodes`)
+        : L(`${nodes.length} 个节点`, `${nodes.length} nodes`);
+      rcEl.title = L("当前筛选命中 / 节点总数", "matches under current filters / total nodes");
+    }
+
+    // Phase 1.5: group counts for the source-group headers.
+    const groupCounts = {};
+    filtered.forEach(({ n }) => {
+      const k = n.sub_id ? `sub:${n.sub_id}` : "manual";
+      groupCounts[k] = (groupCounts[k] || 0) + 1;
+    });
+
     const selAllEl = wsEl("gwNodeSelAll", "mrNodeSelAll");
     if (selAllEl) {
       selAllEl.checked = filtered.length > 0 && filtered.every(({ n }) => gwNodeSelectedSet.has(n.tag));
@@ -5232,7 +5275,14 @@
     const bestOfSet = new Set(Object.values(tl.group_now || {}).filter(Boolean));
     if (tl.urltest_now) bestOfSet.add(tl.urltest_now);
 
-    tbody.innerHTML = filtered.map(({ n, idx }) => {
+    const rowHtmls = [];
+    let lastGroupKey = null;
+    filtered.forEach(({ n, idx }) => {
+      const groupKey = n.sub_id ? `sub:${n.sub_id}` : "manual";
+      if (groupKey !== lastGroupKey) {
+        lastGroupKey = groupKey;
+        rowHtmls.push(gwNodeGroupHeaderHtml(groupKey, subMap, groupCounts[groupKey] || 0));
+      }
       const isEnabled = n.enabled !== false;
       const compat = isNodeCompatWithEngine(n.type, eng);
       const nt = (tl.nodes && tl.nodes[n.tag]) || {};
@@ -5304,7 +5354,8 @@
             </div>
           </td>
         </tr>`;
-    }).join("");
+    });
+    tbody.innerHTML = rowHtmls.join("");
 
     tbody.querySelectorAll(".gw-node-pick").forEach((cb) => {
       cb.addEventListener("change", () => {
@@ -5513,8 +5564,10 @@
   });
   if ($("gwNodeSearch")) $("gwNodeSearch").addEventListener("input", renderGwNodesTable);
   if ($("gwNodeSubFilter")) $("gwNodeSubFilter").addEventListener("change", renderGwNodesTable);
+  if ($("gwNodeProtoFilter")) $("gwNodeProtoFilter").addEventListener("change", renderGwNodesTable);
   if ($("mrNodeSearch")) $("mrNodeSearch").addEventListener("input", renderGwNodesTable);
   if ($("mrNodeSubFilter")) $("mrNodeSubFilter").addEventListener("change", renderGwNodesTable);
+  if ($("mrNodeProtoFilter")) $("mrNodeProtoFilter").addEventListener("change", renderGwNodesTable);
 
   // --- Telemetry Poller ---
   async function pollGwTelemetry() {

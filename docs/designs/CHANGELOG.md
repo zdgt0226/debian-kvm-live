@@ -24,6 +24,20 @@
 
 ---
 
+## 2026-12-13 (Phase 1.5：节点表 doona-lite 对齐三快赢项)
+
+### 功能：节点表来源分组表头 + 协议筛选 + 结果计数
+- **原因**：`DOONA-GROUPS-UX-2026-12-13.md` v3 截图对照提炼的三个低成本高感知快赢项，用户批准执行。
+- **变更**：
+  - **来源分组表头**：`renderGwNodesTable` 改为按 `sub_id` 分组渲染，「手动 / 粘贴节点 (N)」与订阅名 (N) 分组头（`gwNodeGroupHeaderHtml`，订阅组附「随订阅更新自动刷新」说明），样式 `.gw-node-grp-head`；
+  - **协议筛选下拉**：`gwNodeProtoFilter`/`mrNodeProtoFilter`，选项随引擎自动切换（sing-box 14 种 / mirage 3 种），`getFilteredGwNodes` 新增协议过滤；
+  - **结果计数**：`gwNodeResultCount`/`mrNodeResultCount` 徽章显示「N / 总数 个节点」（筛选态）或「N 个节点」，对应 doona「125 results」。
+  - sing-box 与 mirage-rs 双工作区同步实现（wsEl 双 ID 模式）。
+- **关键文件**：`app.js`、`index.html`、`i18n.js`（`gw_node_proto_all`）、`app.css`。
+- **验证**：新增 `test_node_table_phase15_wired`；115/115 单测 OK；--pre-build 门禁全绿；四文件热部署至 172.16.0.148（md5 全部一致）。
+
+---
+
 ## 2026-12-13 (DOONA-GROUPS-UX 文档 v3：基于截图实测解析的视觉对照)
 
 ### 文档：`DOONA-GROUPS-UX-2026-12-13.md` 升级 v3

@@ -1365,6 +1365,10 @@
                   <option value="all">All Sources</option>
                 </select>
                 <input type="text" id="gwNodeSearch" style="width:180px; height:30px; padding:4px 8px;" data-i18n-placeholder="gw_node_search_ph" placeholder="Filter nodes...">
+                <select id="gwNodeProtoFilter" style="width:auto; min-width:130px; height:30px; padding:4px 8px;" title="Protocol filter">
+                  <option value="all" data-i18n="gw_node_proto_all">All Protocols</option>
+                </select>
+                <span class="bento-pill" id="gwNodeResultCount" title=""></span>
                 <div class="row hidden" id="gwNodeBatchBar" style="gap:6px; padding-left:6px; border-left:1px solid var(--border);">
                   <span class="bento-pill" id="gwBatchSelCnt">0</span>
                   <button type="button" class="btn btn-secondary btn-sm" id="btnGwBatchEnable" data-i18n="gw_batch_enable">Enable</button>
@@ -1499,6 +1503,10 @@
                     <option value="all">All Sources</option>
                   </select>
                   <input type="text" id="mrNodeSearch" style="width:180px; height:30px; padding:4px 8px;" data-i18n-placeholder="gw_node_search_ph" placeholder="Filter nodes...">
+                  <select id="mrNodeProtoFilter" style="width:auto; min-width:130px; height:30px; padding:4px 8px;" title="Protocol filter">
+                    <option value="all" data-i18n="gw_node_proto_all">All Protocols</option>
+                  </select>
+                  <span class="bento-pill" id="mrNodeResultCount" title=""></span>
                   <div class="row hidden" id="mrNodeBatchBar" style="gap:6px; padding-left:6px; border-left:1px solid var(--border);">
                     <span class="bento-pill" id="mrBatchSelCnt">0</span>
                     <button type="button" class="btn btn-secondary btn-sm" id="btnMrBatchEnable" data-i18n="gw_batch_enable">Enable</button>

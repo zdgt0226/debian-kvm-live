@@ -4447,6 +4447,24 @@ class TestSplitRules(unittest.TestCase):
         self.assertIn("编译时该组将被跳过", js)
         self.assertIn("编译时被跳过", js)
 
+    def test_node_table_phase15_wired(self):
+        """Phase 1.5 quick wins (doona-lite parity): source-grouped node table
+        headers, protocol filter dropdown and result counter."""
+        html = (self.WEB_SHARE / "index.html").read_text()
+        js = (self.WEB_SHARE / "app.js").read_text()
+        css = (self.WEB_SHARE / "app.css").read_text()
+        self.assertIn('id="gwNodeProtoFilter"', html)
+        self.assertIn('id="mrNodeProtoFilter"', html)
+        self.assertIn('id="gwNodeResultCount"', html)
+        self.assertIn('id="mrNodeResultCount"', html)
+        self.assertIn("gwNodeGroupHeaderHtml", js)
+        self.assertIn("gw-node-grp-head", js)
+        self.assertIn("gw-node-grp-head", css)
+        # filter logic consumes the protocol select + change bindings exist
+        self.assertIn('wsEl("gwNodeProtoFilter", "mrNodeProtoFilter")', js)
+        self.assertIn('$("gwNodeProtoFilter").addEventListener("change", renderGwNodesTable)', js)
+        self.assertIn('$("mrNodeProtoFilter").addEventListener("change", renderGwNodesTable)', js)
+
     def test_create_urltest_group_quick_widget(self):
         """Quick-group widget backend: checked nodes -> manual-membership
         urltest group persisted to the active profile; the group becomes a

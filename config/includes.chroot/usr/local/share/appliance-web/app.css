@@ -1671,3 +1671,11 @@ select.ssel-open { border-color: var(--accent-bright) !important; }
     scroll-behavior: auto !important;
   }
 }
+
+/* Phase 1.5 (doona-lite parity): source-group header rows in the node table */
+.gw-node-grp-head td {
+  background: var(--surface-2);
+  border-top: 1px solid var(--border);
+  padding: 7px 10px 4px;
+  font-size: 12px;
+}
