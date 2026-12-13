@@ -4460,6 +4460,12 @@ class TestSplitRules(unittest.TestCase):
         self.assertIn("gwNodeGroupHeaderHtml", js)
         self.assertIn("gw-node-grp-head", js)
         self.assertIn("gw-node-grp-head", css)
+        # Regression (node rows vanished, only headers rendered): the row body
+        # inside filtered.forEach must PUSH to rowHtmls — a leftover map-era
+        # `return` would be discarded by forEach.
+        block = js.split("const rowHtmls = [];")[1].split('tbody.innerHTML = rowHtmls.join("");')[0]
+        self.assertIn("rowHtmls.push(`", block)
+        self.assertNotIn("return `", block)
         # filter logic consumes the protocol select + change bindings exist
         self.assertIn('wsEl("gwNodeProtoFilter", "mrNodeProtoFilter")', js)
         self.assertIn('$("gwNodeProtoFilter").addEventListener("change", renderGwNodesTable)', js)

@@ -24,6 +24,17 @@
 
 ---
 
+## 2026-12-13 (热修：Phase 1.5 节点行消失（仅分组头可见）)
+
+### 修复：`renderGwNodesTable` 节点行从未渲染
+- **原因**：Phase 1.5 将 `filtered.map(...).join("")` 转换为 `forEach` 时，回调体仍保留 map 时代的 `return \`<tr>…</tr>\`;`——**forEach 丢弃返回值**，节点行从未被 push 进 `rowHtmls`，只有分组头行被渲染。测试机症状：分组头带计数可见、节点不可见、无处可点。
+- **变更**：行体改为 `rowHtmls.push(\`…\`)`；`test_node_table_phase15_wired` 新增回归断言（forEach 块内必须含 `rowHtmls.push(` 且不得含 `return \``）。
+- **关键文件**：`app.js`、`tests/test_v4_appliance.py`。
+- **验证**：118/118 单测 OK；--pre-build 门禁全绿；热部署至 172.16.0.148（md5 `8f5ff2f3…` 一致）。
+- **教训**：map→forEach 转换必须同步把 `return` 改为 `push`；`node --check` 与结构断言无法捕获此类语义错误，后续集合转换类重构应补功能性断言。
+
+---
+
 ## 2026-12-13 (Phase 2：revision 乐观并发 + 组级 final 兜底)
 
 ### P4 乐观并发（honk If-Match 语义）

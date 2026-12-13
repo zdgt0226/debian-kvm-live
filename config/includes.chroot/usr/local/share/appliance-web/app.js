@@ -5330,7 +5330,10 @@
       const compatWarnTag = compat ? "" : `<span class="badge warn" title="${esc(L(`当前引擎 ${eng} 不支持 ${n.type}`, `${eng} does not support ${n.type}`))}">${L("不兼容", "Skip")}</span>`;
       const bestTag = isUrlBest ? `<span class="topo-tag lan" style="font-size:10px;">fastest</span>` : "";
 
-      return `
+      // Phase 1.5 hotfix: the row body lives inside filtered.forEach — pushing
+      // to rowHtmls (the old `return` was map-era code whose value forEach
+      // discards, which once left only group headers rendered).
+      rowHtmls.push(`
         <tr style="${isEnabled ? "" : "opacity:0.55;"}">
           <td class="no-label gw-td-pick"><label class="gw-cb-wrap" title="${esc(L("批量选中", "Select for batch"))}"><input type="checkbox" class="gw-node-pick" data-tag="${esc(n.tag)}" aria-label="${esc(L("选中节点", "Select node"))} ${esc(n.tag)}" ${isBatchPicked ? "checked" : ""}></label></td>
           <td class="no-label gw-td-on"><label class="gw-cb-wrap"><input type="checkbox" ${isEnabled ? "checked" : ""} onchange="window._toggleGwNodeGrp(${idx},'enabled',this.checked)"><span class="gw-cb-lbl">${L("启用节点", "Enabled")}</span></label></td>
@@ -5354,7 +5357,7 @@
               <button type="button" class="btn btn-danger btn-sm" onclick="window._delSbOut(${idx})">${L("删除", "Delete")}</button>
             </div>
           </td>
-        </tr>`;
+        </tr>`);
     });
     tbody.innerHTML = rowHtmls.join("");
 
