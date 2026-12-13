@@ -5139,6 +5139,12 @@
       }
 
       const countPill = subGrpCnt > 0 ? `${cnt} ${L("项", "items")}` : `${cnt} ${L("节点", "nodes")}`;
+      // honk's empty-subgroup diagnostic, surfaced explicitly: a zero-member
+      // urltest group is silently skipped at compile time, so warn before the
+      // user ships a dead group (same semantics as our zero-member skip).
+      const emptyWarn = cnt === 0
+        ? `<div class="alert warn" style="padding:4px 8px; margin-top:6px; font-size:11.5px;">${L("⚠ 空组：未匹配到任何节点，编译时该组将被跳过", "⚠ Empty group: no nodes match — this group will be skipped at compile time")}</div>`
+        : "";
 
       return `
         <div class="gw-ut-card ${isSelected ? "active" : ""}">
@@ -5150,6 +5156,7 @@
             <span class="bento-pill">${countPill}</span>
           </div>
           <div class="muted mono" style="font-size:11px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;" title="${esc(ruleLbl + (g.exclude ? ` | !${g.exclude}` : ""))}">${esc(ruleLbl)}${g.exclude ? ` · !${esc(g.exclude)}` : ""}</div>
+          ${emptyWarn}
           <div class="gw-ut-status mono" title="${esc(nowNode || "")}">${statusHtml}</div>
           <div class="gw-ut-actions">
             <button type="button" class="btn ${isSelected ? "btn-ok" : "btn-secondary"} btn-sm" onclick="window._selectGwNode('${escJsStr(g.tag)}')">${L("选用", "Use")}</button>
@@ -5623,12 +5630,18 @@
     const sample = res.tags.slice(0, 8).map((x) => `<span class="topo-tag ${grpSet.has(x) ? "lan" : ""}" style="font-size:10.5px;">${esc(x)}</span>`).join(" ");
     const more = res.tags.length > 8 ? ` <span class="muted mono">+${res.tags.length - 8}</span>` : "";
     const leafNote = leaves.length !== res.tags.length ? ` (${L(`展开 ${leaves.length} 节点`, `${leaves.length} leaf`)})` : "";
+    // honk's empty-subgroup diagnostic: make the zero-match case explicit
+    // instead of a silent "0 selected".
+    const emptyNote = res.tags.length === 0
+      ? `<div style="color:#fbbf24; font-size:11.5px; margin-top:4px;">${L("⚠ 当前无匹配节点——保存后该组将在编译时被跳过", "⚠ No nodes match — the group will be skipped at compile time")}</div>`
+      : "";
     box.innerHTML = `
       <div class="row-between" style="margin-bottom:${res.tags.length ? "6px" : "0"};">
         <span class="muted" style="font-size:12px;">${L("实时匹配结果", "Live Match Preview")}</span>
         <strong class="mono">${res.tags.length} ${L("项", "selected")}${leafNote}</strong>
       </div>
-      ${res.tags.length ? `<div class="row" style="gap:5px; flex-wrap:wrap;">${sample}${more}</div>` : ""}`;
+      ${res.tags.length ? `<div class="row" style="gap:5px; flex-wrap:wrap;">${sample}${more}</div>` : ""}
+      ${emptyNote}`;
   }
 
   if ($("gwGrpManualSearch")) $("gwGrpManualSearch").addEventListener("input", renderGwGroupManualList);

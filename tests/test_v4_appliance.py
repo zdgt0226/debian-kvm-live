@@ -4434,6 +4434,19 @@ class TestSplitRules(unittest.TestCase):
                 last = json.dumps(rules[-1])
                 self.assertIn("ai-target.com", last)
 
+    def test_empty_group_warning_wired(self):
+        """honk's empty-subgroup diagnostic: a zero-member urltest group must
+        be explicitly warned in both the group card and the editor preview
+        (matching our compile-time zero-member skip)."""
+        js = (TestSplitRules.WEB_SHARE / "app.js").read_text()
+        self.assertIn("renderGwUrltestGroups", js)
+        self.assertIn("updateGwGroupPreview", js)
+        # group card warning (cnt === 0 branch) + editor preview warning
+        self.assertEqual(js.count("emptyWarn"), 2, "empty-group warning must render in the card")
+        self.assertEqual(js.count("emptyNote"), 2, "empty-group warning must render in the preview")
+        self.assertIn("编译时该组将被跳过", js)
+        self.assertIn("编译时被跳过", js)
+
     def test_create_urltest_group_quick_widget(self):
         """Quick-group widget backend: checked nodes -> manual-membership
         urltest group persisted to the active profile; the group becomes a

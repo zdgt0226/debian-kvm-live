@@ -24,6 +24,20 @@
 
 ---
 
+## 2026-12-13 (honk/doona 策略组交互吸收：设计文档 + 空组显式诊断)
+
+### 设计文档：`DOONA-GROUPS-UX-2026-12-13.md`（v2 修订版）
+- **原因**：用户要求参考 `/opt/reference/honk` 的前端设计（尤其策略组添加/修改方案）吸收进透明代理模块交互。honk 仓库不含前端源码（其 UI 为独立项目 doona/zashboard），但 `groups.md`/`api.md` 完整定义了策略组语义与编辑 API 契约。
+- **变更**：逐行核实现状后修正 v1 误判——实时成员预览（`updateGwGroupPreview`）、interval/tolerance/每组测试 URL（`gwGrpUrl/gwGrpInterval/gwGrpTol`）、嵌套组显示（`renderGwUrltestGroups` 卡片）**均已存在**；真正缺口收敛为 honk `empty-subgroup` 式空组显式诊断（本次落地）与 Phase 2 后端项（revision/If-Match 并发控制、组级 final）。明确不吸收 score/exit 链/双栈独立选择（引擎不匹配）。
+- **关键文件**：`docs/designs/DOONA-GROUPS-UX-2026-12-13.md`。
+
+### 功能：空组显式诊断（honk empty-subgroup 语义）
+- **原因**：零成员 urltest 组在编译期被静默跳过，用户无感知；honk 将 `empty-subgroup` 作为一等诊断。
+- **变更**：组卡片 `renderGwUrltestGroups()` 在 `cnt === 0` 时渲染「⚠ 空组：未匹配到任何节点，编译时该组将被跳过」警示条；编辑器预览 `updateGwGroupPreview()` 零命中时追加同语义提示。
+- **验证**：新增 `test_empty_group_warning_wired`；114/114 单测 OK；--pre-build 门禁全绿；热部署至 172.16.0.148（md5 一致）。
+
+---
+
 ## 2026-12-12 (分流规则融入路由模块 + 快速组建测速组 + 开源字体 Inter)
 
 ### 1. 分流规则弹窗化：入驻「路由分流与规则集」模块作为高级选项
