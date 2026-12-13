@@ -24,6 +24,18 @@
 
 ---
 
+## 2026-12-13 (v4.7.7 镜像重烘：含 TDZ 修复 + 分流升级 + 字体 + Phase 1/1.5/2 + 节点行热修)
+
+### 变更
+- 旧 `debian-kvm-v4.7.7-amd64.img.gz`（sha256 `cdae69f2…`）早于多个已验证提交，按 §5.4.2 执行 `lb clean && lb build` 全量重烘（日志 `build-20261213-110420.log`），新镜像 sha256 **`eb67a828c7fb506b7f55a2f4dcee4f5fe133451a741f410aaeddef786c85cac4`**（259 MB）。
+- squashfs 内容抽检（unsquashfs 单文件提取）：`app.js` md5 `8f5ff2f3…`（与源码/测试机三方一致，含节点行热修）、`gw_profile.py` 含 `expected_revision`（5 处）、`sb_compile.py` 含 `final_ok`（2 处）、Inter 字体三件齐全。
+
+### 验证
+- 全量 `verify-release.sh` **14 项 ALL PASSED**（含「镜像新于 squashfs」「squashfs ≤ 320 MiB」）。
+- 测试机 172.16.0.148 仍为热补丁运行（重启回退 v4.7）；永久固化需用户确认后刷盘。
+
+---
+
 ## 2026-12-13 (热修：Phase 1.5 节点行消失（仅分组头可见）)
 
 ### 修复：`renderGwNodesTable` 节点行从未渲染
