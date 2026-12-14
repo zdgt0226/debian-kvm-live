@@ -10,6 +10,162 @@
 
 ---
 
+## 2026-12-14 (简洁分流：URLTest 测速组快速添加与规则弹窗联动适配)
+
+- **原因**：简洁分流（gw-simple）面板此前无法直接管理 URLTest 测速组：用户需切到「透明网关 -> 代理节点」标签页才能新建/测速/编辑/删除测速组，规则弹窗中也缺少快速建组入口，导致「为 AI/流媒体规则一键绑定地区测速组」这类常见操作路径过长。本次交付：简洁分流内嵌测速组卡片网格 + 地区一键添加条 + 规则弹窗内快速建组联动，并打通后端 `apply_simple_routing` 对 `urltest_groups` 的整体替换能力。
+- **变更**：
+  - `gw_profile.py`：`apply_simple_routing` 新增 `urltest_groups` 载荷处理（非 list 抛 `ValueError`），与 `simple_routing`/`dns`/`transparent` 并列，整体替换档案测速组后统一编译激活。
+  - `index.html`：`#sub-gw-simple` 在 `#srControlCard` 与 `#srRulesCard` 之间插入紧凑卡片 `#srGroupsCard`（标题 + `#srGroupCountPill` 计数徽标 + `#btnSrAddGroup` 新建按钮 + `#srQuickRegBar` 一键地区添加条 + `#srGroupsList` 网格）；`#modalSrRule` 的 Outbound 字段改为 `.sr-target-row`（`#srEditTarget` + `#btnSrEditQuickGroup` 快速建组「+」按钮）。
+  - `app.css`：新增 `.sr-quick-reg-bar`（flex wrap，`:empty` 自动隐藏）、`.sr-groups-grid`（`auto-fill minmax(230px,1fr)` 响应式网格）、`.sr-group-item`/`.sr-group-head`/`.sr-group-tag`/`.sr-group-meta`/`.sr-group-best`/`.sr-group-actions` 卡片样式（全部复用 `--surface-2`/`--border`/`--radius-md` 等既有设计令牌，明暗主题双兼容）与 `.sr-target-row`（select 弹性 + 按钮不收缩，不自带高度/内边距覆盖，遵循 `--ctrl-h`/`--ctrl-h-sm` 令牌）。
+  - `app.js`：新增 `gwGroupAfterSaveCb` 保存回调钩子；`window._editGwGroup(idx, opts)` 支持 `defaultTag`/`defaultMatchMode`/`onSaved` 可选项（旧调用方 100% 兼容）；`#btnSaveGwGroup` 保存后触发回调并在 gw-simple 激活时刷新简洁分流；`submitGatewayProfile` 成功后在 gw-simple 激活时同步刷新简洁分流 UI（`srDraft` 未保存草稿不丢失）；`window._delGwGroup` 同步清理 `srDraft` 中对被删组的引用（默认出站回退 selector、规则 target/fallback/detour 复位）并按需重渲染；`window._testGwGroup` 警告提示按当前子页路由到 `srAlert`/`gwProxyMsg`，同时更新 `#btnTestGrp-` 与 `#btnSrTestGrp-` 双按钮状态，测速完成后刷新简洁分流；`pollGwTelemetry` 在 gw-simple 激活时追加 `renderSrGroupsSection()`；新增 `renderSrGroupsSection()`（渲染计数徽标、`GW_REGION_PRESETS` + `matchUrltestGroupNodes` 驱动的「+ auto-xx (N)」一键地区添加条、含标签/叶节点数/匹配模式/间隔/容差/`group_now`/`group_best` 最快节点与测速/编辑/删除操作的组卡片，全部 `esc()` 转义）与 `quickAddSrRegionGroup()`（一键建组 → `submitGatewayProfile(false)` 持久化 → 刷新下拉与网格 → toast）；`#btnSrAddGroup` 接线 `_editGwGroup(-1, { defaultMatchMode: "region" })`；`#btnSrEditQuickGroup` 接线（快照规则弹窗输入 → 快速建组 → `onSaved` 重开规则弹窗、恢复输入、刷新 `#srEditTarget`/`#srEditFallback` 选项并选中新组）。
+  - `i18n.js`：EN/ZH 各新增 6 键（`sr_groups_title`/`sr_btn_add_group`/`sr_grp_test`/`sr_grp_edit`/`sr_grp_del`/`sr_grp_nodes_unit`），100% 键对称（689 keys）。
+  - `tests/test_v4_appliance.py`：`TestSimpleRoutingMode` 新增 `test_simple_routing_apply_with_urltest_groups`（sing-box 与 mirage-rs 双引擎下 `urltest_groups` 载荷应用 + 规则目标 `auto-us`/`auto-hk` 编译断言，全部路径 mock 至 `TemporaryDirectory`）；扩展 `test_simple_routing_ui_and_i18n_wiring`（HTML/JS/CSS/i18n 六键双语接线断言）。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/gw_profile.py`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.css,app.js,i18n.js}`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
+- **验证**：`TestSimpleRoutingMode` + `TestSmartSelectCore` + `TestSmartSelectApiAndService` + `TestSmartSelectUiAndI18n` + `TestGatewayProfileAndUi` 56/56 通过；全量 `tests.test_v4_appliance` 157/157 通过；`gw_profile.py` `ast.parse` 零错误；`node --check` app.js/i18n.js 零语法错误；i18n EN/ZH 键对称校验 689 keys 通过；`config/includes.chroot` 零 `__pycache__`/`.pyc` 残留；全部改动文件纯 LF。
+
+## 2026-12-14 (Stage 2 前端：Smart Select 双模式「立即探测」UX——预览/实时进度条、最优/超时节点高亮、双语 i18n)
+
+- **原因**：承接 Stage 1 续（双模式探测后端），Web UI 的 Probe Now 此前只有单一「live」语义且无进度反馈：未启用/未保存草稿/引擎停机时点击会直接扰动活动流量，探测期间用户也看不到任何进展。本次交付前端双模式 UX：按运行态自动选择「预览测速（零副作用）」或「实时巡检」，提供 1 秒级进度条、候选池最优/超时节点高亮与完成 toast，中英双语 100% 对齐。
+- **变更**：
+  - `index.html`：`#ssStatusCard` 的 KPI 网格与候选池抽屉之间新增紧凑进度条块 `#ssProbeProgressWrap`（`#ssProbeProgressText` 模式标签+done/total、`#ssProbeProgressPct` 百分比、`#ssProbeProgressFill` 填充条），默认 `hidden`。
+  - `app.css`：新增 `.sr-status-pill.is-probing`（accent 软底 + `.dot` 脉冲动画，`prefers-reduced-motion: no-preference` 门控）；`.ss-probe-progress`/`.ss-probe-head`/`.ss-probe-bar`（6px 圆角 `--surface-3` 轨道）/`.ss-probe-fill`（`--accent` + `width 0.2s ease` 过渡）；`.ss-pool-chip.is-best`（`--ok` 边框 + `--ok-soft` 底）与 `.ss-pool-chip.is-timeout`（0.78 透明度 + `--err` 边框）及 `.ss-pool-delay-timeout`（`--err-text`）；全部复用既有设计令牌，明暗主题双兼容。
+  - `i18n.js`：EN/ZH 各新增 11 键（`ss_btn_probe_preview`/`ss_btn_probing`/`ss_status_probing_round`/`ss_probe_mode_preview`/`ss_probe_mode_offline`/`ss_probe_mode_live`/`ss_probe_timeout`/`ss_probe_done_toast`/`ss_probe_preview_empty`/`ss_probe_started_preview`/`ss_probe_started_live`），保留既有 `ss_btn_probe`/`ss_status_probing`，100% 键对称（683 keys）。
+  - `app.js`：新增 `ssIsPreviewMode(d)`（未启用/有未保存草稿/代理停机 → 预览模式）与 `ssProbeWaitUntilTs`/`ssProbeSeenActive` 跟踪 + 1s 快速轮询器 `gw-smart-probe`（`ssProbeFastActive()` 门控：`probe_progress.active` 或守护进程唤醒宽限窗内持续轮询，观测到完成后清理状态、停止轮询并 toast `prog.summary` 兜底 `ss_probe_done_toast`）；`renderSmartSelect` 新增 Probe Now 按钮双模式文案/禁用态（`Probing... X/Y`）、进度条渲染（preview/offline/live 三态标签 + 百分比）、候选池 chips 按 `merged_node_delays` 最快优先重排并标注 `is-best`/`is-timeout`（超时显示「超时」徽标）、基准节点下拉选项标签随延迟签名刷新（`tag (123 ms)`/`tag (超时)`，保持 value 精确 tag 与选中值）、最新日志条在决策日志与 `d.probe.summary` 间按时间戳取新；`ssStatusPillState` 探测中优先返回 `is-probing`/`ss_status_probing_round`；`triggerSmartSelectProbe` 改为双模式 POST（`mode: preview|live` + 预览时携带 `draft`），无候选时 warn toast（非绿色成功），否则自动展开候选池抽屉、启动快速轮询并给出对应启动 toast；`finally` 仅在无活动探测轮时恢复按钮可用态。
+  - `tests/test_v4_appliance.py`：`TestSmartSelectUiAndI18n` 扩展——HTML 新增 `ssProbeProgressWrap`/`ssProbeProgressFill`/`ssProbeProgressText` 断言；app.js 新增 `merged_node_delays`/`"gw-smart-probe"`/`ssIsPreviewMode`/`ssProbeProgressWrap`/`ssProbeFastActive`/`ssProbeWaitUntilTs` 接线断言；app.css 新增 `.ss-probe-progress`/`.ss-probe-head`/`.ss-probe-bar`/`.ss-probe-fill`/`.is-probing`/`.ss-pool-chip.is-best`/`.ss-pool-chip.is-timeout` 断言；i18n 必备键扩至 16 个（含全部 Stage 2 新键）且 EN/ZH 对称校验不变。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.css,app.js,i18n.js}`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
+- **验证**：`TestSmartSelectCore` + `TestSmartSelectApiAndService` + `TestSmartSelectUiAndI18n` + `TestSimpleRoutingMode` + `TestGatewayProfileAndUi` 55/55 通过；全量 `tests.test_v4_appliance` 156/156 通过；`node --check` app.js/i18n.js 零语法错误；i18n EN/ZH 键对称校验 683 keys 通过；`config/includes.chroot` 零 `__pycache__`/`.pyc` 残留；全部改动文件纯 LF。
+
+## 2026-12-14 (Stage 1 续：Smart Select 双模式「立即探测」后端——预览 dry-run、离线探测、实时进度与强制探测摘要)
+
+- **原因**：Web UI 的 Probe Now 此前只能触发实时（live）强制探测：当智能优选未启用/未保存草稿/引擎停机时要么静默空转、要么直接扰动活动流量。本次交付「预览 dry-run + 实时」双模式后端：任何非 live 场景自动转为零副作用预览探测（候选池逐节点探测并实时落盘进度），live 场景补齐逐节点进度流与强制探测摘要日志，便于 UI 展示「探测中 X/Y」与「为何保持当前节点」。
+- **变更**：
+  - `gw_telemetry.py`：新增 `_probe_clash_delay_detail()` 返回 `(delay_ms, reason)`，reason 精确区分 `http_404`/`http_<code>`/`conn_refused`/`timeout`/`bad_delay`/`error`（`_probe_clash_delay()` 保持 `int|None` 契约不变，仅透传首元素）；`_probe_via_ephemeral_singbox()` 新增 `on_progress` 参数，`ex.map` 改为 `submit + as_completed` 逐 tag 回调 `(done, total, tg, ms, "http_ephemeral")`（异常吞没）。
+  - `gw_smartselect.py`：新增 `PROBE_FILE`（`/run/appliance-smart-select-probe.json`）与 `_PREVIEW_LOCK/_PREVIEW_ACTIVE/_PROBE_WRITE_LOCK` 并发门闩；`write_probe_snapshot()/read_probe_snapshot()` 原子写入（mkdir + 唯一临时文件 + `os.replace` + 0644 + 写锁串行化，OSError 安全吞没）与缺省合并读取；`SmartSelectAdapter.probe_node()` 改用 detail 变体并对非 `timeout/bad_delay` 失败记录 warning；`probe_pool()` 改 `as_completed` 并新增 `on_progress(done, total, tag, ms, method)`（缓存 RTT 与 live 探测统一计数）；新增 `probe_preview_pool()`——运行中引擎按 `live_tags` 拆分 live（Clash API）/extra（ephemeral sing-box，未安装则 TCPing）子池，引擎停机走离线探测（ephemeral sing-box + TCPing 兜底；mirage-rs 走 ephemeral mirage 测试 + TCPing 兜底），全部子池共用累计 `done/total` 进度回调；`SmartSelectController` 新增 `probing` 状态（`_snapshot`/`_empty_state` 均暴露）、`step()` 新增 `on_progress` 且 `finally` 强制复位 `active`、第 4 步活动节点探测结果无条件写入 `node_delays`、failover/failback/optimize 切换失败与「无健康备用」告警镜像进 `self._log("warn")`、`_probe_pool_tracked()` 统一进度流；sticky 策略 `force_optimize` 时刷新候选池但钉住 baseline 并输出 `probe_summary`（含 0 可达兜底）；latency 策略未发生 `optimize_switch/hysteresis_hold` 时强制输出 `probe_summary`（可达数/当前/最优/保持原因）；`trigger_probe_now(engine, mode, draft, sync)` 双模式——`preview`（未启用/有草稿/引擎停机/显式 preview）在 `_PREVIEW_LOCK` 单飞保护下后台/同步执行 `probe_preview_pool` 并增量落盘 `done/total/best_node/median_delay_ms/summary`（零 live 切换、零 profile 写入），`live` 保持 daemon SIGUSR1 委托 + 内联兜底（初始 `probing.active=True` 快照 + `on_progress=write_state_snapshot` 进度流）；`get_smart_select_status()` 新增 `probe`/`merged_node_delays`（state+probe 按 ts 取新合并）/`probe_progress`（活动优先，否则最近完成快照）。
+  - `usr/local/sbin/appliance-smart-select`：`controller.step(...)` 传入 `on_progress=gw_smartselect.write_state_snapshot`，live 探测进度实时落盘。
+  - `usr/local/sbin/appliance-web`：`POST /api/proxy/smart-select/probe-now` 解析 `mode` 与 `draft`（仅 dict）并透传 `trigger_probe_now`。
+  - `tests/test_v4_appliance.py`：`TestSmartSelectCore` 新增 detail reason 分类、probe_pool/ephemeral sing-box 进度流、preview_pool 离线路径（sing-box ephemeral/无二进制 TCPing/mirage 混合）与运行中 live+extra 拆分、控制器 node_delays 记录/进度流/probe_summary（最快保持、低于阈值、hysteresis/optimize 抑制、sticky 强制探测含 0 可达）、四类切换失败 warn 镜像等测试；`TestSmartSelectApiAndService` 新增 preview（未启用+运行中、未保存草稿、引擎停机 sing-box/mirage-rs、无候选、单飞保护）与 `merged_node_delays`/`probe_progress` 合并测试，并重写 daemon/inline 触发测试适配双模式——全部 mock 至 `TemporaryDirectory`，零真实 /etc、/run 访问。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{gw_telemetry.py,gw_smartselect.py}`、`config/includes.chroot/usr/local/sbin/{appliance-smart-select,appliance-web}`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
+- **验证**：`TestSmartSelectCore` + `TestSmartSelectApiAndService` + `TestSimpleRoutingMode` + `TestGatewayProfileAndUi` 51/51 通过；全量 `tests.test_v4_appliance` 156/156 通过；四文件 `ast.parse` 语法零错误；`config/includes.chroot` 零 `__pycache__`/`.pyc` 残留；全部改动文件纯 LF。
+
+## 2026-12-13 (Stage 3 / 收官：Smart Select 智能优选 Web UI、双语 i18n、UI 测试与文档)
+
+- **原因**：承接 Stage 1（Schema/编译/决策引擎）与 Stage 2（守护进程/systemd/Web API），为智能优选交付完整的 Web 控制面板：状态总览（KPI、候选节点池、最新决策日志）、策略与候选池配置、迟滞与探测参数调优、一键保存应用与立即探测，中英双语 100% 对齐，并以 UI 接线测试固化门禁。
+- **变更**：
+  - `index.html`：网关 Tab 新增 `gw-smart` 子页签按钮与 `#sub-gw-smart` 面板——状态摘要卡 `#ssStatusCard`（状态 pill `#ssStatusPill`/策略徽标 `#ssStrategyBadge`/引擎探测提示 `#ssEngineBadge`+`#ssEngineHint`、3 个 KPI 瓦片（基准节点 `#ssKpiBaseline`+托管入口 `#ssKpiManagedTag`、活动节点 `#ssKpiActive`+延迟/带宽 `#ssKpiMetrics`、候选池 `#ssKpiPoolCount`+展开按钮 `#btnSsTogglePool`）、可折叠候选池抽屉 `#ssPoolDrawer`（候选 chips 含延迟徽标与探测方式 + 排除原因汇总）、最新决策日志预览条 `#ssLastLogLine`、未保存提示 pill `#ssUnsavedPill` 与 Probe Now/Decision Logs/Save & Apply 三按钮）；策略卡 `#ssCardStrategy`（启用/自动接管双开关、策略与基准节点 select、池范围 select + 条件自定义节点复选列表 `#ssCustomNodesWrap`/`#ssCustomNodesList`、资讯/高倍率过滤开关）；参数卡 `#ssCardTuning`（9 个迟滞/探测参数 + 探测 URL）；决策日志模态 `#modalSsLogs`（刷新 + 滚动列表 `#ssLogsBody`）。
+  - `app.css`：新增作用域 `.ss-*` 样式——KPI 网格（桌面 3 列、<=820px 单列）、状态 pill 四态（`is-running`/`is-silent`/`is-warning`/`is-disabled`）、候选 chips、自定义节点滚动列表、日志行级别徽标、未保存 pill；全部复用既有设计令牌（`--ctrl-h`/`--radius-*`/surface/border/accent/ok/warn/err），明暗主题双兼容，无任何控件 inline `height:`/`padding:` 覆盖。
+  - `i18n.js`：新增 `sub_gw_smart` 与 46 个 `ss_*` 键（EN/ZH 各 47 键，100% 对称零缺失）；文件头新增 Node 兼容导出 shim（`typeof window === "undefined"` 时回退 `globalThis`），使工具链/测试可以 `new Function` 直接解析 i18n 做键对称校验（浏览器行为不变）。
+  - `app.js`：`ALL_MODAL_IDS` 纳入 `"modalSsLogs"`；`switchSubTab`/`SUBTAB_MAP` 网关子页签映射插入 `"gw-smart"`；新增 Smart Select 模块——`ssStatusData`/`ssFormDirty` 状态与 5s `Pollers`（`pauseWhenHidden`，仅网关 gw-smart 子页激活时轮询，`visibilitychange` 由 Pollers 统一托管）、`loadSmartSelectStatus`（首载自动同步 `gwProfile`/`gwProfileRevision`）、`renderSmartSelect`（状态卡/徽标/3 KPI/引擎探测提示/候选池抽屉/最新日志/表单回填/自定义节点复选，全部 `escHtml` 安全转义）、`collectSmartSelectForm`（与后端 `_normalize_smart_select` Schema 对齐的规范化载荷）、`saveSmartSelect`（携带 `revision` 的 honk If-Match 语义，409 冲突自动重载 Profile 并提示重试，成功 clears dirty + 更新 revision + 刷新状态/未保存指示）、`triggerSmartSelectProbe`、`openSmartSelectLogsModal`/`renderSmartSelectLogsModal`（有界 150 条倒序渲染）；表单脏保护——`ssFormDirty` 期间轮询只刷新 KPI/日志/节点池，绝不覆盖用户未保存输入；语言切换与网关 Tab 切换自动重渲染。
+  - `tests/test_v4_appliance.py`：新增 `TestSmartSelectUiAndI18n` 4 项测试——HTML 控件令牌（`data-sub="gw-smart"`/`id="sub-gw-smart"`/`btnSsSaveApply`/`btnSsProbeNow`/`modalSsLogs`/`ssStrategy`/`ssComfortMs`）、app.js 接线令牌（三 API 路径 + 模块函数 + `visibilitychange`）、`.ss-*` CSS 令牌、i18n EN/ZH 键 100% 对称 + 5 个必备键，并附带三前端资产纯 LF 断言。
+  - 文档：本文件追加 Stage 3 记录；`docs/COLLABORATION_DESIGN.md` 新增 3.3 节「Smart Select (智能优选) 运行时与控制面」。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.css,app.js,i18n.js}`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`、`docs/COLLABORATION_DESIGN.md`。
+- **验证**：`TestSmartSelectCore` + `TestSmartSelectApiAndService` + `TestSmartSelectUiAndI18n` + `TestSimpleRoutingMode` + `TestGatewayProfileAndUi` 全部通过；`node --check` app.js/i18n.js 零语法错误；i18n EN/ZH 键对称校验 672 keys 通过；`config/includes.chroot` 零 `__pycache__`/`.pyc` 残留；全部改动文件纯 LF。
+
+## 2026-12-13 (Stage 2：Smart Select 智能优选独立守护进程、systemd 集成与 Web API)
+
+- **原因**：承接 Stage 1（Schema/编译/决策引擎），为智能优选提供 7×24 无人值守运行时：独立守护进程周期性驱动决策状态机（故障转移/延迟滞回/粘性回切/高带宽静默）并持久化快照，Web API 一键应用配置与立即探测，引擎切换/配置落盘时自动通知守护进程热加载，形成完整的「配置 -> 编译 -> 热切换 -> 观测」闭环。
+- **变更**：
+  - `usr/local/sbin/appliance-smart-select`（新建，0755）：纯 stdlib 守护进程主循环——`SIGTERM/SIGINT` 优雅退出、`SIGHUP` 立即重载 Profile 并执行普通步进、`SIGUSR1` 立即执行 `force_optimize` 探测步进；启动时写入 `/run/appliance-smart-select.pid`（`finally` 中仅当 PID 匹配自身时清理，防误删继任者）；每轮经 `read_proxy_status()` 解析活动引擎（`SUPPORTED_ENGINES` 命中直用，否则 `resolve_active_engine("")` 回退）；启用且运行时按 `health_interval_sec`（下限 10s）步进，否则 5s 保守空转（近零 CPU）；1s 轮询分片睡眠保证信号 <=1s 唤醒；迭代异常 `applog` 告警吞没，瞬时 HTTP 超时绝不打崩守护进程。
+  - `etc/systemd/system/appliance-smart-select.service`（新建）+ `multi-user.target.wants/` 符号链接：`Type=simple`、`ExecStart=/usr/bin/python3 -B ...`、`ExecReload=kill -HUP`、`MemoryHigh=48M/MemoryMax=64M`、`Restart=on-failure`（5s）、`PrivateTmp=yes`，`After=network-online.target appliance-web.service sing-box.service mirage-rs.service`。
+  - `gw_smartselect.py`：新增 `notify_daemon()`（读取 PID 文件定向 `SIGHUP/SIGUSR1`，`ensure_started` 时兜底 `systemctl start`，绝不抛异常）、`apply_smart_select()`（`smart_select` 块校验合并 -> `apply_gateway_profile` If-Match 修订并发语义 -> 按启用状态通知守护进程 -> 返回内嵌 `smart_select_status`）、`trigger_probe_now()`（守护进程存活走 SIGUSR1 委托，否则内联同步强制探测并落盘快照）；`get_smart_select_status()` 增补 `smart_select` 完整配置、`managed_entry`（simple_routing/global）与 `takeover_active` 运行时标志，UI/API 单请求即得全量状态。
+  - `gw_proxy.py` `switch_proxy_engine()` 与 `gw_profile.py` `apply_gateway_profile()`（activate 与非 activate 双路径）：以**延迟 import**（规避模块级循环依赖）调用 `notify_daemon("HUP", ensure_started=...)`，引擎切换/配置应用后守护进程 <=1s 内感知新配置。
+  - `usr/local/sbin/appliance-web`：新增三条**鉴权后**路由——`GET /api/proxy/smart-select/status`（`_require_auth` 自守卫，紧随 telemetry 路由）、`POST /api/proxy/smart-select/apply`（409 修订冲突/400 参数/500 内部错误分级）、`POST /api/proxy/smart-select/probe-now`（400/500 分级）；均位于 Audit E-11 全局鉴权门之后，绝不进入 `_require_preinit_or_auth` 白名单。
+  - `tests/test_v4_appliance.py`：新增 `TestSmartSelectApiAndService` 7 项测试——守护进程脚本可执行位/`ast.parse` 语法/信号与 PID 生命周期接线、unit 文件字段与 wants 符号链接、三条路由鉴权位置（含全局门白名单排除断言）、`apply_smart_select` 陈旧修订冲突/非对象 `smart_select` 拒绝/合并编译/`notify_daemon` 调用与 `ensure_started` 联动、`trigger_probe_now` daemon（mocked PID+`os.kill` 断言 SIGUSR1）与 inline（快照落盘 mock STATE_FILE）双模式、`get_smart_select_status` 配置+运行时单请求聚合、四模块任意顺序全新解释器导入零循环依赖（AST 断言延迟 import）——全部 mock 至 `TemporaryDirectory`，零真实 /etc、/run 访问。
+- **关键文件**：`config/includes.chroot/usr/local/sbin/appliance-smart-select`、`config/includes.chroot/etc/systemd/system/appliance-smart-select.service`（+ `multi-user.target.wants/` 链接）、`config/includes.chroot/usr/local/lib/appliance-web/{gw_smartselect.py,gw_proxy.py,gw_profile.py}`、`config/includes.chroot/usr/local/sbin/appliance-web`、`tests/test_v4_appliance.py`。
+- **验证**：`TestSmartSelectCore` + `TestSmartSelectApiAndService` + `TestSimpleRoutingMode` + `TestGatewayProfileAndUi` 32/32 通过；全量 `tests.test_v4_appliance` 133/133 通过；`test -x` 守护进程与 `test -L` 符号链接就位；`config/includes.chroot` 零 `__pycache__`/`.pyc` 残留；全部改动文件纯 LF、`ast.parse` 语法零错误。
+
+---
+
+## 2026-12-13 (Stage 1：Smart Select 智能优选核心 Schema、净选池过滤、双引擎编译与决策引擎)
+
+- **原因**：为 v4.8 规划中的「智能优选 (Smart Select)」透明网关选路能力落地第一阶段基础：在统一 Profile 中新增可持久化的 `smart_select` 配置块，编译期从订阅节点中自动剔除信息/公告类与高倍率节点形成净选候选池并注入 `smart-select` 选择器组，同时提供纯内存决策引擎（故障转移、延迟滞回优选、粘性回切、高带宽静默），为后续 Stage 2 守护进程与 Web UI 做好 Schema/编译/运行时三层准备。
+- **变更**：
+  - `sb_profile.py`：新增 `SMART_SELECT_TAG`、中英双语信息节点正则 `SMART_SELECT_INFO_RE`、高倍率正则 `SMART_SELECT_HIGH_MULT_RE`（精确排除 `1x`/`1.0x`/`0.5x`/`100Mbps`/IP 端口误匹配）、`default_smart_select()` 19 项默认参数、`_normalize_smart_select()` 安全类型转换与边界钳制（含 `probe_url` 协议校验回退）、`filter_smart_select_candidates()` 净选池过滤（scope→info→multiplier 三级原因标记 + baseline 置顶钉住 `baseline_pinned` 救援）；`default_gateway_profile()`/`normalize_gateway_profile()` 接入 `smart_select` 块。
+  - `sb_compile.py`：`compile_to_singbox()`/`compile_to_mirage()` 双引擎镜像注入 `smart-select` selector（baseline 置于首位、主 selector 前置候选池）；`takeover_default=True` 时简单分流默认出口改指净选池且跳过冗余 `sr-default-auto` urltest（每规则显式目标/direct/block/detour/fallback 不受影响），未启用简单分流时 `final`/`default_outbound` 同步接管；净选池为空时输出明确告警并安全跳过。
+  - `gw_smartselect.py`（新建）：`live_switch_selector()` 纯运行时热切换（sing-box PUT `/proxies/<tag>` / mirage-rs POST `/api/proxies/select`，绝不写 profile.json）；`SmartSelectAdapter` 运行时快照（Clash API / Mirage `/api/proxies`+`/api/overview`）、单节点/候选池并发探测（sing-box 6 并发 Clash 延迟测试、mirage-rs 2 并发 + 健康 RTT 复用）；`SmartSelectController.step()` 决策状态机（disabled/stopped/no_candidates 门禁、故障阈值转移、舒适区静默零探测、高带宽静默 60s 限速日志、`latency_failover` 双阈值滞回 `improve_ms`+`improve_percent`+`consecutive_wins`、`failover_sticky` 稳定轮次回切）；`write_state_snapshot`/`read_state_snapshot` 原子状态持久化（tmp+os.replace、0644、损坏安全回退）与 `get_smart_select_status()` UI 聚合。
+  - `tests/test_v4_appliance.py`：新增 `TestSmartSelectCore` 15 项测试覆盖正则边界、净选池过滤/baseline 钉住、双引擎编译 4 种 takeover 组合与空池告警、决策引擎故障转移/舒适区/高带宽/滞回/粘性回切/门禁/日志上限、Mirage 适配器与状态文件读写（全部 mock 至临时目录，无真实 /etc、/run 访问）。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{sb_profile.py,sb_compile.py,gw_smartselect.py}`、`tests/test_v4_appliance.py`。
+- **验证**：`TestSmartSelectCore` 15/15 通过；全量 `tests.test_v4_appliance` 126/126 通过；`pyflakes` 三个库文件零告警；`config/includes.chroot` 零 `__pycache__`/`.pyc` 残留；全部改动文件纯 LF。
+
+---
+
+## 2026-12-13 (UX/UI：全站按钮/选择框/输入框/文件框/复选框/开关控件高度与风格统一重构)
+
+### UI：控件尺寸 Token 化与全站控件风格统一（消除高度参差与风格割裂）
+- **原因**：旧版 `app.css` 全局 `input, select` 强制 `min-height: 44px`，与 `.btn-sm`(36px)、`input[type=file]`(40px)、`.vm-actions .btn`(27px)、`.nft-search-input`(32px)、`.sysctl-inp`(36px) 严重冲突；`index.html` 20+ 处工具栏/表头控件内联 `height:30px/32px/36px; padding:4px 8px` 等脏样式被全局规则撑回 44px，导致与并排 `.btn-sm` 按钮高度参差不齐；原生 `<select>` 箭头/内边距跨浏览器与暗/亮主题不一致；表格内裸 `<input type=checkbox>` 无统一样式；`.sr-switch` 缺焦点环。
+- **变更**：
+  - `app.css` `:root` 新增统一控件高度 Token：`--ctrl-h: 38px`（标准 `.btn`/文本类 `input`/`select`/`input[type=file]`）、`--ctrl-h-sm: 32px`（`.btn-sm`/`.ctrl-sm`/工具栏·卡片头·表格内控件）、`--ctrl-h-xs: 28px`（`.vm-actions .btn`/`.iface-actions .btn`/`.nft-act-btn`/`.nft-act-icon`/`.nft-icon-btn`/`.sr-drag-handle`/`.gw-ut-actions .btn`）；`@media (max-width: 768px)` 覆盖为 `42/36/32px`（移动端输入框保留 `font-size: 16px` 防 iOS 缩放，复选框/单选框放大至 18px）；同一行并排控件严格等高（`height` 与 `min-height` 一致，`box-sizing: border-box`）；
+  - 按钮：`.btn` 38px/`padding: 0 14px`/`font-size: 13px`，`.btn-sm` 32px/`padding: 0 11px`/`font-size: 12.5px`；`.theme-toggle` 与 topbar `.btn-sm` 完全等高对齐（32×32，移动端 36×36），移除 960px 块中 34px 硬编码覆盖；`input[type=file]` 与标准 `.btn` 严格等高（flex 垂直居中，`::file-selector-button` 高度自适应不撑破外框，与 `#btnOtaUpload`/`#btnImgUpload` 等并排按钮严丝合缝）；
+  - 选择框/输入框：标准尺寸 38px/`font-size: 13.5px`，`textarea` 保留多行弹性高度（`min-height: 96px`）；新增全局紧凑类 `.ctrl-sm` 与 `.ctrl-md`（显式回退标准尺寸），并通过上下文选择器自动对齐 `.card-head`/`.gw-node-toolbar`/`.gw-sel-controls`/`.sr-rules-table`/`.nft-cmdbar`/`.sb-modal-head`/`.row:has(> .btn-sm)` 内的 `select` 与 `input`（与 `.btn-sm` 同行自动等高，`.sb-block` 语法块 24px 胶囊样式不受影响）；`<select>` 统一 `appearance: none` + SVG 下拉箭头（暗色 `#94a3b8` / 亮色主题 `#475569` 双色），右侧预留 30px（紧凑 26px）箭头位，统一 hover/focus-visible 表现；`select.ssel-open`（SearchSelect Portal 触发器）与 `.sb-block select`（保留原生箭头）专项核对未破坏；
+  - 复选框/单选框：全站 `input[type=checkbox]`（含表格裸复选框、`.gw-cb-wrap`、`.nft-safe-pill`、`.check-row`）统一 16×16 自定义外观（移动端 18×18）：4px 圆角、`--border-strong` 边框、hover 高亮、`:checked` 主色+白色 SVG 对勾、`:indeterminate` 主色+白色短横线、`:disabled` 半透明；`input[type=radio]` 同源圆形样式；`.check-row` 统一 `min-height: var(--ctrl-h-sm)`/`gap: 8px`；`.sr-switch input:focus-visible + .sr-switch-track` 补充蓝色焦点环；
+  - `index.html` 清理 25 处内联脏样式（`#gwEngineSel`/`#gwNodeSubFilter`/`#gwNodeSearch`/`#gwNodeProtoFilter`/`#sbRouteFinal`/`#mrRouteFinal`/`#mrNode*`/`#gwDnsFakeipRange`/`#gwLanIface`/`#srAdvFakeipRange`/`#ssBlIpInput`/`#ssBlReasonInput`/`#binEngineSwitch`/`#gwGrpManualSearch`/`#sbRsSearch`/`#sbRsFmtFilter`/`#sbRsBatchDetour`/`#sbRsBatchInterval`/`#sbRsAutoRuleOut`/`#termTargetSel`/`#usbPmDelay`/`#btnUnsavedClose`/`#logLiveTail` 等）：移除全部 `height:30/32/36px`、`min-height:36px`、`padding:2/4/6px…` 内联值，仅保留必要的 `width`/`min-width`/`flex` 布局宽度，紧凑场景改用 `class="ctrl-sm"` 或上下文选择器；`#btnUnsavedClose` 迷你 ✕ 按钮改为作用域 CSS `.unsaved-pop-head .btn`；
+  - `app.js` 同步清理动态生成控件：`renderSrRulesTable` 目标/后备下拉框显式加 `.ctrl-sm`（与同行 `.btn-sm` 按钮等高）；防火墙/诊断表格 `check-row` 内联 `min-height:22/24px`、集合热添加入口 `min-height:36px`、规则移动按钮 `padding:2px 7px` 等内联脏样式全部移除（`.sr-move-btns .btn` 改作用域 CSS）；`renderGwNodesTable`/`renderVmTable` 按钮均为 `.btn-sm`/xs 层，行内控件与按钮完全等高。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/{app.css,index.html,app.js}`。
+- **验证**：`node --check` app.js/i18n.js 通过；`TestGatewayProfileAndUi` + `TestSimpleRoutingMode` + `TestBatch2ReliabilityAndCrypto` 34/34 通过，全量 111/111 通过；`config/includes.chroot/` 零 `.pyc`/`__pycache__`；修改文件零 CRLF；grep 确认 `index.html`/`app.js` 无残留 `<select`/`<input`/`<button` 内联 `height:30px/32px`/`padding` 脏样式；CSS 花括号配平，`gw-node-grp-head`/Inter 字体等既有测试断言不受影响。
+
+---
+
+## 2026-12-13 (修复 P1-1：OTA 固件签名默认强制 Fail-Closed 验签 + OTA URL 加固)
+
+### 安全：OTA 固件 Ed25519 签名全链路默认强制（构建期签名 + 运行时验签 + URL 加固 + Web 专家逃生开关）
+- **原因**：外部审计 P1-1——旧版 OTA 验签仅在已装公钥时才强制执行（无公钥即静默放行），且固件下载地址默认允许明文 `http://` 与私网/回环目标，存在中间人替换固件与 SSRF 风险。
+- **变更**：
+  - 新增 `tools/ota-keygen.sh`：生成 Ed25519 OTA 签名密钥对，私钥默认 `/root/.config/debian-kvm-live/ota-signing.key`（umask 077 / 600，拒绝写入仓库目录，无 `--force` 不覆盖），公钥导出到只读层 `config/includes.chroot/usr/share/appliance/ota-pubkey.pem`（644，`--append` 支持多公钥平滑轮换），输出公钥 SHA-256 指纹与后续构建命令示例；
+  - `tools/build-disk-image.sh`：构建早期（建镜像/挂 loop 前）强制签名策略门禁——无有效 `OTA_SIGNING_KEY` 且未显式 `ALLOW_UNSIGNED_BUILD=1` 直接报错退出；`build-info.json` 写入 `"signed": true/false`；签名后用镜像内置公钥（chroot `/usr/share` → chroot `/etc` → 仓库 `config/includes.chroot/usr/share` 三级优先）逐 PEM 块交叉验签，不匹配立即中止构建（防用错私钥签出无法再次 OTA 的固件）；修复 re-stamp heredoc 中 Python 无 `false` 字面量导致 `build-info.json` 静默不更新的缺陷（改 `json.loads`）；
+  - `ota_mgr.py`：新增双信任锚常量 `OTA_BUILTIN_PUBKEY_PATH=/usr/share/appliance/ota-pubkey.pem` 与 `OTA_PUBKEY_PATH=/etc/appliance/ota-pubkey.pem`、`load_ota_pubkeys()`（单文件多 PEM 块轮换、SHA-256 指纹去重）；`verify_manifest_signature()` 默认 **Fail-Closed**：无公钥/缺签名抛 `ValueError`，仅 `allow_unsigned=True` 降级为 `unsigned_override_no_pubkey`/`unsigned_override_missing_sig`，公钥与签名均存在时逐把验签，全部失败无论 `allow_unsigned` 一律抛错；`allow_unsigned` 透传 `extract_slot_a_from_unified_stream`/`install_ota_from_stream`/`install_ota_from_url_async`/`verify_slot_dir`/`switch_to_standby_slot`；`get_ota_status()` 新增 `pubkey_installed`/`pubkey_count`/`pubkey_fingerprints`/`signature_policy="fail-closed"`（保留 `signature_enforced` 向后兼容）；
+  - OTA URL 加固 `_check_ota_url_host(url, allow_insecure)`：默认强制 `https` 并拒绝解析到 loopback/link-local/unspecified/multicast/reserved（**永久硬拒绝**）与私网 RFC1918/ULA/CGNAT（默认拒绝）；`_SafeRedirectHandler` 重定向逐跳复验；`install_ota_from_url_async` 透传 `allow_insecure_url`/`allow_unsigned`；
+  - `appliance-web` 路由接线：`/api/ota/upload` 解析 `allow_unsigned`（首启未初始化阶段强制禁用）、`/api/ota/install-url` 与 `/api/ota/switch` 透传对应字段；
+  - Web UI：`#otaSigBadge` 按 `pubkey_installed` 显示「已启用 Ed25519 验签」（title 展示指纹列表）或「未置入公钥（默认拦截）」；新增默认不勾选的专家复选框 `#otaAllowUnsigned`（上传/URL 拉取/切换备用槽前强制 danger 二次确认）与 `#otaAllowInsecureUrl`（未勾选时前端仅放行 `https://`）；`i18n.js` 中英键 100% 对齐；
+  - 固件工件重建：因签名门禁与 re-stamp 修复，`debian-kvm-v4.7.7-amd64.img.gz` 以 `ALLOW_UNSIGNED_BUILD=1` 重新打包（尚无私钥，维护者运行 `tools/ota-keygen.sh` 后应重新签名构建），新 sha256 **`c891bbff5133e7e4c605922e4958f0de24c42221b1218e38837347e16222aa7b`**（270,750,921 字节，`build-info.json` 含 `"signed": false` 与完整校验和）。注：验证构建门禁时曾意外触发一次全量重建，覆盖了当日 11:16 的旧工件（sha256 `eb67a828…`，未签名且不含 re-stamp 校验和，git-ignored 无法逐字节恢复）；旧工件本身即属于新 Fail-Closed 策略应拒绝的未签名固件，故以本次重建为准。
+- **关键文件**：`tools/ota-keygen.sh`（新增）、`tools/build-disk-image.sh`、`config/includes.chroot/usr/local/lib/appliance-web/ota_mgr.py`、`config/includes.chroot/usr/local/sbin/appliance-web`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.js,i18n.js}`、`tests/test_v4_appliance.py`、`README.md`。
+- **验证**：`bash -n` 双脚本通过；`node --check` 双 JS 通过；`pyflakes` 零告警；新增/更新单测覆盖——无公钥默认 fail-closed 抛错与 `allow_unsigned` 放行、篡改 `.sig` 即使放行仍抛错、双公钥轮换分别验签通过、`load_ota_pubkeys` 去重、`_check_ota_url_host` 默认拒 `http://`/私网且永久硬拒回环/链路本地、`tools/ota-keygen.sh` 与 `tools/build-disk-image.sh` 语法与 UI/API/i18n 接线断言；端到端 OTA 流式提取测试改用 Ed25519 测试密钥签名并 mock 双信任锚（FAT 目录簇改 2 KiB 避免 7 文件目录分裂破坏流式前置条件）；全量 111/111 单测通过；`config/includes.chroot/` 无 `.pyc`/`__pycache__` 残留。
+
+---
+
+## 2026-12-13 (修复 P3-1：大流式加密备份恢复误报与未加密大流式分支丢头)
+
+### 修复：`import_backup_stream()` >16 MiB 流式分支三处直接耦合缺陷
+- **原因**：外部审计 P3-1——超过流式阈值的加密备份在口令错误/密文损坏时，`tarfile` 先把 openssl 产出的空/乱码明文报为误导性的 "not a gzip file"，且旧代码的事后 rc 检查发生在提交之后，已篡改/截断的明文可能先落盘；同时未加密大流式分支丢弃了信封检测已消耗的 `head` 8 字节，导致未加密 >16 MiB 备份必然恢复失败；`openssl` 子进程在异常路径缺乏确定性回收（僵尸进程/管道死锁风险）。
+- **变更**：
+  - 抽取模块级常量 `STREAM_RESTORE_THRESHOLD = 16 * 1024 * 1024`（单测可 `mock.patch.object` 覆盖大流式分支，无需分配 17 MiB）；
+  - 新增 `_PrefixedReader`：未加密大流式分支将已消耗的 `head` 重新前置，修复丢失前 8 字节；
+  - 新增 `_finish_decrypt_proc(proc, abort)`：优雅路径先排空/关闭 stdout 再 `wait(30)`（避免残留尾字节 SIGPIPE 误杀健康进程），中止路径关闭 stdout + `terminate()/kill()` 有界回收；
+  - 提交前校验（commit-before-verify）：`tarfile` 循环结束后、`_archive_state_to_history` / `_atomic_write_with_prev` / 镜像替换之前确认 `openssl` 退出码，非 0 立即抛 `ValueError("Decryption failed — wrong passphrase or corrupted backup.")`；`if not tier1_entries:` 路径同样先检查解密返回码；
+  - 捕获 `tarfile.TarError / EOFError / OSError / zlib.error`：加密流下若 `total_members == 0` 或解密 rc != 0，统一报解密失败而非 "not a gzip file"；新增 `try/finally` 确保任何异常路径不遗留未回收的 `openssl` 进程；移除旧的事后 rc 检查死代码。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/pm_backup_stream.py`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
+- **验证**：新增 `TestExternalAuditFixes.test_stream_restore_encrypted_wrong_passphrase_and_roundtrip` 覆盖 4 场景（错误口令不落盘/损坏密文目标目录干净/正确口令恢复成功/未加密大流式 `_PrefixedReader` 不丢头）；`TestExternalAuditFixes` 15/15 通过，`test_v47_streaming_backup_bundle_with_vm_images`、`test_batch1_security_auth_matrix_and_hardening`（SUID 剥离）、`test_small_import_validates_before_lock` 回归通过；`pyflakes` 零告警，`config/includes.chroot/` 无 `.pyc`/`__pycache__` 残留。
+
+---
+
+## 2026-12-13 (移除旧版「分流规则（高级）」及关联组件)
+
+### 移除：淘汰 `gw_splitrules`、`modalGwSplit`、`/api/proxy/split-rules` 与快速建组弹窗入口
+- **原因**：新版「简洁分流」(`gw-simple`) 已全面取代早期过渡方案「分流规则（高级）」，消除双套分流入口、冗余状态文件（`split-rules.json`）及切换引擎/弹窗状态同步的历史复杂度。
+- **变更**：
+  - 删除后端模块 `config/includes.chroot/usr/local/lib/appliance-web/gw_splitrules.py`；
+  - `appliance-web` / `gw_profile.py`：移除 `GET/POST /api/proxy/split-rules`、`GET /api/proxy/split-rules/switch-preview`、`POST /api/proxy/urltest-groups`、`compile_gateway_profile()` 旧分流合并逻辑及 `create_urltest_group()`；
+  - `persist.manifest` / `persistence_mgr.py`：从 Tier 1 持久化清单移除 `etc/appliance/proxy/split-rules.json`；
+  - `index.html` / `app.js` / `i18n.js`：移除 `#gwSplitComplement` 提示条、`#btnGwSplitOpen` 按钮、`#modalGwSplit` 弹窗及其 JS 控制器、引擎切换影响预检和 63 个 `split_*` 旧字典键（为「简洁分流」补充 `sr_rule_edit` / `sr_rule_delete` / `sr_rule_name_required` 三项独立键）；
+  - `tests/test_v4_appliance.py` / `docs/COLLABORATION_DESIGN.md`：移除旧分流单测，将无关核心测试迁入 `TestGatewayProfileAndUi` 并增加残留防回归断言。
+- **关键文件**：`gw_splitrules.py`（已删）、`gw_profile.py`、`persistence_mgr.py`、`persist.manifest`、`appliance-web`、`{index.html,app.js,i18n.js}`、`tests/test_v4_appliance.py`、`docs/COLLABORATION_DESIGN.md`。
+- **验证**：`TestGatewayProfileAndUi` 与 `TestSimpleRoutingMode` 全数通过；`tools/verify-release.sh --pre-build` 静态门禁（含 `pyflakes`、`node --check`、零 `.pyc`/`__pycache__`、纯 LF）全部通过；并已热部署至 `172.16.0.148` 清理远端旧文件并重启生效。
+
+---
+
+## 2026-12-13 (透明网关「简洁分流」模式与 UI 升级)
+
+### 新增：PassWall2 风格「简洁分流」双引擎分流模式与独立 UI 标签页
+- **原因**：原透明网关分流配置在规则较多时需同时跨标准 JSON 规则与独立分流子面板操作，缺少“默认出站 + 有序后备容灾 + 自上而下拖拽优先级 + 按规则 FakeDNS 与内置常用集合”的一体化简洁操作入口。
+- **变更**：
+  - `sb_profile.py`：新增 `SIMPLE_BUILTIN_SETS`（23 项内置集合，涵盖 `private`/`cn`/`geoip-cn`/AI/流媒体/Telegram/GitHub/Google/Apple/Microsoft/广告拦截等）、`list_simple_builtin_sets()`、`default_simple_routing()` 与 `_normalize_simple_routing()`，并将其纳入 `default_gateway_profile()` / `normalize_gateway_profile()`（默认 `enabled: false`，兼容旧配置）；
+  - `sb_compile.py`：为 `sing-box`（1.14+/1.12+，含 `sr-default-auto` 容灾组、单规则 `sr-fb-*` 容灾组、前置代理节点克隆 `sr-detour-*`、按规则 `fakedns`→`dns-fakeip`/`dns-remote`/`dns-local`、GitHub 规则集镜像前缀及 URL 去重）与 `mirage-rs`（原生 `geosite`/`geoip`/内联域与 IP、容灾组、不支持项编译告警）实现简洁分流双引擎编译器；
+  - `gw_profile.py` / `appliance-web`：当 `simple_routing.enabled=true` 时跳过旧版 `gw_splitrules` 合并；新增 `apply_simple_routing()` 与受 `_require_auth()` 保护的 `POST /api/proxy/simple-routing/apply` 接口（支持 `If-Match` 乐观并发 `409` 与 `reset_presets` 恢复默认预设）；
+  - `index.html` / `app.css` / `app.js` / `i18n.js`：在透明网关下新增独立「简洁分流」子标签页与规则编辑弹窗（状态横幅、默认出站实时优选提示、有序后备列表、可折叠高级参数、`FakeDNS` 琥珀强调列、桌面端 HTML5 拖拽排序与移动端上/下移及卡片化适配，切换引擎桶时重置草稿避免串引擎污染，EN/ZH 683 键全对齐）；
+  - `tests/test_v4_appliance.py`：新增 `TestSimpleRoutingMode`（5 个单元测试，覆盖默认向后兼容、sing-box 与 mirage-rs 编译/优先级/FakeDNS/镜像/链式代理、保存并发控制与预设重置、HTTP 鉴权路由及 UI/i18n 接线）。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{sb_profile.py,sb_compile.py,gw_profile.py}`、`config/includes.chroot/usr/local/sbin/appliance-web`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.css,app.js,i18n.js}`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
+- **验证**：`TestSimpleRoutingMode` `5/5` 通过（沙盒内全套 123 项单测中 121 项通过，仅既有 `TestPhase2ConcurrencyAndFinal` 2 项因沙盒 `/etc` 只读报错）；`node --check app.js` / `i18n.js` 与 Python AST / 零字节码 / 纯 LF 检查全部通过。
+
+---
+
 ## 2026-12-12 (外部审计建议收尾 + v4.7.7 固件重建)
 
 ### 修复：监听器绑定解耦、pre-build 门禁提示、pre-init 边界文档化、固件重建

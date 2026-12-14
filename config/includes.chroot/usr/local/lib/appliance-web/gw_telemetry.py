@@ -284,19 +284,58 @@ def _build_ephemeral_probe_config(probe_nodes: list, all_nodes: list, port: int,
         cfg["endpoints"] = endpoints
     return cfg
 
-def _probe_clash_delay(base_url: str, tag: str, test_url: str, timeout_ms: int):
+def _probe_clash_delay_detail(base_url: str, tag: str, test_url: str, timeout_ms: int) -> tuple:
+    """Clash API delay test returning (delay_ms, reason).
+
+    reason is "" on a valid positive delay; otherwise one of:
+      "http_404"      -> HTTPError 404 (tag/group unknown)
+      "http_<code>"   -> any other HTTPError (e.g. "http_502", "http_504")
+      "conn_refused"  -> URLError wrapping ConnectionRefusedError (ECONNREFUSED)
+      "timeout"       -> TimeoutError / socket.timeout / timed out
+      "bad_delay"     -> HTTP 200 JSON without a positive numeric delay
+      "error"         -> any other exception
+    """
     timeout_s = timeout_ms / 1000.0
     q = urllib.parse.urlencode({"timeout": str(timeout_ms), "url": test_url})
     try:
         res = _http_json(f"{base_url}/proxies/{urllib.parse.quote(tag, safe='')}/delay?{q}", timeout=timeout_s + 1.5)
-        if isinstance(res.get("delay"), (int, float)) and res["delay"] > 0:
-            return int(res["delay"])
+        delay = res.get("delay") if isinstance(res, dict) else None
+        if isinstance(delay, (int, float)) and not isinstance(delay, bool) and delay > 0:
+            return int(delay), ""
+        return None, "bad_delay"
+    except urllib.error.HTTPError as exc:
+        code = _safe_code(getattr(exc, "code", 0))
+        if code == 404:
+            return None, "http_404"
+        return None, f"http_{code}"
+    except urllib.error.URLError as exc:
+        reason = exc.reason
+        if isinstance(reason, ConnectionRefusedError) or "refused" in str(reason).lower():
+            return None, "conn_refused"
+        if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in str(reason).lower():
+            return None, "timeout"
+        return None, "error"
+    except (TimeoutError, socket.timeout):
+        return None, "timeout"
     except Exception:
-        pass
-    return None
+        return None, "error"
 
-def _probe_via_ephemeral_singbox(probe_nodes: list, all_nodes: list, test_url: str, timeout_ms: int) -> tuple:
-    """Spawn a temporary loopback-only sing-box process to execute REAL HTTP/TLS/Reality/AnyTLS delay tests."""
+def _safe_code(val) -> int:
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return 0
+
+def _probe_clash_delay(base_url: str, tag: str, test_url: str, timeout_ms: int):
+    return _probe_clash_delay_detail(base_url, tag, test_url, timeout_ms)[0]
+
+def _probe_via_ephemeral_singbox(probe_nodes: list, all_nodes: list, test_url: str, timeout_ms: int,
+                                 on_progress=None) -> tuple:
+    """Spawn a temporary loopback-only sing-box process to execute REAL HTTP/TLS/Reality/AnyTLS delay tests.
+
+    ``on_progress(done, total, tag, delay_ms, method)`` is invoked (best effort,
+    exceptions swallowed) as each tag's probe completes, with method="http_ephemeral".
+    """
     sb_bin = gw_binaries.resolve_engine_bin("sing-box")
     if not sb_bin.is_file():
         return {}, "sing-box binary not installed"
@@ -338,8 +377,22 @@ def _probe_via_ephemeral_singbox(probe_nodes: list, all_nodes: list, test_url: s
                 return tg, _probe_clash_delay(ephem_base, tg, test_url, timeout_ms)
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
-                for tg, ms in ex.map(_do_tag, tags):
+                futs = {ex.submit(_do_tag, tg): tg for tg in tags}
+                total = len(futs)
+                done = 0
+                for fut in concurrent.futures.as_completed(futs):
+                    tg = futs[fut]
+                    try:
+                        _tg, ms = fut.result()
+                    except Exception:
+                        ms = None
                     delays[tg] = ms
+                    done += 1
+                    if callable(on_progress):
+                        try:
+                            on_progress(done, total, tg, ms, "http_ephemeral")
+                        except Exception:
+                            pass
         elif not err_msg:
             err_msg = "ephemeral sing-box probe listener timed out"
     except Exception as exc:

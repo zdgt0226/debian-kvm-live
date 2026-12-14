@@ -35,6 +35,26 @@ if [ ! -x "${GRUB_BIOS_SETUP}" ]; then
     exit 1
 fi
 
+# P1-1: OTA firmware signing policy gate (checked BEFORE any image creation /
+# loop mounting). Default is fail-closed: every shipped image must carry an
+# Ed25519 manifest signature the runtime can verify against the embedded
+# public key. ALLOW_UNSIGNED_BUILD=1 is an explicit local-testing escape hatch.
+OTA_SIGNING_KEY="${OTA_SIGNING_KEY:-}"
+ALLOW_UNSIGNED_BUILD="${ALLOW_UNSIGNED_BUILD:-0}"
+OTA_SIGNED=0
+if [ -n "${OTA_SIGNING_KEY}" ] && [ -f "${OTA_SIGNING_KEY}" ]; then
+    OTA_SIGNED=1
+    if ! command -v openssl >/dev/null 2>&1; then
+        echo "[build-disk-image][ERROR] openssl is required to sign the firmware manifest." >&2
+        exit 1
+    fi
+elif [ "${ALLOW_UNSIGNED_BUILD}" = "1" ]; then
+    echo "[build-disk-image][WARN] ALLOW_UNSIGNED_BUILD=1: building UNSIGNED firmware. Fail-closed OTA appliances will reject it by default." >&2
+else
+    echo "[build-disk-image][ERROR] OTA signing key required. Run 'tools/ota-keygen.sh' or pass OTA_SIGNING_KEY=/path/to/key (temporary local testing only: ALLOW_UNSIGNED_BUILD=1)." >&2
+    exit 1
+fi
+
 VMLINUZ="${LIVE_DIR}/vmlinuz"
 INITRD="${LIVE_DIR}/initrd.img"
 SQUASHFS="${LIVE_DIR}/filesystem.squashfs"
@@ -212,10 +232,12 @@ if [ -f "${CHROOT_DIR}/etc/appliance/build-info.json" ]; then
     fi
 else
     KVER="$(ls -1 "${CHROOT_DIR}/lib/modules" 2>/dev/null | head -n1 || echo 'unknown')"
+    if [ "${OTA_SIGNED}" = "1" ]; then SIGNED_JSON0="true"; else SIGNED_JSON0="false"; fi
     cat > "${SLOT_A}/build-info.json" <<EOF
 {
   "version": "${VERSION}",
   "layout_version": 1,
+  "signed": ${SIGNED_JSON0},
   "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "kernel": "${KVER}"
 }
@@ -231,6 +253,7 @@ BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 SQ_SHA="$(sha256sum "${SQUASHFS}" | awk '{print $1}')"
 VLI_SHA="$(sha256sum "${VMLINUZ}" | awk '{print $1}')"
 IRD_SHA="$(sha256sum "${INITRD}" | awk '{print $1}')"
+if [ "${OTA_SIGNED}" = "1" ]; then SIGNED_JSON="true"; else SIGNED_JSON="false"; fi
 if command -v python3 >/dev/null 2>&1; then
     python3 - "${SLOT_A}/build-info.json" <<PYEOF || true
 import json, sys
@@ -246,6 +269,7 @@ d.setdefault("kernel", "${KVER_FINAL}")
 d["squashfs_sha256"] = "${SQ_SHA}"
 d["vmlinuz_sha256"] = "${VLI_SHA}"
 d["initrd_sha256"] = "${IRD_SHA}"
+d["signed"] = json.loads("${SIGNED_JSON}")
 with open(p, "w") as f:
     json.dump(d, f, indent=2)
     f.write("\n")
@@ -255,11 +279,55 @@ fi
 (
     cd "${SLOT_A}"
     sha256sum vmlinuz initrd.img filesystem.squashfs slot.cfg build-info.json > manifest.sha256
-    if [ -n "${OTA_SIGNING_KEY:-}" ] && [ -f "${OTA_SIGNING_KEY}" ]; then
+    if [ "${OTA_SIGNED}" = "1" ]; then
         openssl pkeyutl -sign -inkey "${OTA_SIGNING_KEY}" -rawin -in manifest.sha256 -out manifest.sha256.sig
         echo "[build-disk-image] Signed manifest.sha256 (Ed25519)"
     fi
 )
+
+# P1-1 anti-lockout cross-check: the signature we just produced MUST verify
+# against a public key that will be baked into THIS image — otherwise the
+# firmware can never be OTA-verified again (wrong signing key => bricked OTA).
+if [ "${OTA_SIGNED}" = "1" ]; then
+    OTA_PUBKEY_CANDIDATES=(
+        "${CHROOT_DIR}/usr/share/appliance/ota-pubkey.pem"
+        "${CHROOT_DIR}/etc/appliance/ota-pubkey.pem"
+        "${REPO_ROOT}/config/includes.chroot/usr/share/appliance/ota-pubkey.pem"
+    )
+    OTA_PUBKEY_FILES=()
+    for _cand in "${OTA_PUBKEY_CANDIDATES[@]}"; do
+        [ -f "${_cand}" ] && OTA_PUBKEY_FILES+=("${_cand}")
+    done
+    if [ "${#OTA_PUBKEY_FILES[@]}" -gt 0 ]; then
+        _pubdir="$(mktemp -d "${WORK_DIR}/ota-pubkeys.XXXXXX")"
+        _i=0
+        for _pf in "${OTA_PUBKEY_FILES[@]}"; do
+            _i=$((_i + 1))
+            awk -v base="${_pubdir}/key${_i}" '
+                /-----BEGIN PUBLIC KEY-----/ { f = 1; n++; out = (base "_" n ".pem") }
+                f { print > out }
+                /-----END PUBLIC KEY-----/ { f = 0 }
+            ' "${_pf}"
+        done
+        _sig_ok=0
+        for _k in "${_pubdir}"/*.pem; do
+            [ -f "${_k}" ] || continue
+            if openssl pkeyutl -verify -pubin -inkey "${_k}" -rawin \
+                -in "${SLOT_A}/manifest.sha256" -sigfile "${SLOT_A}/manifest.sha256.sig" >/dev/null 2>&1; then
+                _sig_ok=1
+                break
+            fi
+        done
+        rm -rf "${_pubdir}"
+        if [ "${_sig_ok}" != "1" ]; then
+            echo "[build-disk-image][ERROR] manifest.sha256.sig does NOT verify against any embedded OTA public key — aborting build (a mismatched signing key would permanently brick OTA on every appliance)." >&2
+            exit 1
+        fi
+        echo "[build-disk-image] Cross-checked manifest.sha256.sig against embedded OTA public key(s): OK"
+    else
+        echo "[build-disk-image][WARN] No embedded OTA public key found (checked ${OTA_PUBKEY_CANDIDATES[*]}); firmware will ship fail-closed with no trust anchor. Run tools/ota-keygen.sh first." >&2
+    fi
+fi
 
 # 9. Sync & cleanly unmount P2/P3 before installing Legacy BIOS GRUB into MBR + P1 (BIOSBOOT)
 sync

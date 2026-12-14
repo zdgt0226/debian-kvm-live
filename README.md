@@ -18,7 +18,7 @@
 
 恢复出厂通过 `.factory-reset` 标记在 initramfs 阶段安全清理，不触碰运行中的系统。
 
-**统一单包固件与 A/B OTA** — 同一份 `.img.gz` 既用于裸机刷盘，也用于 Web UI 在线升级。GPT 三分区：BIOS Boot（1 MiB）+ FAT32 `APPLIANCE`（2 GiB，GRUB2 双槽 + `grubenv`）+ ext4 `persistence`（首启自动扩满整盘）。OTA 以 < 8 MiB 峰值内存直接流式解析 GPT + FAT32 写入备用槽，校验 SHA-256 与可选 Ed25519 签名，配合 GRUB Try-Once、健康转正与硬件看门狗实现防变砖自动回滚。
+**统一单包固件与 A/B OTA** — 同一份 `.img.gz` 既用于裸机刷盘，也用于 Web UI 在线升级。GPT 三分区：BIOS Boot（1 MiB）+ FAT32 `APPLIANCE`（2 GiB，GRUB2 双槽 + `grubenv`）+ ext4 `persistence`（首启自动扩满整盘）。OTA 以 < 8 MiB 峰值内存直接流式解析 GPT + FAT32 写入备用槽，校验 SHA-256 并**默认强制** Ed25519 固件签名（Fail-Closed：未置入受信任公钥或签名缺失/损坏一律拒绝安装），配合 GRUB Try-Once、健康转正与硬件看门狗实现防变砖自动回滚。
 
 **透明网关与多代理引擎** — KVM 运行 RouterOS CHR 作为主路由，宿主机经 `br-transit`（`10.254.0.1/30 <-> 10.254.0.2/30`）与其建立 BIRD 2 eBGP 控制面，动态宣告非中国 IPv4 路由，代理异常时自动撤销宣告（Fail-Open）。三种透明代理引擎一键热切换：`sing-box`（nftables TPROXY）、`sing-box-ebpf`（内核 TC eBPF）、`mirage-rs`（Rust eBPF）；附跨引擎 Shadowsocks 共享、内核级 IP 黑名单与 WireGuard 远程管理客户端。
 
@@ -122,19 +122,23 @@ sudo lb build      # 产出 binary/live/{vmlinuz,initrd.img,filesystem.squashfs}
 ### 2. 打包统一固件
 
 ```bash
-sudo bash tools/build-disk-image.sh   # 产出 debian-kvm-<version>-amd64.img.gz + .sha256
+# 1. 生成 Ed25519 OTA 签名密钥对（私钥默认写入 /root/.config/debian-kvm-live/，
+#    权限 600，脚本拒绝把私钥写入仓库；公钥导出到只读 SquashFS 层）
+sudo bash tools/ota-keygen.sh
+#    密钥轮换：tools/ota-keygen.sh --append 可追加第二把公钥（旧固件仍可验签）
+
+# 2. 带签名打包（默认强制：未提供有效 OTA_SIGNING_KEY 时直接报错退出）
+sudo OTA_SIGNING_KEY=/root/.config/debian-kvm-live/ota-signing.key bash tools/build-disk-image.sh
+#    产出 debian-kvm-<version>-amd64.img.gz + .sha256，build-info.json 记录 "signed": true
 ```
 
-启用 OTA Ed25519 签名验证（可选）：
+签名安全策略（P1-1）：
 
-```bash
-# 1. 生成密钥对，私钥离线保管（切勿放入仓库）
-# openssl genpkey -algorithm ED25519 -out /secure/path/ota-signing.key
-# openssl pkey -in /secure/path/ota-signing.key -pubout -out config/includes.chroot/etc/appliance/ota-pubkey.pem
-
-# 2. 带签名打包（设备装有公钥时将强制校验固件签名）
-sudo OTA_SIGNING_KEY=/secure/path/ota-signing.key bash tools/build-disk-image.sh
-```
+- **构建期**：`build-disk-image.sh` 用私钥对 `manifest.sha256` 做 Ed25519 detached 签名（`manifest.sha256.sig`），并立即用镜像内置公钥交叉验签防锁死——用错私钥签出的固件会直接中止构建。
+- **运行时**：`ota_mgr` 默认 **Fail-Closed** 验签，信任锚为只读内置公钥 `/usr/share/appliance/ota-pubkey.pem` 与 Tier 1 覆盖公钥 `/etc/appliance/ota-pubkey.pem`（单文件可含多把 PEM 公钥，按 SHA-256 指纹去重，支持轮换）；无公钥、缺签名或验签失败一律拒绝，**损坏/伪造签名即使显式放行也绝不通过**。
+- **URL 加固**：OTA 固件下载地址默认仅允许 `https://` 且禁止解析到回环/链路本地/组播/保留/私网（RFC1918/ULA/CGNAT）地址；重定向逐跳复验。
+- **专家逃生开关**（默认关闭，Web UI 勾选后需 danger 二次确认）：`allow_unsigned` 允许未签名固件（仅限本地测试；首启未初始化阶段服务端强制禁用）、`allow_insecure_url` 允许局域网 HTTP/私网源。
+- 临时本地测试可跳过签名构建：`ALLOW_UNSIGNED_BUILD=1 sudo bash tools/build-disk-image.sh`（产出 `"signed": false`，默认会被 Fail-Closed 运行时拒绝安装）。
 
 ### 3. 测试与发布门禁
 
@@ -165,7 +169,8 @@ tools/verify-release.sh --pre-build   # 语法检查 + 66 项单元测试 + 体�
 │       └── usr/local/share/appliance-web/ # 双语 Web 前端
 ├── src/ebpf/                          # TC TPROXY eBPF 源码与编译规则
 ├── tools/
-│   ├── build-disk-image.sh            # 统一 GPT A/B 固件打包（可选签名）
+│   ├── build-disk-image.sh            # 统一 GPT A/B 固件打包（默认强制 Ed25519 签名）
+│   ├── ota-keygen.sh                  # Ed25519 OTA 签名密钥对生成（私钥拒绝入仓库）
 │   ├── verify-release.sh              # 发布门禁检查
 │   └── discover-appliance.py          # 跨平台局域网发现工具
 ├── tests/test_v4_appliance.py         # 全链路单元与回归测试

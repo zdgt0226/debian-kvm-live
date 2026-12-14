@@ -9,6 +9,22 @@ import re
 
 SUPPORTED_ENGINES = ("sing-box", "sing-box-ebpf", "mirage-rs")
 
+SMART_SELECT_TAG = "smart-select"
+
+# Clean-pool filter: CN/EN info/traffic/expiry/announcement node names that must
+# never enter the Smart Select candidate pool (case-insensitive).
+SMART_SELECT_INFO_RE = re.compile(
+    r"剩余流量|套餐到期|到期|过期|重置|官网|失联|防失联|最新地址|群组|频道|通知|公告|维护|余额|续费|客服|教程|expire|traffic|remain|reset|website|channel|notice|support|billing|\binfo\b",
+    re.I,
+)
+
+# Clean-pool filter: >1x multiplier tags (1.5x, 2x, 3×, 5倍, 高倍率, 倍率) without
+# false-matching 1x / 1.0x / 0.5x / 100Mbps / IP:port numbers (case-insensitive).
+SMART_SELECT_HIGH_MULT_RE = re.compile(
+    r"(?<![0-9a-zA-Z.])(?:(?:[2-9]|\d{2,})(?:\.\d+)?|1\.[1-9]\d*)\s*(?:[xX×]|倍)(?![0-9a-zA-Z])|高倍率|(?<![\w])倍率(?![\w])",
+    re.I,
+)
+
 REGION_PRESETS = {
     "hk": r"HK|Hong\s*Kong|香港|🇭🇰",
     "tw": r"TW|Taiwan|台湾|臺灣|台北|新北|🇹🇼",
@@ -19,6 +35,499 @@ REGION_PRESETS = {
     "uk": r"UK|GB|Britain|United\s*Kingdom|英国|英國|伦敦|倫敦|🇬🇧",
     "de": r"DE|Germany|德国|德國|法兰克福|法蘭克福|🇩🇪",
 }
+
+SIMPLE_BUILTIN_SETS = {
+    "private": {
+        "label_zh": "私有网络 (RFC1918)",
+        "label_en": "Private LAN (private)",
+        "category": "basic",
+        "kind": "private",
+        "ip_is_private": True,
+        "ip_only": True,
+    },
+    "geolocation-cn": {
+        "label_zh": "国内域名 (geolocation-cn)",
+        "label_en": "China Domains (geolocation-cn)",
+        "category": "basic",
+        "kind": "ruleset",
+        "srs_tag": "geosite-geolocation-cn",
+        "srs_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-cn.srs",
+        "geosite": ["geolocation-cn"],
+    },
+    "cn": {
+        "label_zh": "CN 域名 (cn)",
+        "label_en": "CN Domains (cn)",
+        "category": "basic",
+        "kind": "ruleset",
+        "srs_tag": "geosite-cn",
+        "srs_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs",
+        "geosite": ["cn"],
+    },
+    "geoip-cn": {
+        "label_zh": "国内 IP (geoip-cn)",
+        "label_en": "China IP (geoip-cn)",
+        "category": "basic",
+        "kind": "ruleset",
+        "srs_tag": "geoip-cn",
+        "srs_url": "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs",
+        "geoip": ["cn"],
+        "ip_only": True,
+    },
+    "domestic_video": {
+        "label_zh": "国内视频 (B站/爱奇艺/优酷)",
+        "label_en": "Domestic Video (Bilibili/iQiyi)",
+        "category": "basic",
+        "kind": "domain_suffix",
+        "domain_suffix": ["bilibili.com", "hdslb.com", "bilivideo.com", "iqiyi.com", "youku.com", "mgtv.com", "sohu.com", "gtimg.com"],
+    },
+    "category-ai-!cn": {
+        "label_zh": "AI 服务集合 (category-ai-!cn)",
+        "label_en": "AI Services (category-ai-!cn)",
+        "category": "ai",
+        "kind": "ruleset",
+        "srs_tag": "geosite-category-ai-!cn",
+        "srs_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ai-!cn.srs",
+        "geosite": ["category-ai-!cn"],
+    },
+    "openai": {
+        "label_zh": "OpenAI / ChatGPT",
+        "label_en": "OpenAI / ChatGPT",
+        "category": "ai",
+        "kind": "domain_suffix",
+        "domain_suffix": ["openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "sora.com", "openai.org"],
+    },
+    "anthropic": {
+        "label_zh": "Anthropic / Claude",
+        "label_en": "Anthropic / Claude",
+        "category": "ai",
+        "kind": "domain_suffix",
+        "domain_suffix": ["anthropic.com", "claude.ai", "claudeusercontent.com"],
+    },
+    "gemini": {
+        "label_zh": "Google Gemini / AI Studio",
+        "label_en": "Google Gemini / AI Studio",
+        "category": "ai",
+        "kind": "domain_suffix",
+        "domain_suffix": ["gemini.google.com", "aistudio.google.com", "ai.google.dev", "deepmind.google", "generativelanguage.googleapis.com"],
+    },
+    "youtube": {
+        "label_zh": "YouTube",
+        "label_en": "YouTube",
+        "category": "streaming",
+        "kind": "domain_suffix",
+        "domain_suffix": ["youtube.com", "youtu.be", "googlevideo.com", "ytimg.com", "yt3.ggpht.com"],
+    },
+    "netflix": {
+        "label_zh": "Netflix",
+        "label_en": "Netflix",
+        "category": "streaming",
+        "kind": "domain_suffix",
+        "domain_suffix": ["netflix.com", "netflix.net", "nflxvideo.net", "nflximg.net", "nflxext.net", "nflxso.net"],
+    },
+    "disney": {
+        "label_zh": "Disney+",
+        "label_en": "Disney+",
+        "category": "streaming",
+        "kind": "domain_suffix",
+        "domain_suffix": ["disneyplus.com", "disney-plus.net", "bamgrid.com", "dssott.com", "disneystreaming.com"],
+    },
+    "tiktok": {
+        "label_zh": "TikTok",
+        "label_en": "TikTok",
+        "category": "streaming",
+        "kind": "domain_suffix",
+        "domain_suffix": ["tiktok.com", "tiktokv.com", "tiktokcdn.com", "musical.ly"],
+    },
+    "spotify": {
+        "label_zh": "Spotify",
+        "label_en": "Spotify",
+        "category": "streaming",
+        "kind": "domain_suffix",
+        "domain_suffix": ["spotify.com", "scdn.co", "spoti.fi", "spotifycdn.com"],
+    },
+    "twitch": {
+        "label_zh": "Twitch",
+        "label_en": "Twitch",
+        "category": "streaming",
+        "kind": "domain_suffix",
+        "domain_suffix": ["twitch.tv", "ttvnw.net", "jtvnw.net"],
+    },
+    "telegram": {
+        "label_zh": "Telegram 域名",
+        "label_en": "Telegram Domains",
+        "category": "apps",
+        "kind": "domain_suffix",
+        "domain_suffix": ["t.me", "telegram.org", "telegram.me", "tdesktop.com", "telegra.ph", "telesco.pe"],
+    },
+    "ip:telegram": {
+        "label_zh": "Telegram IP 段",
+        "label_en": "Telegram IPs (ip:telegram)",
+        "category": "apps",
+        "kind": "ip_cidr",
+        "ip_cidr": ["91.108.4.0/22", "91.108.8.0/22", "91.108.12.0/22", "91.108.16.0/22", "91.108.56.0/22", "91.105.192.0/23", "149.154.160.0/20", "185.76.151.0/24"],
+        "ip_only": True,
+    },
+    "github": {
+        "label_zh": "GitHub",
+        "label_en": "GitHub",
+        "category": "apps",
+        "kind": "ruleset",
+        "srs_tag": "geosite-github",
+        "srs_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-github.srs",
+        "geosite": ["github"],
+    },
+    "google": {
+        "label_zh": "Google",
+        "label_en": "Google",
+        "category": "apps",
+        "kind": "ruleset",
+        "srs_tag": "geosite-google",
+        "srs_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google.srs",
+        "geosite": ["google"],
+    },
+    "apple": {
+        "label_zh": "Apple",
+        "label_en": "Apple",
+        "category": "apps",
+        "kind": "ruleset",
+        "srs_tag": "geosite-apple",
+        "srs_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-apple.srs",
+        "geosite": ["apple"],
+    },
+    "microsoft": {
+        "label_zh": "Microsoft",
+        "label_en": "Microsoft",
+        "category": "apps",
+        "kind": "ruleset",
+        "srs_tag": "geosite-microsoft",
+        "srs_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-microsoft.srs",
+        "geosite": ["microsoft"],
+    },
+    "adblock": {
+        "label_zh": "广告拦截 (category-ads-all)",
+        "label_en": "Ad Blocking (category-ads-all)",
+        "category": "apps",
+        "kind": "ruleset",
+        "srs_tag": "geosite-category-ads-all",
+        "srs_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs",
+        "geosite": ["category-ads-all"],
+    },
+    "geolocation-!cn": {
+        "label_zh": "非中国域名 (geolocation-!cn)",
+        "label_en": "Non-China Domains (geolocation-!cn)",
+        "category": "apps",
+        "kind": "ruleset",
+        "srs_tag": "geosite-geolocation-!cn",
+        "srs_url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs",
+        "geosite": ["geolocation-!cn"],
+    },
+}
+
+
+def list_simple_builtin_sets() -> list:
+    return [
+        {
+            "key": k,
+            "label_zh": v["label_zh"],
+            "label_en": v["label_en"],
+            "category": v["category"],
+            "ip_only": bool(v.get("ip_only", False)),
+        }
+        for k, v in SIMPLE_BUILTIN_SETS.items()
+    ]
+
+
+def default_simple_routing() -> dict:
+    return {
+        "enabled": False,
+        "default_outbound": "proxy",
+        "fallback_outbounds": [],
+        "ruleset_mirror": "",
+        "health_url": "https://www.gstatic.com/generate_204",
+        "health_interval": "5m",
+        "health_tolerance": 50,
+        "rules": [
+            {
+                "id": "sr-cn-direct",
+                "name": "国内直连",
+                "enabled": True,
+                "target": "direct",
+                "fallback": "",
+                "fakedns": False,
+                "detour": "",
+                "builtin_sets": ["private", "geolocation-cn", "cn", "geoip-cn"],
+                "custom_ruleset_urls": [],
+                "domains": [],
+                "ips": [],
+            },
+            {
+                "id": "sr-ai",
+                "name": "AI 服务",
+                "enabled": True,
+                "target": "default",
+                "fallback": "",
+                "fakedns": True,
+                "detour": "",
+                "builtin_sets": ["category-ai-!cn", "openai", "anthropic", "gemini"],
+                "custom_ruleset_urls": [],
+                "domains": [],
+                "ips": [],
+            },
+            {
+                "id": "sr-streaming",
+                "name": "流媒体",
+                "enabled": True,
+                "target": "default",
+                "fallback": "",
+                "fakedns": True,
+                "detour": "",
+                "builtin_sets": ["youtube", "netflix", "disney", "tiktok", "spotify", "twitch"],
+                "custom_ruleset_urls": [],
+                "domains": [],
+                "ips": [],
+            },
+            {
+                "id": "sr-telegram",
+                "name": "Telegram",
+                "enabled": True,
+                "target": "default",
+                "fallback": "",
+                "fakedns": True,
+                "detour": "",
+                "builtin_sets": ["telegram", "ip:telegram"],
+                "custom_ruleset_urls": [],
+                "domains": [],
+                "ips": [],
+            },
+        ],
+    }
+
+
+def default_smart_select() -> dict:
+    return {
+        "enabled": False,
+        "strategy": "latency_failover",
+        "baseline_node": "",
+        "takeover_default": True,
+        "pool_scope": "all",
+        "custom_nodes": [],
+        "filter_info_nodes": True,
+        "exclude_high_multiplier": True,
+        "health_interval_sec": 30,
+        "fail_threshold": 2,
+        "comfort_ms": 130,
+        "high_bw_kbps": 512,
+        "optimize_interval_sec": 600,
+        "improve_percent": 35,
+        "improve_ms": 60,
+        "consecutive_wins": 2,
+        "failback_stable_rounds": 3,
+        "probe_url": "https://www.gstatic.com/generate_204",
+        "probe_timeout_ms": 4000,
+    }
+
+
+def _clamp_smart_int(raw_val, default: int, lo: int, hi: int) -> int:
+    try:
+        v = int(raw_val)
+    except (TypeError, ValueError):
+        v = default
+    return max(lo, min(hi, v))
+
+
+def _normalize_smart_select(raw) -> dict:
+    """Safe type coercion & bounds clamping for the smart_select profile block."""
+    base = default_smart_select()
+    if not isinstance(raw, dict):
+        return base
+    out = copy.deepcopy(base)
+    out["enabled"] = bool(raw.get("enabled", False))
+    strategy = str(raw.get("strategy") or "").strip().lower()
+    out["strategy"] = strategy if strategy in ("latency_failover", "failover_sticky") else base["strategy"]
+    out["baseline_node"] = str(raw.get("baseline_node") or "").strip()[:128]
+    out["takeover_default"] = bool(raw.get("takeover_default", True))
+    pool_scope = str(raw.get("pool_scope") or "").strip().lower()
+    out["pool_scope"] = pool_scope if pool_scope in ("all", "custom") else "all"
+    out["custom_nodes"] = _normalize_str_list(raw.get("custom_nodes"), max_items=512)
+    out["filter_info_nodes"] = bool(raw.get("filter_info_nodes", True))
+    out["exclude_high_multiplier"] = bool(raw.get("exclude_high_multiplier", True))
+    out["health_interval_sec"] = _clamp_smart_int(raw.get("health_interval_sec"), base["health_interval_sec"], 10, 300)
+    out["fail_threshold"] = _clamp_smart_int(raw.get("fail_threshold"), base["fail_threshold"], 1, 5)
+    out["comfort_ms"] = _clamp_smart_int(raw.get("comfort_ms"), base["comfort_ms"], 20, 2000)
+    out["high_bw_kbps"] = _clamp_smart_int(raw.get("high_bw_kbps"), base["high_bw_kbps"], 0, 1048576)
+    out["optimize_interval_sec"] = _clamp_smart_int(raw.get("optimize_interval_sec"), base["optimize_interval_sec"], 60, 86400)
+    out["improve_percent"] = _clamp_smart_int(raw.get("improve_percent"), base["improve_percent"], 5, 90)
+    out["improve_ms"] = _clamp_smart_int(raw.get("improve_ms"), base["improve_ms"], 10, 2000)
+    out["consecutive_wins"] = _clamp_smart_int(raw.get("consecutive_wins"), base["consecutive_wins"], 1, 10)
+    out["failback_stable_rounds"] = _clamp_smart_int(raw.get("failback_stable_rounds"), base["failback_stable_rounds"], 1, 20)
+    out["probe_timeout_ms"] = _clamp_smart_int(raw.get("probe_timeout_ms"), base["probe_timeout_ms"], 1000, 10000)
+    probe_url = str(raw.get("probe_url") or "").strip()
+    if re.match(r"^https?://\S+$", probe_url):
+        out["probe_url"] = probe_url
+    return out
+
+
+def filter_smart_select_candidates(smart_cfg: dict, compat_nodes: list) -> dict:
+    """Filter the clean-node candidate pool for Smart Select (智能优选).
+
+    Considers only enabled, non-shadowtls nodes with a non-empty tag, then applies
+    (in order) the optional custom pool scope, the info/announcement name regex and
+    the >1x multiplier regex. A configured baseline node that exists among enabled
+    compatible nodes is always pinned to index 0 (rescued from filters with
+    ``baseline_pinned=True``). Returns candidates/baseline/excluded/total_compat.
+    """
+    cfg = {**default_smart_select(), **(smart_cfg if isinstance(smart_cfg, dict) else {})}
+    scope = str(cfg.get("pool_scope") or "all").strip().lower()
+    custom_set = {str(x).strip() for x in (cfg.get("custom_nodes") or []) if str(x).strip()}
+    filter_info = bool(cfg.get("filter_info_nodes", True))
+    excl_mult = bool(cfg.get("exclude_high_multiplier", True))
+    baseline_want = str(cfg.get("baseline_node") or "").strip()
+
+    compat_tags = []
+    compat_by_tag = {}
+    for n in compat_nodes or []:
+        if not isinstance(n, dict):
+            continue
+        if n.get("enabled") is False:
+            continue
+        if str(n.get("type") or "").lower() == "shadowtls":
+            continue
+        tag = str(n.get("tag") or "").strip()
+        if not tag or tag in compat_by_tag:
+            continue
+        compat_tags.append(tag)
+        compat_by_tag[tag] = n
+
+    candidates = []
+    excluded = []
+    for tag in compat_tags:
+        reason = ""
+        if scope == "custom" and tag not in custom_set:
+            reason = "scope"
+        elif filter_info and SMART_SELECT_INFO_RE.search(tag):
+            reason = "info"
+        elif excl_mult and SMART_SELECT_HIGH_MULT_RE.search(tag):
+            reason = "multiplier"
+        if reason:
+            excluded.append({"tag": tag, "reason": reason})
+        else:
+            candidates.append(tag)
+
+    baseline = ""
+    baseline_pinned = False
+    if baseline_want and baseline_want in compat_by_tag:
+        if baseline_want not in candidates:
+            # Pin the baseline even when scope/regex filtering would have dropped it.
+            candidates.insert(0, baseline_want)
+            excluded = [e for e in excluded if e.get("tag") != baseline_want]
+            baseline_pinned = True
+        elif candidates[0] != baseline_want:
+            candidates.remove(baseline_want)
+            candidates.insert(0, baseline_want)
+        baseline = baseline_want
+    elif candidates:
+        baseline = candidates[0]
+
+    return {
+        "candidates": candidates,
+        "baseline": baseline,
+        "excluded": excluded,
+        "total_compat": len(compat_tags),
+        "baseline_pinned": baseline_pinned,
+    }
+
+
+def _normalize_str_list(raw, max_items: int = 256) -> list:
+    if not isinstance(raw, list):
+        return []
+    out = []
+    seen = set()
+    for item in raw:
+        s = str(item or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            out.append(s)
+            if len(out) >= max_items:
+                break
+    return out
+
+
+def _normalize_simple_routing(raw) -> dict:
+    base = default_simple_routing()
+    if not isinstance(raw, dict):
+        return base
+    out = copy.deepcopy(base)
+    out["enabled"] = bool(raw.get("enabled", False))
+    def_ob = str(raw.get("default_outbound") or "proxy").strip()
+    out["default_outbound"] = def_ob or "proxy"
+    out["fallback_outbounds"] = [
+        x for x in _normalize_str_list(raw.get("fallback_outbounds"), max_items=32)
+        if x != out["default_outbound"] and x not in ("block", "__reject__", "__drop__")
+    ]
+    mirror = str(raw.get("ruleset_mirror") or "").strip()
+    if mirror and not re.match(r"^https?://\S+$", mirror):
+        mirror = ""
+    out["ruleset_mirror"] = mirror.rstrip("/") if mirror else ""
+    h_url = str(raw.get("health_url") or base["health_url"]).strip()
+    out["health_url"] = h_url if re.match(r"^https?://\S+$", h_url) else base["health_url"]
+    h_int = str(raw.get("health_interval") or base["health_interval"]).strip()
+    out["health_interval"] = h_int if re.match(r"^\d+[smh]?$", h_int.lower()) else base["health_interval"]
+    try:
+        out["health_tolerance"] = max(0, int(raw.get("health_tolerance") if raw.get("health_tolerance") is not None else 50))
+    except (TypeError, ValueError):
+        out["health_tolerance"] = 50
+
+    if isinstance(raw.get("rules"), list):
+        norm_rules = []
+        seen_ids = set()
+        for idx, r in enumerate(raw["rules"][:64]):
+            if not isinstance(r, dict):
+                continue
+            raw_id = re.sub(r"[^a-z0-9_-]", "-", str(r.get("id") or f"sr-{idx + 1}").strip().lower()).strip("-")[:64]
+            if not raw_id or not re.match(r"^[a-z0-9]", raw_id):
+                raw_id = f"sr-{idx + 1}"
+            rid = raw_id
+            seq = 2
+            while rid in seen_ids:
+                rid = f"{raw_id[:56]}-{seq}"
+                seq += 1
+            seen_ids.add(rid)
+            name = str(r.get("name") or rid).strip()[:80] or rid
+            tgt = str(r.get("target") or "default").strip() or "default"
+            fb = str(r.get("fallback") or "").strip()
+            if fb in ("default", "block", "__reject__", "__drop__", tgt):
+                fb = ""
+            detour = str(r.get("detour") or "").strip()
+            if detour in ("default", "direct", "block", "__reject__", "__drop__", tgt):
+                detour = ""
+            builtins = [b for b in _normalize_str_list(r.get("builtin_sets"), max_items=64) if b in SIMPLE_BUILTIN_SETS]
+            urls = [u for u in _normalize_str_list(r.get("custom_ruleset_urls"), max_items=32) if re.match(r"^https?://\S+$", u)]
+            domains = _normalize_str_list(r.get("domains"), max_items=512)
+            ips_norm = []
+            seen_ip = set()
+            for ip_raw in _normalize_str_list(r.get("ips"), max_items=512):
+                try:
+                    net_str = str(ipaddress.ip_network(ip_raw, strict=False))
+                    if net_str not in seen_ip:
+                        seen_ip.add(net_str)
+                        ips_norm.append(net_str)
+                except ValueError:
+                    continue
+            norm_rules.append({
+                "id": rid,
+                "name": name,
+                "enabled": bool(r.get("enabled", True)),
+                "target": tgt,
+                "fallback": fb,
+                "fakedns": bool(r.get("fakedns", False)) if tgt not in ("direct", "block", "__reject__", "__drop__") else False,
+                "detour": detour,
+                "builtin_sets": builtins,
+                "custom_ruleset_urls": urls,
+                "domains": domains,
+                "ips": ips_norm,
+            })
+        out["rules"] = norm_rules
+    return out
 
 def default_gateway_profile(engine: str = "sing-box") -> dict:
     return {
@@ -96,6 +605,8 @@ def default_gateway_profile(engine: str = "sing-box") -> dict:
             ],
             "rule_sets": [],
         },
+        "simple_routing": default_simple_routing(),
+        "smart_select": default_smart_select(),
         "misc": {
             "log_level": "info",
             "api_enabled": True,
@@ -418,6 +929,8 @@ def normalize_gateway_profile(raw: dict) -> dict:
             out["route"]["rules"] = []
         if not isinstance(out["route"].get("rule_sets"), list):
             out["route"]["rule_sets"] = []
+    out["simple_routing"] = _normalize_simple_routing(raw.get("simple_routing"))
+    out["smart_select"] = _normalize_smart_select(raw.get("smart_select"))
     # Lock appliance infrastructure misc settings (monitor API, Tier 2 cache, TFO)
     out["misc"] = copy.deepcopy(base["misc"])
     return out

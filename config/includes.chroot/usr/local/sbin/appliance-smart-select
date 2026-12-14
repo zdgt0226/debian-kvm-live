@@ -1,0 +1,137 @@
+#!/usr/bin/python3
+"""
+Appliance Smart Select (智能优选) standalone daemon (v4).
+
+Periodically drives the SmartSelectController decision loop (outage failover,
+latency-hysteresis optimization, sticky failback, high-bandwidth silence) for
+the `smart-select` selector group of the running proxy engine, and persists
+every decision snapshot to /run/appliance-smart-select.json for the Web UI.
+
+Design constraints:
+  - Pure Python 3 stdlib; near-zero CPU while idle (conservative 5 s tick).
+  - Runtime hot-switches only (engine local API); NEVER rewrites profile.json.
+  - PID file /run/appliance-smart-select.pid, removed on exit only when it
+    still names this process (never a successor's). Signals:
+      SIGTERM / SIGINT -> graceful stop
+      SIGHUP           -> wake immediately, reload profile, run a normal step
+      SIGUSR1          -> wake immediately, run one force-optimize step
+"""
+
+import os
+import signal
+import sys
+import threading
+import time
+
+LIB_DIR = "/usr/local/lib/appliance-web"
+if LIB_DIR not in sys.path:
+    sys.path.insert(0, LIB_DIR)
+
+import applog
+import gw_profile
+import gw_smartselect
+import metrics_logs_mgr
+import sb_profile
+
+log = applog.get_logger("appliance-smart-select")
+
+# Conservative idle tick: smart-select disabled / engine stopped -> near-0 CPU.
+IDLE_SLEEP_SEC = 5
+
+
+def _write_pid() -> None:
+    """Publish this process PID for Web API daemon detection and signalling."""
+    pid_file = gw_smartselect.PID_FILE
+    try:
+        pid_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = pid_file.with_name(f"{pid_file.name}.{os.getpid()}.tmp")
+        tmp.write_text(f"{os.getpid()}\n", encoding="utf-8")
+        os.replace(tmp, pid_file)
+    except OSError as exc:
+        log.warning("Failed to publish PID file %s: %s", pid_file, exc)
+
+
+def _remove_pid() -> None:
+    """Remove PID_FILE on exit only if it still names this PID (successor-safe)."""
+    pid_file = gw_smartselect.PID_FILE
+    try:
+        holder = int(pid_file.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return
+    if holder != os.getpid():
+        return
+    try:
+        pid_file.unlink()
+    except OSError:
+        pass
+
+
+def _sleep_interruptible(stop_event, wake_events, duration: float) -> None:
+    """Sleep up to `duration` seconds, waking within <=1 s when stop or a wake
+    event fires (1 s polling slices so signals never block the loop longer)."""
+    deadline = time.monotonic() + max(0.0, float(duration))
+    while not stop_event.is_set():
+        if any(ev.is_set() for ev in wake_events):
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return
+        time.sleep(min(1.0, remaining))
+
+
+def main() -> int:
+    stop_event = threading.Event()
+    reload_event = threading.Event()
+    probe_now_event = threading.Event()
+
+    def _on_signal(signum, _frame):
+        if signum == signal.SIGHUP:
+            reload_event.set()
+        elif signum == signal.SIGUSR1:
+            probe_now_event.set()
+        else:  # SIGTERM / SIGINT
+            stop_event.set()
+
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP, signal.SIGUSR1):
+        signal.signal(sig, _on_signal)
+
+    controller = gw_smartselect.SmartSelectController()
+    log.info("smart-select daemon started (pid=%d)", os.getpid())
+    _write_pid()
+    try:
+        while not stop_event.is_set():
+            force_now = probe_now_event.is_set()
+            probe_now_event.clear()
+            interval = IDLE_SLEEP_SEC
+            try:
+                st = metrics_logs_mgr.read_proxy_status()
+                running = bool(st.get("running"))
+                active_eng = str(st.get("active_engine") or "").strip()
+                if active_eng in sb_profile.SUPPORTED_ENGINES:
+                    eng = active_eng
+                else:
+                    eng = gw_profile.resolve_active_engine("")
+                prof_eng = "mirage-rs" if eng == "mirage-rs" else "sing-box"
+                prof = gw_profile.load_gateway_profile(prof_eng)
+                snap = controller.step(prof, engine=eng, running=running, force_optimize=force_now,
+                                       on_progress=gw_smartselect.write_state_snapshot)
+                gw_smartselect.write_state_snapshot(snap)
+                smart_cfg = prof.get("smart_select") or {}
+                if bool(smart_cfg.get("enabled")) and running:
+                    interval = max(10, int(smart_cfg.get("health_interval_sec") or 30))
+            except Exception as exc:
+                # Transient HTTP/profile hiccups must never kill the daemon.
+                log.warning("smart-select iteration failed (retrying): %s", exc)
+            # SIGHUP: reload simply means "run a fresh normal step right now".
+            if reload_event.is_set():
+                reload_event.clear()
+                continue
+            _sleep_interruptible(stop_event, (reload_event, probe_now_event), interval)
+    finally:
+        _remove_pid()
+        log.info("smart-select daemon stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

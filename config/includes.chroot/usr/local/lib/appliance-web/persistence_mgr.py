@@ -112,7 +112,6 @@ DEFAULT_MANIFEST = {
         "etc/sysctl.d/99-appliance-forwarding.conf",
         "etc/sysctl.d/99-appliance-net.conf",
         "etc/appliance/proxy/profile.json",
-        "etc/appliance/proxy/split-rules.json",
         "etc/appliance/proxy/ss-share.json",
         "etc/appliance/proxy/sing-box",
         "etc/appliance/proxy/mirage-rs",

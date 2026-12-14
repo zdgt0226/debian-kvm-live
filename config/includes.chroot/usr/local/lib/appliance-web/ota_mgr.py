@@ -19,6 +19,7 @@ import re
 import shutil
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.error
@@ -40,7 +41,12 @@ GPT_EFI_TYPE_GUID = bytes.fromhex("28732ac11ff8d211ba4b00a0c93ec93b")
 REQUIRED_SLOT_FILES = ("vmlinuz", "initrd.img", "filesystem.squashfs", "slot.cfg", "manifest.sha256")
 ALL_SLOT_FILES = ("vmlinuz", "initrd.img", "filesystem.squashfs", "slot.cfg", "build-info.json", "manifest.sha256", "manifest.sha256.sig")
 CURRENT_LAYOUT_VERSION = 1
+# Dual trust anchors: read-only built-in key (baked into SquashFS at build time)
+# plus an operator-overridable /etc key (Tier 1 persistent). A single file may
+# contain multiple concatenated PEM blocks to support key rotation.
+OTA_BUILTIN_PUBKEY_PATH = Path("/usr/share/appliance/ota-pubkey.pem")
 OTA_PUBKEY_PATH = Path("/etc/appliance/ota-pubkey.pem")
+_PUBKEY_PEM_RE = re.compile(r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", re.DOTALL)
 MAX_OTA_STREAM_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB compressed upload cap
 
 _OTA_LOCK = threading.Lock()
@@ -228,26 +234,84 @@ def mount_boot_partition(mode: str = "ro", device: str = ""):
 # Slot Inspection & Manifest Verification
 # ==============================================================================
 
-def verify_manifest_signature(manifest_path: Path, sig_path: Path, pubkey_path: Path = None) -> dict:
+def load_ota_pubkeys(pubkey_path: Path = None) -> list:
+    """Load trusted Ed25519 OTA public keys (one or more PEM blocks per file).
+
+    - Explicit `pubkey_path`: read only that file (missing file -> []).
+    - Otherwise: read BOTH trust anchors (read-only built-in + /etc override) in
+      order and concatenate all PEM blocks, de-duplicating by SHA-256 fingerprint.
+    Returns [{"pem": str, "fingerprint": str, "source": str}, ...].
+    """
+    if pubkey_path is not None:
+        paths = [Path(pubkey_path)]
+    else:
+        paths = [OTA_BUILTIN_PUBKEY_PATH, OTA_PUBKEY_PATH]
+    keys = []
+    seen = set()
+    for p in paths:
+        try:
+            if not p.is_file():
+                continue
+            text = p.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        for block in _PUBKEY_PEM_RE.findall(text):
+            block = block.strip()
+            if not block:
+                continue
+            fp = hashlib.sha256(block.encode("utf-8")).hexdigest()
+            if fp in seen:
+                continue
+            seen.add(fp)
+            keys.append({"pem": block, "fingerprint": fp[:16], "source": str(p)})
+    return keys
+
+
+def verify_manifest_signature(manifest_path: Path, sig_path: Path, pubkey_path: Path = None, allow_unsigned: bool = False) -> dict:
     """Verify Ed25519 detached signature of manifest.sha256 via host openssl.
-    Enforced strictly only when a public key is installed."""
-    if pubkey_path is None:
-        pubkey_path = OTA_PUBKEY_PATH
-    if not pubkey_path.is_file():
-        return {"enforced": False, "verified": False, "reason": "no_pubkey"}
-    if not sig_path.is_file():
-        raise ValueError("OTA signature required: manifest.sha256.sig missing.")
-    try:
-        r = subprocess.run(
-            ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pubkey_path),
-             "-rawin", "-in", str(manifest_path), "-sigfile", str(sig_path)],
-            capture_output=True, timeout=30,
+
+    P1-1 hardening: FAIL-CLOSED by default. With no trusted public key installed
+    (or a missing signature file) the verification is refused unless the caller
+    explicitly opts into `allow_unsigned=True` (expert escape hatch, surfaced in
+    the Web UI behind a danger confirmation). A corrupted/forged signature is
+    NEVER accepted, even when `allow_unsigned=True`. Every installed key (multi
+    PEM rotation) is tried; any single match verifies the manifest.
+    """
+    pubkeys = load_ota_pubkeys(pubkey_path)
+    if not pubkeys:
+        if allow_unsigned:
+            return {"enforced": False, "verified": False, "reason": "unsigned_override_no_pubkey"}
+        raise ValueError(
+            "OTA signature required, but no trusted OTA public key is installed (/usr/share/appliance/ota-pubkey.pem)."
         )
-    except (OSError, subprocess.SubprocessError):
-        raise ValueError("OTA Ed25519 signature verification failed.")
-    if r.returncode != 0:
-        raise ValueError("OTA Ed25519 signature verification failed.")
-    return {"enforced": True, "verified": True, "reason": "ok"}
+    if not sig_path.is_file():
+        if allow_unsigned:
+            return {"enforced": False, "verified": False, "reason": "unsigned_override_missing_sig"}
+        raise ValueError("OTA signature required: manifest.sha256.sig missing.")
+    for key in pubkeys:
+        tmp_path = None
+        try:
+            fd, tmp_name = tempfile.mkstemp(prefix="ota-pubkey-", suffix=".pem")
+            tmp_path = Path(tmp_name)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(key["pem"] + "\n")
+            try:
+                r = subprocess.run(
+                    ["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(tmp_path),
+                     "-rawin", "-in", str(manifest_path), "-sigfile", str(sig_path)],
+                    capture_output=True, timeout=30,
+                )
+            except (OSError, subprocess.SubprocessError):
+                continue
+            if r.returncode == 0:
+                return {"enforced": True, "verified": True, "reason": "ok", "key_fingerprint": key["fingerprint"]}
+        finally:
+            if tmp_path is not None:
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
+    raise ValueError("OTA Ed25519 signature verification failed.")
 
 
 def parse_manifest_sha256(text: str) -> dict:
@@ -263,7 +327,7 @@ def parse_manifest_sha256(text: str) -> dict:
     return out
 
 
-def verify_slot_dir(slot_dir: Path, check_hashes: bool = True) -> dict:
+def verify_slot_dir(slot_dir: Path, check_hashes: bool = True, allow_unsigned: bool = False) -> dict:
     info = {
         "valid": False,
         "version": "",
@@ -303,7 +367,7 @@ def verify_slot_dir(slot_dir: Path, check_hashes: bool = True) -> dict:
 
     if check_hashes:
         try:
-            verify_manifest_signature(manifest_path, slot_dir / "manifest.sha256.sig")
+            verify_manifest_signature(manifest_path, slot_dir / "manifest.sha256.sig", allow_unsigned=allow_unsigned)
         except ValueError as exc:
             info["error"] = str(exc)
             return info
@@ -323,6 +387,14 @@ def verify_slot_dir(slot_dir: Path, check_hashes: bool = True) -> dict:
 
 def get_ota_status(verify_standby_hashes: bool = False) -> dict:
     progress = get_ota_progress()
+    pubkeys = load_ota_pubkeys()
+    sig_fields = {
+        "signature_enforced": bool(pubkeys),
+        "pubkey_installed": bool(pubkeys),
+        "pubkey_count": len(pubkeys),
+        "pubkey_fingerprints": [k["fingerprint"] for k in pubkeys],
+        "signature_policy": "fail-closed",
+    }
     # Audit E-10 (was P2-3): the OTA-write fast path must not fork blkid
     # (find_boot_device) at all — serve straight from the cached snapshot.
     if _OTA_LOCK.locked() or progress.get("running"):
@@ -341,7 +413,7 @@ def get_ota_status(verify_standby_hashes: bool = False) -> dict:
             "slots": cached.get("slots", {"a": {"valid": False, "error": "Updating..."}, "b": {"valid": False, "error": "Updating..."}}),
             "progress": progress,
             "layout_version": CURRENT_LAYOUT_VERSION,
-            "signature_enforced": OTA_PUBKEY_PATH.is_file(),
+            **sig_fields,
             "message": progress.get("message") or "OTA upgrade in progress...",
         }
     # Audit E-10: 10s TTL snapshot for the idle path — the OTA tab polls at
@@ -369,7 +441,7 @@ def get_ota_status(verify_standby_hashes: bool = False) -> dict:
             "slots": {"a": {"valid": False, "error": "N/A"}, "b": {"valid": False, "error": "N/A"}},
             "progress": progress,
             "layout_version": CURRENT_LAYOUT_VERSION,
-            "signature_enforced": OTA_PUBKEY_PATH.is_file(),
+            **sig_fields,
             "message": "Booted from legacy ISO9660 or unpartitioned media. Flash unified v4.7+ disk image to enable A/B OTA.",
         }
 
@@ -417,7 +489,7 @@ def get_ota_status(verify_standby_hashes: bool = False) -> dict:
         "slots": slots,
         "progress": progress,
         "layout_version": CURRENT_LAYOUT_VERSION,
-        "signature_enforced": OTA_PUBKEY_PATH.is_file(),
+        **sig_fields,
     }
     if not verify_standby_hashes:
         _OTA_STATUS_CACHE.update({"ts": time.monotonic(), "data": result})
@@ -647,11 +719,12 @@ def _decode_fat32_dir_entries(data: bytes) -> list:
     return entries
 
 
-def extract_slot_a_from_unified_stream(raw_stream, dest_dir: Path, total_bytes: int = 0, on_progress=None, on_stage=None) -> dict:
+def extract_slot_a_from_unified_stream(raw_stream, dest_dir: Path, total_bytes: int = 0, on_progress=None, on_stage=None, allow_unsigned: bool = False) -> dict:
     """
     Stream-extract `/slots/a/{vmlinuz, initrd.img, filesystem.squashfs, slot.cfg, build-info.json, manifest.sha256}`
     directly from a unified GPT+FAT32 disk image stream (.img / .img.gz / .img.xz / .img.zst) into `dest_dir`
-    using < 8 MiB RAM and verifying every extracted file against `manifest.sha256`.
+    using < 8 MiB RAM and verifying every extracted file against `manifest.sha256`
+    (Ed25519 detached signature enforced fail-closed unless `allow_unsigned=True`).
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
     stream = _DecompressingStream(raw_stream, total_bytes=total_bytes, on_progress=on_progress)
@@ -866,7 +939,9 @@ def extract_slot_a_from_unified_stream(raw_stream, dest_dir: Path, total_bytes: 
             if on_stage:
                 on_stage("verifying", 86 + int(idx_v * 5 / max(1, len(exp_items))), f"Verified SHA-256 ({idx_v}/{len(exp_items)}): {fname}")
 
-        sig_res = verify_manifest_signature(dest_dir / "manifest.sha256", dest_dir / "manifest.sha256.sig")
+        sig_res = verify_manifest_signature(
+            dest_dir / "manifest.sha256", dest_dir / "manifest.sha256.sig", allow_unsigned=allow_unsigned
+        )
 
         build_info = {}
         bi_path = dest_dir / "build-info.json"
@@ -907,7 +982,7 @@ def extract_slot_a_from_unified_stream(raw_stream, dest_dir: Path, total_bytes: 
 # High-Level OTA Actions (Stream Upload, URL Pull, Confirm, Switch Slot)
 # ==============================================================================
 
-def install_ota_from_stream(raw_stream, total_bytes: int = 0, source_label: str = "upload") -> dict:
+def install_ota_from_stream(raw_stream, total_bytes: int = 0, source_label: str = "upload", allow_unsigned: bool = False) -> dict:
     boot_dev = find_boot_device()
     if not boot_dev:
         raise RuntimeError(
@@ -964,7 +1039,8 @@ def install_ota_from_stream(raw_stream, total_bytes: int = 0, source_label: str 
 
                 try:
                     info = extract_slot_a_from_unified_stream(
-                        raw_stream, staging_dir, total_bytes=total_bytes, on_progress=_prog, on_stage=_stage
+                        raw_stream, staging_dir, total_bytes=total_bytes, on_progress=_prog, on_stage=_stage,
+                        allow_unsigned=allow_unsigned,
                     )
                 except Exception:
                     shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1020,14 +1096,28 @@ def install_ota_from_stream(raw_stream, total_bytes: int = 0, source_label: str 
         _OTA_LOCK.release()
 
 
-def _check_ota_url_host(url: str):
+def _check_ota_url_host(url: str, allow_insecure: bool = False):
+    """P1-1 hardening: OTA firmware URLs are https-only and must not resolve to
+    loopback/link-local/multicast/unspecified/reserved or (by default) private
+    RFC1918/ULA/CGNAT addresses. `allow_insecure=True` (expert escape hatch) may
+    relax the scheme and private-address rules, but the hard blocks always apply.
+    """
     import ipaddress
     import socket
     import urllib.parse
 
     parts = urllib.parse.urlsplit(url)
-    if parts.scheme not in ("http", "https"):
-        raise ValueError("URL must use http:// or https://")
+    if allow_insecure:
+        allowed_schemes = ("http", "https")
+    else:
+        allowed_schemes = ("https",)
+    if parts.scheme not in allowed_schemes:
+        if parts.scheme == "http" and not allow_insecure:
+            raise ValueError(
+                f"OTA URL must use https:// (got http://{parts.hostname or ''}/); "
+                "for a trusted LAN source tick 'Allow LAN HTTP / private sources' in the Web UI."
+            )
+        raise ValueError("URL must use https://" + (" or http://" if allow_insecure else ""))
     host = parts.hostname
     if not host:
         raise ValueError("URL has no hostname.")
@@ -1040,21 +1130,30 @@ def _check_ota_url_host(url: str):
         ip = ipaddress.ip_address(addr)
         if getattr(ip, "ipv4_mapped", None) is not None:
             ip = ip.ipv4_mapped
-        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+        if ip.is_loopback or ip.is_link_local or ip.is_unspecified or ip.is_multicast or ip.is_reserved:
             raise ValueError(f"OTA URL host {host} resolves to a blocked address ({ip}).")
+        if ip.is_private and not allow_insecure:
+            raise ValueError(
+                f"OTA URL host {host} resolves to a private address ({ip}); "
+                "for a trusted LAN OTA server tick 'Allow LAN HTTP / private sources' in the Web UI."
+            )
 
 
 class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, allow_insecure: bool = False):
+        super().__init__()
+        self.allow_insecure = bool(allow_insecure)
+
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        _check_ota_url_host(newurl)
+        _check_ota_url_host(newurl, allow_insecure=self.allow_insecure)
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def install_ota_from_url_async(url: str) -> dict:
+def install_ota_from_url_async(url: str, allow_insecure_url: bool = False, allow_unsigned: bool = False) -> dict:
     clean_url = str(url or "").strip()
     if not re.match(r"^https?://\S+$", clean_url):
         raise ValueError("URL must start with http:// or https://")
-    _check_ota_url_host(clean_url)
+    _check_ota_url_host(clean_url, allow_insecure=allow_insecure_url)
     if get_ota_progress().get("running"):
         raise RuntimeError("An OTA upgrade is already in progress.")
     if not find_boot_device():
@@ -1065,10 +1164,10 @@ def install_ota_from_url_async(url: str) -> dict:
     def _worker():
         try:
             req = urllib.request.Request(clean_url, headers={"User-Agent": appinfo.user_agent()})
-            opener = urllib.request.build_opener(_SafeRedirectHandler)
+            opener = urllib.request.build_opener(_SafeRedirectHandler(allow_insecure=allow_insecure_url))
             with opener.open(req, timeout=300) as resp:
                 cl = int(resp.headers.get("Content-Length") or 0)
-                install_ota_from_stream(resp, total_bytes=cl, source_label="url")
+                install_ota_from_stream(resp, total_bytes=cl, source_label="url", allow_unsigned=allow_unsigned)
         except Exception as exc:
             _set_ota_state(running=False, state="error", phase="error", message=f"URL OTA failed: {exc}")
 
@@ -1108,7 +1207,7 @@ def confirm_current_slot() -> dict:
     }
 
 
-def switch_to_standby_slot(target_slot: str = "") -> dict:
+def switch_to_standby_slot(target_slot: str = "", allow_unsigned: bool = False) -> dict:
     boot_dev = find_boot_device()
     if not boot_dev:
         raise RuntimeError(f"Boot partition LABEL={BOOT_LABEL} not found.")
@@ -1121,7 +1220,7 @@ def switch_to_standby_slot(target_slot: str = "") -> dict:
 
     with persistence_mgr.appliance_lock():
         with mount_boot_partition("rw", device=boot_dev) as (mnt, _dev):
-            check = verify_slot_dir(mnt / "slots" / target, check_hashes=True)
+            check = verify_slot_dir(mnt / "slots" / target, check_hashes=True, allow_unsigned=allow_unsigned)
             if not check["valid"]:
                 raise ValueError(f"Slot {target.upper()} is not bootable: {check['error']}")
             ge_path = mnt / "boot" / "grub" / "grubenv"

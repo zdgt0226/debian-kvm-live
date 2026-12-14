@@ -176,6 +176,302 @@ def _parse_dns_server_spec(raw: str, default_type: str = "https") -> dict:
             host, port = h_part, int(p_part)
     return {"type": dtype, "host": host, "port": port, "path": path, "raw": s}
 
+def _parse_simple_domain_entries(entries: list) -> dict:
+    """Parse Simple Routing domain lines into sing-box/mirage-rs matcher buckets."""
+    out = {"domain": [], "domain_suffix": [], "domain_keyword": [], "domain_regex": []}
+    for raw in entries or []:
+        s = str(raw or "").strip()
+        if not s:
+            continue
+        low = s.lower()
+        if low.startswith("full:"):
+            v = s[5:].strip().lstrip(".")
+            if v:
+                out["domain"].append(v)
+        elif low.startswith("keyword:"):
+            v = s[8:].strip()
+            if v:
+                out["domain_keyword"].append(v)
+        elif low.startswith("regexp:"):
+            v = s[7:].strip()
+            if v:
+                out["domain_regex"].append(v)
+        else:
+            v = s.lstrip(".")
+            if v:
+                out["domain_suffix"].append(v)
+    return {k: list(dict.fromkeys(v)) for k, v in out.items() if v}
+
+
+def _apply_ruleset_mirror(url: str, mirror: str) -> str:
+    m = str(mirror or "").strip().rstrip("/")
+    if not m or not re.match(r"^https?://\S+$", m):
+        return url
+    if url.startswith(("https://raw.githubusercontent.com/", "https://github.com/")):
+        return f"{m}/{url}"
+    return url
+
+
+def _is_ip_only_ruleset_tag_or_url(tag_or_url: str) -> bool:
+    tl = str(tag_or_url or "").lower()
+    base = tl.rsplit("/", 1)[-1].split("?", 1)[0]
+    return (
+        tl.startswith("geoip")
+        or "-ip." in base
+        or "_ip." in base
+        or tl.endswith("-ip")
+        or tl.endswith("_ip")
+    )
+
+
+def _expand_simple_routing_for_singbox(
+    p: dict,
+    valid_outbound_tags: set,
+    compiled_nodes: list,
+    outbounds: list,
+    sel_tag: str,
+    is_111: bool,
+    is_112: bool,
+    use_fakeip: bool,
+    warnings: list,
+    smart_takeover_tag: str = "",
+) -> tuple:
+    """Compile profile['simple_routing'] into outbounds/route_rules/dns_rules/rule_sets for sing-box."""
+    sr = p.get("simple_routing") or {}
+    raw_def = str(sr.get("default_outbound") or sel_tag).strip() or sel_tag
+    def_is_block = raw_def in ("block", "__reject__", "__drop__")
+    if def_is_block:
+        effective_default_ob = sel_tag if is_111 else "block"
+    elif raw_def in valid_outbound_tags:
+        effective_default_ob = raw_def
+    else:
+        warnings.append(f"Simple routing default outbound '{raw_def}' not found; falling back to '{sel_tag}'.")
+        effective_default_ob = sel_tag
+
+    # Smart Select (智能优选) takeover: route every rule with target "default"
+    # through the hot-switchable smart-select pool instead of the plain proxy
+    # selector. Per-rule explicit targets, direct, block, detour & fallback stay untouched.
+    if smart_takeover_tag and not def_is_block and smart_takeover_tag in valid_outbound_tags:
+        effective_default_ob = smart_takeover_tag
+
+    # 1. Default Outbound Failover chain -> sr-default-auto urltest
+    # (skipped under Smart Select takeover: the pool selector already provides failover)
+    if not def_is_block and not smart_takeover_tag and effective_default_ob not in ("direct", "block"):
+        valid_fbs = [
+            fb for fb in (sr.get("fallback_outbounds") or [])
+            if fb in valid_outbound_tags and fb != effective_default_ob and fb not in ("block", "__reject__", "__drop__")
+        ]
+        if valid_fbs:
+            auto_tag = "sr-default-auto"
+            seq = 2
+            while auto_tag in valid_outbound_tags:
+                auto_tag = f"sr-default-auto-{seq}"
+                seq += 1
+            outbounds.append({
+                "type": "urltest",
+                "tag": auto_tag,
+                "outbounds": [effective_default_ob, *valid_fbs],
+                "url": str(sr.get("health_url") or "https://www.gstatic.com/generate_204"),
+                "interval": str(sr.get("health_interval") or "5m"),
+                "tolerance": int(sr.get("health_tolerance") if sr.get("health_tolerance") is not None else 50),
+            })
+            valid_outbound_tags.add(auto_tag)
+            effective_default_ob = auto_tag
+
+    nodes_by_tag = {str(n.get("tag") or ""): n for n in (compiled_nodes or []) if isinstance(n, dict) and n.get("tag")}
+    mirror = str(sr.get("ruleset_mirror") or "").strip()
+    dl_detour = "direct" if mirror else (
+        effective_default_ob if effective_default_ob not in ("direct", "block") else sel_tag
+    )
+    if dl_detour not in valid_outbound_tags and dl_detour != "direct":
+        dl_detour = sel_tag if sel_tag in valid_outbound_tags else "direct"
+
+    sr_route_rules = []
+    sr_dns_rules = []
+    rs_by_url = {}
+    used_rs_tags = set()
+
+    def _register_remote_rs(tag_hint: str, raw_url: str) -> str:
+        eff_url = _apply_ruleset_mirror(raw_url, mirror)
+        if eff_url in rs_by_url:
+            return rs_by_url[eff_url]["tag"]
+        clean_hint = re.sub(r"[^a-zA-Z0-9_-]+", "-", str(tag_hint or "srs")).strip("-")[:48] or "srs"
+        rs_tag = clean_hint
+        idx = 2
+        while rs_tag in used_rs_tags:
+            rs_tag = f"{clean_hint[:42]}-{idx}"
+            idx += 1
+        used_rs_tags.add(rs_tag)
+        fmt = "source" if eff_url.lower().split("?", 1)[0].endswith(".json") else "binary"
+        rs_by_url[eff_url] = {
+            "tag": rs_tag,
+            "type": "remote",
+            "format": fmt,
+            "url": eff_url,
+            "download_detour": dl_detour,
+            "update_interval": "1d",
+        }
+        return rs_tag
+
+    for r in sr.get("rules") or []:
+        if not isinstance(r, dict) or r.get("enabled") is False:
+            continue
+        rid = str(r.get("id") or "sr").strip()
+        rname = str(r.get("name") or rid).strip()
+        raw_tgt = str(r.get("target") or "default").strip() or "default"
+        is_block = raw_tgt in ("block", "__reject__", "__drop__")
+        if raw_tgt == "default":
+            if def_is_block:
+                is_block = True
+                rule_ob = "block"
+            else:
+                rule_ob = effective_default_ob
+        elif is_block:
+            rule_ob = "block"
+        elif raw_tgt in valid_outbound_tags:
+            rule_ob = raw_tgt
+        else:
+            warnings.append(f"Simple rule '{rname}' target '{raw_tgt}' not found; routed to '{effective_default_ob}'.")
+            if def_is_block:
+                is_block = True
+                rule_ob = "block"
+            else:
+                rule_ob = effective_default_ob
+
+        # Optional per-rule pre-proxy detour (only valid for concrete proxy nodes)
+        detour_tag = str(r.get("detour") or "").strip()
+        if not is_block and detour_tag:
+            if rule_ob in nodes_by_tag and detour_tag in valid_outbound_tags and detour_tag != rule_ob:
+                cloned = copy.deepcopy(nodes_by_tag[rule_ob])
+                det_name = f"sr-detour-{rid}"
+                seq = 2
+                while det_name in valid_outbound_tags:
+                    det_name = f"sr-detour-{rid}-{seq}"
+                    seq += 1
+                cloned["tag"] = det_name
+                cloned["detour"] = detour_tag
+                outbounds.append(cloned)
+                valid_outbound_tags.add(det_name)
+                rule_ob = det_name
+            else:
+                warnings.append(
+                    f"Simple rule '{rname}' pre-proxy detour '{detour_tag}' requires a concrete proxy node target; skipped detour."
+                )
+
+        # Optional per-rule failover
+        fb_tag = str(r.get("fallback") or "").strip()
+        if not is_block and rule_ob not in ("direct", "block") and fb_tag:
+            if fb_tag in valid_outbound_tags and fb_tag not in ("block", "__reject__", "__drop__") and fb_tag != rule_ob:
+                fb_grp = f"sr-fb-{rid}"
+                seq = 2
+                while fb_grp in valid_outbound_tags:
+                    fb_grp = f"sr-fb-{rid}-{seq}"
+                    seq += 1
+                outbounds.append({
+                    "type": "urltest",
+                    "tag": fb_grp,
+                    "outbounds": [rule_ob, fb_tag],
+                    "url": str(sr.get("health_url") or "https://www.gstatic.com/generate_204"),
+                    "interval": str(sr.get("health_interval") or "5m"),
+                    "tolerance": int(sr.get("health_tolerance") if sr.get("health_tolerance") is not None else 50),
+                })
+                valid_outbound_tags.add(fb_grp)
+                rule_ob = fb_grp
+
+        # Collect matchers from builtin_sets + custom_ruleset_urls + domains + ips
+        ip_is_private = False
+        dom_vals = {"domain": [], "domain_suffix": [], "domain_keyword": [], "domain_regex": []}
+        ip_cidrs = []
+        route_rs_tags = []
+        dns_rs_tags = []
+
+        for bkey in r.get("builtin_sets") or []:
+            meta = sb_profile.SIMPLE_BUILTIN_SETS.get(bkey)
+            if not meta:
+                continue
+            if meta.get("ip_is_private"):
+                ip_is_private = True
+            if meta.get("domain_suffix"):
+                dom_vals["domain_suffix"].extend(meta["domain_suffix"])
+            if meta.get("ip_cidr"):
+                ip_cidrs.extend(meta["ip_cidr"])
+            if meta.get("srs_url"):
+                rtag = _register_remote_rs(meta.get("srs_tag") or bkey, meta["srs_url"])
+                route_rs_tags.append(rtag)
+                if not meta.get("ip_only"):
+                    dns_rs_tags.append(rtag)
+
+        for idx_u, u in enumerate(r.get("custom_ruleset_urls") or []):
+            base_u = u.rsplit("/", 1)[-1].split("?", 1)[0]
+            base_stem = re.sub(r"\.(srs|json)$", "", base_u, flags=re.I) or f"{rid}-url-{idx_u + 1}"
+            rtag = _register_remote_rs(f"sr-{base_stem}", u)
+            route_rs_tags.append(rtag)
+            if not _is_ip_only_ruleset_tag_or_url(u):
+                dns_rs_tags.append(rtag)
+
+        parsed_dom = _parse_simple_domain_entries(r.get("domains") or [])
+        for dk, dv in parsed_dom.items():
+            dom_vals[dk].extend(dv)
+        if r.get("ips"):
+            ip_cidrs.extend(r["ips"])
+
+        # Deduplicate matchers
+        for dk in dom_vals:
+            dom_vals[dk] = list(dict.fromkeys(dom_vals[dk]))
+        ip_cidrs = list(dict.fromkeys(ip_cidrs))
+        route_rs_tags = list(dict.fromkeys(route_rs_tags))
+        dns_rs_tags = list(dict.fromkeys(dns_rs_tags))
+
+        r_entry = {}
+        if ip_is_private:
+            r_entry["ip_is_private"] = True
+        for dk in ("domain", "domain_suffix", "domain_keyword", "domain_regex"):
+            if dom_vals[dk]:
+                r_entry[dk] = dom_vals[dk] if len(dom_vals[dk]) > 1 else dom_vals[dk][0]
+        if ip_cidrs:
+            r_entry["ip_cidr"] = ip_cidrs if len(ip_cidrs) > 1 else ip_cidrs[0]
+        if route_rs_tags:
+            r_entry["rule_set"] = route_rs_tags if len(route_rs_tags) > 1 else route_rs_tags[0]
+
+        if not r_entry:
+            continue
+
+        if is_block:
+            if is_111:
+                r_entry["action"] = "reject"
+            else:
+                r_entry["outbound"] = "block"
+        else:
+            r_entry["outbound"] = rule_ob
+        sr_route_rules.append(r_entry)
+
+        # Corresponding DNS rule for domain-capable matchers
+        d_entry = {}
+        for dk in ("domain", "domain_suffix", "domain_keyword", "domain_regex"):
+            if dom_vals[dk]:
+                d_entry[dk] = dom_vals[dk] if len(dom_vals[dk]) > 1 else dom_vals[dk][0]
+        if dns_rs_tags:
+            d_entry["rule_set"] = dns_rs_tags if len(dns_rs_tags) > 1 else dns_rs_tags[0]
+        if d_entry:
+            if is_block:
+                if is_111:
+                    d_entry["action"] = "reject"
+                    sr_dns_rules.append(d_entry)
+            elif rule_ob == "direct":
+                d_entry["server"] = "dns-local"
+                sr_dns_rules.append(d_entry)
+            elif is_112 and use_fakeip and bool(r.get("fakedns", False)):
+                d_entry["query_type"] = ["A", "AAAA"]
+                d_entry["server"] = "dns-fakeip"
+                d_entry["rewrite_ttl"] = 1
+                sr_dns_rules.append(d_entry)
+            else:
+                d_entry["server"] = "dns-remote"
+                sr_dns_rules.append(d_entry)
+
+    return effective_default_ob, def_is_block, sr_route_rules, sr_dns_rules, list(rs_by_url.values())
+
+
 def compile_to_singbox(profile: dict, version_str: str = "", ss_share: dict = None) -> tuple:
     """Compile unified Gateway Profile into a validated sing-box JSON dict + warnings list."""
     p = sb_profile.normalize_gateway_profile(profile)
@@ -295,6 +591,32 @@ def compile_to_singbox(profile: dict, version_str: str = "", ss_share: dict = No
 
     valid_outbound_tags = {o["tag"] for o in outbounds} | {e["tag"] for e in compiled_endpoints}
 
+    # 2b. Smart Select (智能优选): filter the clean-node pool into a hot-switchable
+    # selector group; with takeover_default it becomes the default proxy path.
+    sr_enabled = bool((p.get("simple_routing") or {}).get("enabled", False))
+    smart_takeover_tag = ""
+    smart_cfg = p.get("smart_select") or {}
+    if smart_cfg.get("enabled"):
+        ss_res = sb_profile.filter_smart_select_candidates(smart_cfg, raw_compat_nodes)
+        if ss_res["candidates"]:
+            ss_tag = sb_profile.SMART_SELECT_TAG
+            outbounds.append({
+                "type": "selector",
+                "tag": ss_tag,
+                "outbounds": list(ss_res["candidates"]),
+                "default": ss_res["baseline"],
+            })
+            valid_outbound_tags.add(ss_tag)
+            selector_outbounds = [ss_tag, *[t for t in selector_outbounds if t != ss_tag]]
+            for ob in outbounds:
+                if ob.get("type") == "selector" and ob.get("tag") == sel_tag:
+                    ob["outbounds"] = list(selector_outbounds)
+                    break
+            if smart_cfg.get("takeover_default", True):
+                smart_takeover_tag = ss_tag
+        else:
+            warnings.append("Smart Select enabled but 0 compatible candidate nodes matched after filtering; skipped.")
+
     # 3. DNS (version-aware 1.12+/1.14+ vs <1.12; default server is NEVER fakeip, and optionally mirrors route rules)
     direct_srvs = [str(s).strip() for s in (dns_cfg.get("direct_servers") or ["223.5.5.5"]) if str(s).strip()]
     if not direct_srvs:
@@ -308,6 +630,10 @@ def compile_to_singbox(profile: dict, version_str: str = "", ss_share: dict = No
     final_is_block = raw_final in ("block", "__reject__", "__drop__")
     final_ob = sel_tag if (final_is_block and is_111) else (raw_final if raw_final in valid_outbound_tags else sel_tag)
 
+    sr_route_rules = []
+    sr_dns_rules = []
+    sr_rule_sets = []
+
     defined_rs_tags = {
         str(rs.get("tag") or "").strip()
         for rs in (route_cfg.get("rule_sets") or [])
@@ -318,6 +644,24 @@ def compile_to_singbox(profile: dict, version_str: str = "", ss_share: dict = No
     dns_rules = []
     use_fakeip = bool(dns_cfg.get("fakeip_enabled"))
     mirror_route_dns = bool(dns_cfg.get("mirror_route_rules", True))
+
+    if sr_enabled:
+        final_ob, final_is_block, sr_route_rules, sr_dns_rules, sr_rule_sets = _expand_simple_routing_for_singbox(
+            p=p,
+            valid_outbound_tags=valid_outbound_tags,
+            compiled_nodes=compiled_nodes,
+            outbounds=outbounds,
+            sel_tag=sel_tag,
+            is_111=is_111,
+            is_112=is_112,
+            use_fakeip=use_fakeip,
+            warnings=warnings,
+            smart_takeover_tag=smart_takeover_tag,
+        )
+    elif smart_takeover_tag and final_ob == sel_tag:
+        # Smart Select takeover without simple routing: the plain proxy selector is
+        # replaced as the final/default proxy path.
+        final_ob = smart_takeover_tag
     if is_112:
         for idx, ds in enumerate(direct_srvs):
             dtag = "dns-local" if idx == 0 else f"dns-local-{idx + 1}"
@@ -355,7 +699,9 @@ def compile_to_singbox(profile: dict, version_str: str = "", ss_share: dict = No
             dns_rules.append(copy.deepcopy(dr))
 
     # Auto-mirror domain-capable routing rules into DNS rules (direct -> dns-local, reject -> reject, proxy -> fakeip/dns-remote)
-    if mirror_route_dns:
+    if sr_enabled:
+        dns_rules.extend(sr_dns_rules)
+    elif mirror_route_dns:
         def _is_ip_only_rs(tag: str) -> bool:
             tl = tag.lower()
             return tl.startswith("geoip") or tl.endswith("-ip") or tl.endswith("_ip")
@@ -431,70 +777,81 @@ def compile_to_singbox(profile: dict, version_str: str = "", ss_share: dict = No
         else:
             route_rules.append({"inbound": dtag, "outbound": "dns-out"})
 
-    for r in route_cfg.get("rules") or []:
-        if not isinstance(r, dict) or r.get("enabled") is False:
-            continue
-        kind = str(r.get("kind") or r.get("action") or "route").lower()
-        if kind == "sniff":
-            continue
-        if kind == "hijack-dns" and r.get("protocol") in ("dns", ["dns"]):
-            continue
-        # geosite/geoip are mirage-rs-native matchers; sing-box route rules have no
-        # such keys. Emitting the rule without its matcher would silently turn it
-        # into a catch-all, so skip such rules with an explicit warning instead.
-        if r.get("geosite") or r.get("geoip"):
-            has_sb_matcher = any(
-                r.get(mk) not in (None, "", [])
-                for mk in ("protocol", "inbound", "domain", "domain_suffix",
-                           "domain_keyword", "domain_regex", "ip_cidr", "port", "rule_set")
-            ) or bool(r.get("ip_is_private"))
-            if not has_sb_matcher:
-                warnings.append(
-                    "Route rule using geosite/geoip matchers is not supported by sing-box "
-                    "route rules and was skipped (use domain/rule_set matchers or mirage-rs)"
-                )
+    if sr_enabled:
+        route_rules.extend(sr_route_rules)
+        if final_is_block and is_111:
+            route_rules.append({"action": "reject"})
+        seen_rs = {rs["tag"] for rs in sr_rule_sets if isinstance(rs, dict) and rs.get("tag")}
+        rule_sets = list(sr_rule_sets)
+        for rs in route_cfg.get("rule_sets") or []:
+            if isinstance(rs, dict) and rs.get("tag") and rs["tag"] not in seen_rs:
+                rule_sets.append(copy.deepcopy(rs))
+                seen_rs.add(rs["tag"])
+    else:
+        for r in route_cfg.get("rules") or []:
+            if not isinstance(r, dict) or r.get("enabled") is False:
                 continue
-        item = {}
-        for mk in ("protocol", "inbound", "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "port", "rule_set"):
-            v = r.get(mk)
-            if v is not None and v != "" and v != []:
-                item[mk] = v if (not isinstance(v, list) or len(v) > 1) else v[0]
-        if r.get("ip_is_private"):
-            item["ip_is_private"] = True
-        if kind == "hijack-dns":
-            if is_111:
-                item["action"] = "hijack-dns"
-            else:
-                item["outbound"] = "dns-out"
+            kind = str(r.get("kind") or r.get("action") or "route").lower()
+            if kind == "sniff":
+                continue
+            if kind == "hijack-dns" and r.get("protocol") in ("dns", ["dns"]):
+                continue
+            # geosite/geoip are mirage-rs-native matchers; sing-box route rules have no
+            # such keys. Emitting the rule without its matcher would silently turn it
+            # into a catch-all, so skip such rules with an explicit warning instead.
+            if r.get("geosite") or r.get("geoip"):
+                has_sb_matcher = any(
+                    r.get(mk) not in (None, "", [])
+                    for mk in ("protocol", "inbound", "domain", "domain_suffix",
+                               "domain_keyword", "domain_regex", "ip_cidr", "port", "rule_set")
+                ) or bool(r.get("ip_is_private"))
+                if not has_sb_matcher:
+                    warnings.append(
+                        "Route rule using geosite/geoip matchers is not supported by sing-box "
+                        "route rules and was skipped (use domain/rule_set matchers or mirage-rs)"
+                    )
+                    continue
+            item = {}
+            for mk in ("protocol", "inbound", "domain", "domain_suffix", "domain_keyword", "domain_regex", "ip_cidr", "port", "rule_set"):
+                v = r.get(mk)
+                if v is not None and v != "" and v != []:
+                    item[mk] = v if (not isinstance(v, list) or len(v) > 1) else v[0]
+            if r.get("ip_is_private"):
+                item["ip_is_private"] = True
+            if kind == "hijack-dns":
+                if is_111:
+                    item["action"] = "hijack-dns"
+                else:
+                    item["outbound"] = "dns-out"
+                route_rules.append(item)
+                continue
+            if kind == "reject" or (kind == "route" and str(r.get("outbound") or "") in ("block", "__reject__", "__drop__")):
+                if is_111:
+                    item["action"] = "reject"
+                    rm = str(r.get("reject_method") or ("drop" if str(r.get("outbound") or "") == "__drop__" else "")).strip().lower()
+                    if rm == "drop":
+                        item["method"] = "drop"
+                else:
+                    item["outbound"] = "block"
+                route_rules.append(item)
+                continue
+            target_ob = str(r.get("outbound") or sel_tag)
+            if target_ob not in valid_outbound_tags:
+                warnings.append(f"Route rule target '{target_ob}' has no active nodes; routed to '{sel_tag}'.")
+                target_ob = sel_tag
+            item["outbound"] = target_ob
             route_rules.append(item)
-            continue
-        if kind == "reject" or (kind == "route" and str(r.get("outbound") or "") in ("block", "__reject__", "__drop__")):
-            if is_111:
-                item["action"] = "reject"
-                rm = str(r.get("reject_method") or ("drop" if str(r.get("outbound") or "") == "__drop__" else "")).strip().lower()
-                if rm == "drop":
-                    item["method"] = "drop"
-            else:
-                item["outbound"] = "block"
-            route_rules.append(item)
-            continue
-        target_ob = str(r.get("outbound") or sel_tag)
-        if target_ob not in valid_outbound_tags:
-            warnings.append(f"Route rule target '{target_ob}' has no active nodes; routed to '{sel_tag}'.")
-            target_ob = sel_tag
-        item["outbound"] = target_ob
-        route_rules.append(item)
 
-    if final_is_block and is_111:
-        rej_final = {"action": "reject"}
-        if raw_final == "__drop__":
-            rej_final["method"] = "drop"
-        route_rules.append(rej_final)
+        if final_is_block and is_111:
+            rej_final = {"action": "reject"}
+            if raw_final == "__drop__":
+                rej_final["method"] = "drop"
+            route_rules.append(rej_final)
 
-    rule_sets = []
-    for rs in route_cfg.get("rule_sets") or []:
-        if isinstance(rs, dict) and rs.get("tag"):
-            rule_sets.append(copy.deepcopy(rs))
+        rule_sets = []
+        for rs in route_cfg.get("rule_sets") or []:
+            if isinstance(rs, dict) and rs.get("tag"):
+                rule_sets.append(copy.deepcopy(rs))
 
     route_block = {
         "rules": route_rules,
@@ -652,6 +1009,30 @@ def compile_to_mirage(profile: dict, ss_share: dict = None) -> tuple:
     valid_ob_tags = {o["tag"] for o in outbounds}
     fallback_ob = sel_tag if compiled_nodes else "direct"
 
+    # 2b. Smart Select (智能优选): mirrors the sing-box behaviour — clean-pool
+    # selector group, baseline first, optional default-path takeover.
+    smart_takeover_tag = ""
+    smart_cfg = p.get("smart_select") or {}
+    if smart_cfg.get("enabled"):
+        ss_res = sb_profile.filter_smart_select_candidates(smart_cfg, raw_compat_nodes)
+        if ss_res["candidates"]:
+            ss_tag = sb_profile.SMART_SELECT_TAG
+            ss_candidates = list(ss_res["candidates"])
+            ss_baseline = str(ss_res.get("baseline") or "")
+            if ss_baseline in ss_candidates:
+                ss_candidates.remove(ss_baseline)
+                ss_candidates.insert(0, ss_baseline)
+            outbounds.append({"type": "selector", "tag": ss_tag, "outbounds": ss_candidates})
+            valid_ob_tags.add(ss_tag)
+            for ob in outbounds:
+                if ob.get("type") == "selector" and ob.get("tag") == sel_tag:
+                    ob["outbounds"] = [ss_tag, *[t for t in ob.get("outbounds", []) if t != ss_tag]]
+                    break
+            if smart_cfg.get("takeover_default", True):
+                smart_takeover_tag = ss_tag
+        else:
+            warnings.append("Smart Select enabled but 0 compatible candidate nodes matched after filtering; skipped.")
+
     # 3. Advanced DNS
     direct_srvs = [str(s).strip() for s in (dns_cfg.get("direct_servers") or ["223.5.5.5"]) if str(s).strip()]
     resolvers = [
@@ -675,38 +1056,154 @@ def compile_to_mirage(profile: dict, ss_share: dict = None) -> tuple:
 
     # 4. Routing
     m_rules = []
-    for r in route_cfg.get("rules") or []:
-        if not isinstance(r, dict) or r.get("enabled") is False:
-            continue
-        kind = str(r.get("kind") or r.get("action") or "route").lower()
-        if kind in ("sniff", "hijack-dns"):
-            continue
-        item = {}
-        if r.get("ip_is_private"):
-            item["ip_cidr"] = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]
-        for mk in ("inbound", "domain", "domain_suffix", "domain_keyword", "domain_regex", "geosite", "geoip", "ip_cidr", "port"):
-            v = r.get(mk)
-            if v:
-                arr = v if isinstance(v, list) else [v]
-                if mk == "ip_cidr" and "ip_cidr" in item:
-                    item["ip_cidr"] = list(dict.fromkeys(item["ip_cidr"] + arr))
-                else:
-                    item[mk] = arr
-        raw_out = str(r.get("outbound") or "").strip()
-        if kind == "reject" or raw_out in ("block", "__reject__", "__drop__"):
-            tgt = "block"
+    sr = p.get("simple_routing") or {}
+    if sr.get("enabled"):
+        raw_def = str(sr.get("default_outbound") or fallback_ob).strip() or fallback_ob
+        if raw_def in ("block", "__reject__", "__drop__"):
+            def_ob = "block"
+        elif raw_def in valid_ob_tags:
+            def_ob = raw_def
         else:
-            tgt = raw_out or fallback_ob
-        if tgt not in valid_ob_tags:
-            tgt = fallback_ob
-        item["outbound"] = tgt
-        if len(item) > 1:
-            m_rules.append(item)
+            warnings.append(f"Simple routing default outbound '{raw_def}' not found in Mirage-rs; using '{fallback_ob}'.")
+            def_ob = fallback_ob
+        if smart_takeover_tag and def_ob != "block":
+            # Smart Select takeover: default-path rules go through the pool selector.
+            def_ob = smart_takeover_tag
+        h_int_sec = _interval_to_seconds(sr.get("health_interval"), 300)
+        h_url = str(sr.get("health_url") or "https://www.gstatic.com/generate_204")
+        h_tol = int(sr.get("health_tolerance") if sr.get("health_tolerance") is not None else 50)
+        if def_ob not in ("direct", "block") and not smart_takeover_tag:
+            valid_fbs = [
+                fb for fb in (sr.get("fallback_outbounds") or [])
+                if fb in valid_ob_tags and fb != def_ob and fb not in ("block", "__reject__", "__drop__")
+            ]
+            if valid_fbs:
+                auto_tag = "sr-default-auto"
+                seq = 2
+                while auto_tag in valid_ob_tags:
+                    auto_tag = f"sr-default-auto-{seq}"
+                    seq += 1
+                outbounds.append({
+                    "type": "urltest",
+                    "tag": auto_tag,
+                    "outbounds": [def_ob, *valid_fbs],
+                    "url": h_url,
+                    "interval": h_int_sec,
+                    "tolerance": h_tol,
+                })
+                valid_ob_tags.add(auto_tag)
+                def_ob = auto_tag
+        for r in sr.get("rules") or []:
+            if not isinstance(r, dict) or r.get("enabled") is False:
+                continue
+            rid = str(r.get("id") or "sr").strip()
+            rname = str(r.get("name") or rid).strip()
+            if r.get("custom_ruleset_urls"):
+                warnings.append(f"Simple rule '{rname}': custom .srs/.json rule-set URLs are not supported by Mirage-rs and were ignored.")
+            if r.get("detour"):
+                warnings.append(f"Simple rule '{rname}': per-rule pre-proxy detour is not supported by Mirage-rs and was ignored.")
+            raw_tgt = str(r.get("target") or "default").strip() or "default"
+            if raw_tgt == "default":
+                tgt = def_ob
+            elif raw_tgt in ("block", "__reject__", "__drop__"):
+                tgt = "block"
+            elif raw_tgt in valid_ob_tags:
+                tgt = raw_tgt
+            else:
+                warnings.append(f"Simple rule '{rname}' target '{raw_tgt}' not found in Mirage-rs; routed to '{def_ob}'.")
+                tgt = def_ob
+            fb_tag = str(r.get("fallback") or "").strip()
+            if tgt not in ("direct", "block") and fb_tag and fb_tag in valid_ob_tags and fb_tag not in ("block", "__reject__", "__drop__") and fb_tag != tgt:
+                fb_grp = f"sr-fb-{rid}"
+                seq = 2
+                while fb_grp in valid_ob_tags:
+                    fb_grp = f"sr-fb-{rid}-{seq}"
+                    seq += 1
+                outbounds.append({
+                    "type": "urltest",
+                    "tag": fb_grp,
+                    "outbounds": [tgt, fb_tag],
+                    "url": h_url,
+                    "interval": h_int_sec,
+                    "tolerance": h_tol,
+                })
+                valid_ob_tags.add(fb_grp)
+                tgt = fb_grp
 
-    raw_def = str(route_cfg.get("final") or "").strip()
-    def_ob = "block" if raw_def in ("block", "__reject__", "__drop__") else (raw_def or fallback_ob)
-    if def_ob not in valid_ob_tags:
-        def_ob = fallback_ob
+            item = {}
+            dom_vals = {"domain": [], "domain_suffix": [], "domain_keyword": [], "domain_regex": []}
+            ip_cidrs = []
+            geosites = []
+            geoips = []
+            for bkey in r.get("builtin_sets") or []:
+                meta = sb_profile.SIMPLE_BUILTIN_SETS.get(bkey)
+                if not meta:
+                    continue
+                if meta.get("ip_is_private"):
+                    ip_cidrs.extend(["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"])
+                if meta.get("domain_suffix"):
+                    dom_vals["domain_suffix"].extend(meta["domain_suffix"])
+                if meta.get("ip_cidr"):
+                    ip_cidrs.extend(meta["ip_cidr"])
+                if meta.get("geosite"):
+                    geosites.extend(meta["geosite"])
+                if meta.get("geoip"):
+                    geoips.extend(meta["geoip"])
+            parsed_dom = _parse_simple_domain_entries(r.get("domains") or [])
+            for dk, dv in parsed_dom.items():
+                dom_vals[dk].extend(dv)
+            if r.get("ips"):
+                ip_cidrs.extend(r["ips"])
+
+            for dk in ("domain", "domain_suffix", "domain_keyword", "domain_regex"):
+                dedup = list(dict.fromkeys(dom_vals[dk]))
+                if dedup:
+                    item[dk] = dedup
+            if geosites:
+                item["geosite"] = list(dict.fromkeys(geosites))
+            if geoips:
+                item["geoip"] = list(dict.fromkeys(geoips))
+            if ip_cidrs:
+                item["ip_cidr"] = list(dict.fromkeys(ip_cidrs))
+            if item:
+                item["outbound"] = tgt
+                m_rules.append(item)
+    else:
+        for r in route_cfg.get("rules") or []:
+            if not isinstance(r, dict) or r.get("enabled") is False:
+                continue
+            kind = str(r.get("kind") or r.get("action") or "route").lower()
+            if kind in ("sniff", "hijack-dns"):
+                continue
+            item = {}
+            if r.get("ip_is_private"):
+                item["ip_cidr"] = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"]
+            for mk in ("inbound", "domain", "domain_suffix", "domain_keyword", "domain_regex", "geosite", "geoip", "ip_cidr", "port"):
+                v = r.get(mk)
+                if v:
+                    arr = v if isinstance(v, list) else [v]
+                    if mk == "ip_cidr" and "ip_cidr" in item:
+                        item["ip_cidr"] = list(dict.fromkeys(item["ip_cidr"] + arr))
+                    else:
+                        item[mk] = arr
+            raw_out = str(r.get("outbound") or "").strip()
+            if kind == "reject" or raw_out in ("block", "__reject__", "__drop__"):
+                tgt = "block"
+            else:
+                tgt = raw_out or fallback_ob
+            if tgt not in valid_ob_tags:
+                tgt = fallback_ob
+            item["outbound"] = tgt
+            if len(item) > 1:
+                m_rules.append(item)
+
+        raw_def = str(route_cfg.get("final") or "").strip()
+        def_ob = "block" if raw_def in ("block", "__reject__", "__drop__") else (raw_def or fallback_ob)
+        if def_ob not in valid_ob_tags:
+            def_ob = fallback_ob
+        if smart_takeover_tag and def_ob == sel_tag:
+            # Smart Select takeover without simple routing.
+            def_ob = smart_takeover_tag
 
     # 5. Top-level Mirage-rs JSON
     geodata_dir = str(misc.get("geodata_dir") or "/etc/appliance/proxy/dynamic/geosite")

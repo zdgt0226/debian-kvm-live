@@ -12,7 +12,6 @@ import gw_common
 import gw_binaries
 import gw_proxy
 import gw_ssshare
-import gw_splitrules
 import metrics_logs_mgr
 import persistence_mgr
 import sb_profile
@@ -99,47 +98,6 @@ def compile_gateway_profile(profile: dict, engine: str = "") -> dict:
     norm = sb_profile.normalize_gateway_profile(profile)
     eng = engine if engine in sb_profile.SUPPORTED_ENGINES else norm["engine"]
     norm["engine"] = eng
-    # Merge user-managed split-tunnel rules (分流规则). Insertion point (audit F-07/R-08):
-    #   front (ip_is_private / DNS-hijack / sniff positioning)
-    #   + split reject rules (ads first)
-    #   + manual SPECIFIC rules (domain/keyword/cidr — never preempted by splits)
-    #   + split route rules
-    #   + manual CATCH-ALL rules (geosite/geoip/rule_set — e.g. geosite:cn -> direct)
-    # so ad-blocking/AI presets are not preempted AND hand-written specific rules
-    # keep priority over broad split rules.
-    try:
-        # Audit E-05 (was P2-1): surface silently-dropped split rules as
-        # compile warnings instead of swallowing them in a log line.
-        extra, split_warnings = gw_splitrules.expand_split_rules_with_warnings(norm)
-        warnings_pre = list(split_warnings)
-        if extra:
-            rules = norm.setdefault("route", {}).setdefault("rules", [])
-            front, specific, catchall = [], [], []
-            for r in rules:
-                if isinstance(r, dict):
-                    # Audit V-06.2: mirror sb_compile's rule classification
-                    # exactly — protocol may be a string OR a list (e.g. ["dns"]),
-                    # and the kind key may double as an "action" key.
-                    kind_or_act = str(r.get("kind") or r.get("action") or "").lower()
-                    proto = r.get("protocol")
-                    is_dns_proto = (
-                        (isinstance(proto, str) and proto.lower() == "dns")
-                        or (isinstance(proto, list) and any(str(x).lower() == "dns" for x in proto))
-                    )
-                    if r.get("ip_is_private") or is_dns_proto or kind_or_act in ("sniff", "hijack-dns"):
-                        front.append(r)
-                    elif isinstance(r, dict) and (r.get("geosite") or r.get("geoip") or r.get("rule_set")):
-                        catchall.append(r)
-                    else:
-                        specific.append(r)
-                else:
-                    specific.append(r)
-            splits_block = [e for e in extra if e.get("kind") == "reject"]
-            splits_route = [e for e in extra if e.get("kind") != "reject"]
-            norm["route"]["rules"] = front + splits_block + specific + splits_route + catchall
-    except Exception as exc:
-        log.warning("split-rule merge failed (%s); compiling without split rules", exc)
-        warnings_pre = [f"Split-rule merge failed ({exc}); compiled without split rules"]
     ss_share = gw_ssshare.load_ss_share_config()
     if eng in ("sing-box", "sing-box-ebpf"):
         ver = gw_binaries.get_binary_info("sing-box").get("version", "")
@@ -151,15 +109,15 @@ def compile_gateway_profile(profile: dict, engine: str = "") -> dict:
         "engine": eng,
         "compiled": compiled,
         "content": json.dumps(compiled, indent=2, ensure_ascii=False) + "\n",
-        "warnings": warnings_pre + warnings,
+        "warnings": warnings,
     }
 
 def resolve_active_engine(requested: str = "") -> str:
-    """Resolve the engine split-rule/UI callers should operate on.
+    """Resolve the active proxy engine for UI and gateway profile callers.
 
     Priority: explicit valid request -> running engine -> autostart engine ->
-    profile default. Mirrors get_gateway_profile_overview() so split rules never
-    silently switch a running mirage-rs install back to sing-box (audit F-05).
+    profile default. Ensures running mirage-rs installs are not silently
+    retargeted to sing-box.
     """
     eng = str(requested or "").strip()
     if eng in sb_profile.SUPPORTED_ENGINES:
@@ -264,6 +222,7 @@ def get_gateway_profile_overview(engine: str = "") -> dict:
         "compiled_content": comp["content"],
         "compiled_warnings": comp["warnings"],
         "configured_autostart": autostart_eng,
+        "simple_builtin_sets": sb_profile.list_simple_builtin_sets(),
     }
 
 def _validate_group_finals(profile: dict) -> None:
@@ -320,6 +279,11 @@ def apply_gateway_profile(profile: dict, engine: str = "", activate: bool = Fals
 
     if activate:
         sw = gw_proxy.switch_proxy_engine(eng)
+        try:
+            import gw_smartselect  # deferred: avoid circular import at module load time
+            gw_smartselect.notify_daemon("HUP")
+        except Exception:
+            pass
         return {
             "ok": True,
             "engine": eng,
@@ -335,6 +299,11 @@ def apply_gateway_profile(profile: dict, engine: str = "", activate: bool = Fals
     if fw_note:
         check_msgs.append(fw_note)
     chk_str = " | ".join(m for m in check_msgs if m)
+    try:
+        import gw_smartselect  # deferred: avoid circular import at module load time
+        gw_smartselect.notify_daemon("HUP")
+    except Exception:
+        pass
     return {
         "ok": True,
         "engine": eng,
@@ -346,53 +315,37 @@ def apply_gateway_profile(profile: dict, engine: str = "", activate: bool = Fals
         "message": f"Saved profile & compiled {eng} config" + (f" ({chk_str})" if chk_str else "."),
     }
 
-def create_urltest_group(name: str, member_tags, engine: str = "") -> dict:
-    """Create a manual-membership urltest group (测速组) from checked nodes.
+def apply_simple_routing(payload: dict, engine: str = "", activate: bool = True,
+                         expected_revision: str = "") -> dict:
+    """Update profile['simple_routing'] (and optional dns/transparent settings), compile, and optionally activate."""
+    if not isinstance(payload, dict):
+        raise ValueError("payload must be an object")
+    eng = resolve_active_engine(engine or str(payload.get("engine") or "").strip())
+    prof = load_gateway_profile(eng)
 
-    Powers the split-rules quick-group widget: check nodes -> form a group ->
-    the group becomes a first-class target for split rules and routing.
-    Membership is frozen via ``match_mode="manual"`` + ``manual_nodes`` so
-    subscription churn cannot silently reshape the group. Members are filtered
-    to enabled, engine-routable nodes; raises ValueError on empty input.
-    """
-    raw_members = member_tags if isinstance(member_tags, list) else []
-    wanted = []
-    for t in raw_members:
-        ts = str(t or "").strip()
-        if ts and ts not in wanted:
-            wanted.append(ts)
-    if not wanted:
-        raise ValueError("At least one node must be selected")
-    if len(wanted) > 64:
-        raise ValueError("Too many nodes (max 64 per group)")
-    gname = str(name or "").strip()[:80] or "Speed-test Group"
+    action = str(payload.get("action") or "").strip().lower()
+    if action == "reset_presets":
+        sr_cur = prof.get("simple_routing") if isinstance(prof.get("simple_routing"), dict) else sb_profile.default_simple_routing()
+        sr_cur["rules"] = sb_profile.default_simple_routing()["rules"]
+        prof["simple_routing"] = sr_cur
+    elif "simple_routing" in payload:
+        sr_in = payload.get("simple_routing")
+        if not isinstance(sr_in, dict):
+            raise ValueError("simple_routing must be an object")
+        cur_sr = prof.get("simple_routing") if isinstance(prof.get("simple_routing"), dict) else {}
+        merged_sr = {**cur_sr, **sr_in}
+        prof["simple_routing"] = merged_sr
 
-    profile = load_gateway_profile(engine)
-    node_tags = set()
-    for n in profile.get("nodes") or []:
-        if not isinstance(n, dict) or n.get("enabled") is False:
-            continue
-        tag = str(n.get("tag") or "").strip()
-        ntype = str(n.get("type") or "").lower()
-        if tag and ntype != "shadowtls":
-            node_tags.add(tag)
-    members = [t for t in wanted if t in node_tags]
-    if not members:
-        raise ValueError("None of the selected nodes exist in the current profile")
+    if isinstance(payload.get("dns"), dict):
+        prof.setdefault("dns", {}).update(payload["dns"])
+    if isinstance(payload.get("transparent"), dict):
+        prof.setdefault("transparent", {}).update(payload["transparent"])
+    if "urltest_groups" in payload:
+        ut_in = payload.get("urltest_groups")
+        if not isinstance(ut_in, list):
+            raise ValueError("urltest_groups must be a list")
+        prof["urltest_groups"] = ut_in
 
-    groups = profile.get("urltest_groups")
-    if not isinstance(groups, list):
-        groups = []
-        profile["urltest_groups"] = groups
-    existing_tags = {str(g.get("tag") or "").strip() for g in groups if isinstance(g, dict)}
-    import re as _re
-    slug = _re.sub(r"[^a-z0-9]+", "-", gname.lower()).strip("-")[:24] or "ut"
-    tag = slug
-    i = 2
-    while tag in existing_tags:
-        tag = f"{slug}-{i}"
-        i += 1
-    group = {"tag": tag, "name": gname, "match_mode": "manual", "manual_nodes": members}
-    groups.append(group)
-    save_gateway_profile(profile, engine)
-    return group
+    res = apply_gateway_profile(prof, engine=eng, activate=activate, expected_revision=expected_revision)
+    res["simple_builtin_sets"] = sb_profile.list_simple_builtin_sets()
+    return res

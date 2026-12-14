@@ -111,6 +111,11 @@ def switch_proxy_engine(engine: str) -> dict:
                 gw_common._run([str(gw_profile.EBPF_FW_HELPER), "restore"], timeout=10)
             autostart["proxy_engine"] = ""
             persistence_mgr.save_autostart(autostart)
+            try:
+                import gw_smartselect  # deferred: avoid circular import at module load time
+                gw_smartselect.notify_daemon("HUP", ensure_started=False)
+            except Exception:
+                pass
             return {"ok": True, "active_engine": "none", "message": "Stopped proxy engine (BGP routes withdrawn fail-open; firewall rules restored)."}
 
         svc_eng = "sing-box" if engine in ("sing-box", "sing-box-ebpf") else "mirage-rs"
@@ -166,6 +171,11 @@ def switch_proxy_engine(engine: str) -> dict:
     else:
         n_trim = len(fw["ebpf_removed_tables"]) + len(fw["ebpf_removed_chains"]) + len(fw["ebpf_removed_rules"])
         fw_txt = f" Auto-disabled {n_trim} redundant firewall items." if n_trim else " TPROXY firewall cleaned."
+    try:
+        import gw_smartselect  # deferred: avoid circular import at module load time
+        gw_smartselect.notify_daemon("HUP", ensure_started=True)
+    except Exception:
+        pass
     return {
         "ok": True,
         "active_engine": engine,

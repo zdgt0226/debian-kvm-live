@@ -10,8 +10,10 @@ import json
 import os
 import re
 import socket
+import subprocess
 import tarfile
 import time
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,6 +21,11 @@ import persistence_mgr
 import pm_boot
 import backup_crypto
 
+
+# P3-1: bundles at or below this size are slurped into RAM and validated in one
+# shot; larger bundles stream through tarfile/openssl. Unit tests patch this
+# constant to exercise the streaming branch without allocating 17 MiB.
+STREAM_RESTORE_THRESHOLD = 16 * 1024 * 1024
 
 class _BoundedReader:
     """File-like wrapper capping reads to exact Content-Length bytes (non-seeking streaming)."""
@@ -39,6 +46,29 @@ class _BoundedReader:
         self.remaining -= len(data)
         self.bytes_read += len(data)
         return data
+
+class _PrefixedReader:
+    """File-like wrapper returning `prefix` bytes first, then reading `reader`.
+
+    P3 fix: import_backup_stream() consumes the first len(MAGIC) bytes to detect
+    the encryption envelope; the unencrypted large-stream branch must re-attach
+    those bytes instead of silently dropping them.
+    """
+
+    def __init__(self, prefix: bytes, reader):
+        self._prefix = prefix
+        self._reader = reader
+
+    def read(self, size: int = -1) -> bytes:
+        if self._prefix:
+            if size is None or size < 0 or size >= len(self._prefix):
+                chunk = self._prefix
+                self._prefix = b""
+            else:
+                chunk = self._prefix[:size]
+                self._prefix = self._prefix[size:]
+            return chunk
+        return self._reader.read(size)
 
 def _sync_image_to_ram_best_effort(src_path: Path, clean_name: str) -> str:
     """Copy a persisted VM image into /run/vm/<clean_name> atomically if RAM & tmpfs headroom allow."""
@@ -432,6 +462,59 @@ def _stream_decrypt_bounded(bounded, remaining: int, passphrase: str):
     os.close(r_fd)
     return proc
 
+def _finish_decrypt_proc(proc, abort: bool = False) -> int:
+    """Reap the openssl decryptor Popen and return its exit code.
+
+    abort=False (graceful, used before committing): drain and close stdout
+    first — leftover tail bytes would otherwise SIGPIPE-kill a healthy openssl
+    and fake a non-zero rc — then wait for natural exit.
+    abort=True (error path): close stdout so an openssl stuck writing a full
+    pipe unblocks, then terminate()/kill() with bounded waits.
+    """
+    def _close_stdout():
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
+        except (OSError, ValueError):
+            pass
+
+    if abort:
+        _close_stdout()
+        if proc.poll() is None:
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+        return proc.returncode
+
+    try:
+        if proc.stdout is not None:
+            while proc.stdout.read(65536):
+                pass
+    except (OSError, ValueError):
+        pass
+    _close_stdout()
+    try:
+        return proc.wait(timeout=30)
+    except subprocess.TimeoutExpired:
+        rc = proc.poll()
+        if rc is None:
+            proc.kill()
+            rc = proc.wait(timeout=5)
+        return rc
+
 def import_backup_stream(rfile, content_length: int, passphrase: str = "") -> dict:
     """Stream-validate & atomically restore Tier 1 state.tar.gz AND any bundled VM images (v2/images/*).
 
@@ -457,9 +540,9 @@ def import_backup_stream(rfile, content_length: int, passphrase: str = "") -> di
         if not passphrase:
             raise ValueError("This backup is encrypted (openssl AES-256). Provide the passphrase to restore it.")
 
-    # Standard Tier 1 backups (<= 16 MiB): slurp slow network stream into RAM first,
+    # Standard Tier 1 backups (<= STREAM_RESTORE_THRESHOLD): slurp slow network stream into RAM first,
     # validate outside appliance_lock(), and lock only for the fast atomic commit.
-    if content_length <= 16 * 1024 * 1024:
+    if content_length <= STREAM_RESTORE_THRESHOLD:
         raw_buf = head + bounded.read()
         if encrypted:
             raw_buf = backup_crypto.decrypt_bytes(raw_buf, passphrase)
@@ -477,153 +560,176 @@ def import_backup_stream(rfile, content_length: int, passphrase: str = "") -> di
         remaining = content_length - len(head)
         decrypt_proc = _stream_decrypt_bounded(bounded, remaining, passphrase)
         tar_source = decrypt_proc.stdout
+    else:
+        # P3 fix: `head` was already consumed for envelope detection — re-prefix it
+        # so the unencrypted streaming branch does not silently drop the first
+        # MAGIC bytes and corrupt the gzip/tar header.
+        tar_source = _PrefixedReader(head, bounded)
 
-    with persistence_mgr.appliance_lock():
-        with persistence_mgr.mount_persistence("rw") as (mnt, dev):
-            v2_dir = mnt / "v2"
-            img_dir = v2_dir / "images"
-            try:
-                with tarfile.open(fileobj=tar_source, mode="r|gz") as tf:
-                    for member in tf:
-                        total_members += 1
-                        if total_members > persistence_mgr.MAX_TAR_MEMBERS:
-                            raise ValueError(f"Archive exceeds maximum member limit ({persistence_mgr.MAX_TAR_MEMBERS})")
-                        if member.size < 0:
-                            raise ValueError(f"Invalid negative member size in archive: {member.name}")
-                        name = member.name.lstrip("./") if member.name.startswith("./") else member.name
-                        if not name or name == ".":
-                            continue
-                        if member.name.startswith("/") or ".." in Path(name).parts:
-                            raise ValueError(f"Unsafe path traversal entry in archive: {member.name}")
-                        if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
-                            raise ValueError(f"Disallowed special/link entry in archive: {member.name}")
-                        if member.isdir():
-                            continue
+    try:
+        with persistence_mgr.appliance_lock():
+            with persistence_mgr.mount_persistence("rw") as (mnt, dev):
+                v2_dir = mnt / "v2"
+                img_dir = v2_dir / "images"
+                try:
+                    try:
+                        with tarfile.open(fileobj=tar_source, mode="r|gz") as tf:
+                            for member in tf:
+                                total_members += 1
+                                if total_members > persistence_mgr.MAX_TAR_MEMBERS:
+                                    raise ValueError(f"Archive exceeds maximum member limit ({persistence_mgr.MAX_TAR_MEMBERS})")
+                                if member.size < 0:
+                                    raise ValueError(f"Invalid negative member size in archive: {member.name}")
+                                name = member.name.lstrip("./") if member.name.startswith("./") else member.name
+                                if not name or name == ".":
+                                    continue
+                                if member.name.startswith("/") or ".." in Path(name).parts:
+                                    raise ValueError(f"Unsafe path traversal entry in archive: {member.name}")
+                                if member.issym() or member.islnk() or member.ischr() or member.isblk() or member.isfifo():
+                                    raise ValueError(f"Disallowed special/link entry in archive: {member.name}")
+                                if member.isdir():
+                                    continue
 
-                        if name == "manifest.json":
-                            if member.size > 256 * 1024:
-                                raise ValueError("manifest.json exceeds 256 KiB limit")
-                            fobj = tf.extractfile(member)
-                            if fobj:
-                                orig_meta = json.loads(fobj.read(256 * 1024).decode("utf-8"))
-                            continue
+                                if name == "manifest.json":
+                                    if member.size > 256 * 1024:
+                                        raise ValueError("manifest.json exceeds 256 KiB limit")
+                                    fobj = tf.extractfile(member)
+                                    if fobj:
+                                        orig_meta = json.loads(fobj.read(256 * 1024).decode("utf-8"))
+                                    continue
 
-                        img_kind, img_name = _parse_bundle_image_member(name)
-                        if img_kind == "sidecar":
-                            # Drain sidecar safely; we compute authoritative SHA-256 on stream
-                            fobj = tf.extractfile(member)
-                            if fobj:
-                                while fobj.read(65536):
-                                    pass
-                            continue
-                        if img_kind == "image":
-                            st_fs = os.statvfs(str(mnt))
-                            free_bytes = st_fs.f_bavail * st_fs.f_frsize
-                            if free_bytes < member.size + (32 * 1024 * 1024):
-                                raise RuntimeError(
-                                    f"Insufficient free space on {dev} for VM image '{img_name}' "
-                                    f"({member.size // (1024 * 1024)} MiB)."
-                                )
-                            img_dir.mkdir(parents=True, exist_ok=True)
-                            dst = img_dir / img_name
-                            tmp = img_dir / f".{img_name}.restore.tmp"
-                            h = hashlib.sha256()
-                            written = 0
-                            fobj = tf.extractfile(member)
-                            if fobj is None:
-                                raise ValueError(f"Unable to read image member: {name}")
-                            with tmp.open("wb") as fout:
-                                while True:
-                                    ck = fobj.read(65536)
-                                    if not ck:
-                                        break
-                                    h.update(ck)
-                                    fout.write(ck)
-                                    written += len(ck)
-                                fout.flush()
-                                os.fsync(fout.fileno())
-                            staged_images.append((tmp, dst, h.hexdigest(), written, img_name))
-                            continue
+                                img_kind, img_name = _parse_bundle_image_member(name)
+                                if img_kind == "sidecar":
+                                    # Drain sidecar safely; we compute authoritative SHA-256 on stream
+                                    fobj = tf.extractfile(member)
+                                    if fobj:
+                                        while fobj.read(65536):
+                                            pass
+                                    continue
+                                if img_kind == "image":
+                                    st_fs = os.statvfs(str(mnt))
+                                    free_bytes = st_fs.f_bavail * st_fs.f_frsize
+                                    if free_bytes < member.size + (32 * 1024 * 1024):
+                                        raise RuntimeError(
+                                            f"Insufficient free space on {dev} for VM image '{img_name}' "
+                                            f"({member.size // (1024 * 1024)} MiB)."
+                                        )
+                                    img_dir.mkdir(parents=True, exist_ok=True)
+                                    dst = img_dir / img_name
+                                    tmp = img_dir / f".{img_name}.restore.tmp"
+                                    h = hashlib.sha256()
+                                    written = 0
+                                    fobj = tf.extractfile(member)
+                                    if fobj is None:
+                                        raise ValueError(f"Unable to read image member: {name}")
+                                    with tmp.open("wb") as fout:
+                                        while True:
+                                            ck = fobj.read(65536)
+                                            if not ck:
+                                                break
+                                            h.update(ck)
+                                            fout.write(ck)
+                                            written += len(ck)
+                                        fout.flush()
+                                        os.fsync(fout.fileno())
+                                    staged_images.append((tmp, dst, h.hexdigest(), written, img_name))
+                                    continue
 
-                        if not persistence_mgr._is_allowed_path(name, allowed_roots, excludes):
-                            raise ValueError(f"Disallowed path in Tier 1 archive: {name}")
-                        tier1_uncompressed += member.size
-                        if tier1_uncompressed > persistence_mgr.MAX_TAR_UNCOMPRESSED_BYTES:
-                            raise ValueError(
-                                f"Tier 1 config uncompressed size exceeds "
-                                f"{persistence_mgr.MAX_TAR_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB limit"
-                            )
-                        fobj = tf.extractfile(member)
-                        data = fobj.read() if fobj else b""
-                        tier1_entries.append((name, (member.mode & 0o777) or 0o644, member.mtime or int(time.time()), data))
+                                if not persistence_mgr._is_allowed_path(name, allowed_roots, excludes):
+                                    raise ValueError(f"Disallowed path in Tier 1 archive: {name}")
+                                tier1_uncompressed += member.size
+                                if tier1_uncompressed > persistence_mgr.MAX_TAR_UNCOMPRESSED_BYTES:
+                                    raise ValueError(
+                                        f"Tier 1 config uncompressed size exceeds "
+                                        f"{persistence_mgr.MAX_TAR_UNCOMPRESSED_BYTES // (1024 * 1024)} MiB limit"
+                                    )
+                                fobj = tf.extractfile(member)
+                                data = fobj.read() if fobj else b""
+                                tier1_entries.append((name, (member.mode & 0o777) or 0o644, member.mtime or int(time.time()), data))
+                    except (tarfile.TarError, EOFError, OSError, zlib.error):
+                        # P3-1: a wrong passphrase or corrupted ciphertext yields garbage
+                        # plaintext; gzip/tar parsing fails (often with zero members read).
+                        # Reap openssl first so a misleading 'not a gzip file' error is never
+                        # reported, and nothing tampered is staged before verification.
+                        rc = 0
+                        if decrypt_proc is not None:
+                            rc = _finish_decrypt_proc(decrypt_proc, abort=True)
+                            decrypt_proc = None
+                        if total_members == 0 or rc != 0:
+                            raise ValueError("Decryption failed — wrong passphrase or corrupted backup.") from None
+                        raise
 
-                if not tier1_entries:
-                    if decrypt_proc is not None and decrypt_proc.poll() is not None and decrypt_proc.returncode != 0:
-                        raise ValueError("Decryption failed — wrong passphrase or corrupted backup.")
-                    raise ValueError("Archive contains no valid Tier 1 configuration files.")
+                    if not tier1_entries:
+                        if decrypt_proc is not None:
+                            rc = _finish_decrypt_proc(decrypt_proc, abort=False)
+                            decrypt_proc = None
+                            if rc != 0:
+                                raise ValueError("Decryption failed — wrong passphrase or corrupted backup.")
 
-                # Rebuild a clean pure-Tier-1 state.tar.gz so /v2/state.tar.gz stays slim for initramfs hydration
-                clean_meta = {
-                    "schema_version": 2,
-                    "tier": "tier1",
-                    "hostname": str(orig_meta.get("hostname") or socket.gethostname()),
-                    "file_count": len(tier1_entries),
-                    "created_at": str(orig_meta.get("created_at") or datetime.now(timezone.utc).isoformat()),
-                }
-                state_buf = io.BytesIO()
-                with gzip.GzipFile(filename="", mode="wb", fileobj=state_buf) as gz:
-                    with tarfile.open(fileobj=gz, mode="w") as out_tf:
-                        mb = (json.dumps(clean_meta, indent=2) + "\n").encode("utf-8")
-                        mi = tarfile.TarInfo("manifest.json")
-                        mi.size = len(mb)
-                        mi.mode = 0o644
-                        mi.mtime = int(time.time())
-                        out_tf.addfile(mi, io.BytesIO(mb))
-                        for rel, mode, mtime, data in tier1_entries:
-                            ti = tarfile.TarInfo(rel)
-                            ti.size = len(data)
-                            ti.mode = mode
-                            ti.mtime = mtime
-                            ti.uid = 0
-                            ti.gid = 0
-                            ti.uname = "root"
-                            ti.gname = "root"
-                            out_tf.addfile(ti, io.BytesIO(data))
+                    # Rebuild a clean pure-Tier-1 state.tar.gz so /v2/state.tar.gz stays slim for initramfs hydration
+                    clean_meta = {
+                        "schema_version": 2,
+                        "tier": "tier1",
+                        "hostname": str(orig_meta.get("hostname") or socket.gethostname()),
+                        "file_count": len(tier1_entries),
+                        "created_at": str(orig_meta.get("created_at") or datetime.now(timezone.utc).isoformat()),
+                    }
+                    state_buf = io.BytesIO()
+                    with gzip.GzipFile(filename="", mode="wb", fileobj=state_buf) as gz:
+                        with tarfile.open(fileobj=gz, mode="w") as out_tf:
+                            mb = (json.dumps(clean_meta, indent=2) + "\n").encode("utf-8")
+                            mi = tarfile.TarInfo("manifest.json")
+                            mi.size = len(mb)
+                            mi.mode = 0o644
+                            mi.mtime = int(time.time())
+                            out_tf.addfile(mi, io.BytesIO(mb))
+                            for rel, mode, mtime, data in tier1_entries:
+                                ti = tarfile.TarInfo(rel)
+                                ti.size = len(data)
+                                ti.mode = mode
+                                ti.mtime = mtime
+                                ti.uid = 0
+                                ti.gid = 0
+                                ti.uname = "root"
+                                ti.gname = "root"
+                                out_tf.addfile(ti, io.BytesIO(data))
 
-                state_raw = state_buf.getvalue()
-                info = persistence_mgr.validate_tar_bytes(state_raw, "tier1")
+                    state_raw = state_buf.getvalue()
+                    info = persistence_mgr.validate_tar_bytes(state_raw, "tier1")
 
-                # Atomic commit of Tier 1 state + all staged Tier 3 VM disk images
-                if (v2_dir / "state.tar.gz").is_file():
-                    persistence_mgr._archive_state_to_history(v2_dir)
-                persistence_mgr._atomic_write_with_prev(v2_dir / "state.tar.gz", state_raw, info["sha256"])
+                    # P3-1: commit-before-verify — the decryptor must have exited
+                    # cleanly BEFORE _archive_state_to_history /
+                    # _atomic_write_with_prev / staged-image rotation touch the USB,
+                    # so a wrong passphrase or corrupted ciphertext can never leave
+                    # a tampered/truncated plaintext behind.
+                    if decrypt_proc is not None:
+                        rc = _finish_decrypt_proc(decrypt_proc, abort=False)
+                        decrypt_proc = None
+                        if rc != 0:
+                            raise ValueError("Decryption failed — wrong passphrase or corrupted backup.")
 
-                restored_images = []
-                ram_warnings = []
-                for tmp, dst, sha_hex, sz, img_name in staged_images:
-                    persistence_mgr._rotate_tmp_into_place(tmp, dst, sha_hex, write_sha=True)
-                    warn = _sync_image_to_ram_best_effort(dst, img_name)
-                    if warn:
-                        ram_warnings.append(f"{img_name}: {warn}")
-                    restored_images.append({"name": img_name, "size": sz, "sha256": sha_hex})
-            except Exception:
-                for tmp, _dst, _sha, _sz, _nm in staged_images:
-                    tmp.unlink(missing_ok=True)
-                raise
+                    # Atomic commit of Tier 1 state + all staged Tier 3 VM disk images
+                    if (v2_dir / "state.tar.gz").is_file():
+                        persistence_mgr._archive_state_to_history(v2_dir)
+                    persistence_mgr._atomic_write_with_prev(v2_dir / "state.tar.gz", state_raw, info["sha256"])
 
-    # Audit E-08: a wrong passphrase surfaces as openssl rc != 0 AFTER tarfile
-    # hits EOF on the (empty) plaintext — reject before committing anything.
-    if decrypt_proc is not None:
-        try:
-            decrypt_proc.stdout.close()
-        except OSError:
-            pass
-        try:
-            rc = decrypt_proc.wait(timeout=30)
-        except Exception:
-            rc = decrypt_proc.poll()
-        if rc != 0:
-            raise ValueError("Decryption failed — wrong passphrase or corrupted backup.")
+                    restored_images = []
+                    ram_warnings = []
+                    for tmp, dst, sha_hex, sz, img_name in staged_images:
+                        persistence_mgr._rotate_tmp_into_place(tmp, dst, sha_hex, write_sha=True)
+                        warn = _sync_image_to_ram_best_effort(dst, img_name)
+                        if warn:
+                            ram_warnings.append(f"{img_name}: {warn}")
+                        restored_images.append({"name": img_name, "size": sz, "sha256": sha_hex})
+                except Exception:
+                    for tmp, _dst, _sha, _sz, _nm in staged_images:
+                        tmp.unlink(missing_ok=True)
+                    raise
+    finally:
+        # P3-1: never leave an unreaped openssl decryptor behind (zombie process
+        # or deadlocked pipe) on any exit path.
+        if decrypt_proc is not None:
+            _finish_decrypt_proc(decrypt_proc, abort=True)
 
     # Drain any trailing padding bytes so browser XHR receives response cleanly
     while bounded.remaining > 0:

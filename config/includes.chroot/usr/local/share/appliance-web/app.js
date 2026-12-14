@@ -60,6 +60,7 @@
     .replace(/\n/g, "\\n")
     .replace(/\u2028/g, "\\u2028")
     .replace(/\u2029/g, "\\u2029"));
+  const escHtml = esc; // HTML-escape alias (Smart Select / decision-log renderers)
   const t = (key) => (window.I18N[lang] && window.I18N[lang][key]) || (window.I18N.en && window.I18N.en[key]) || key;
   const L = (zh, en) => (lang === "zh" ? zh : en);
 
@@ -170,15 +171,12 @@
       if (netState && netState.interfaces) renderInterfacesTable();
       if (activeTab === "netsec" && activeSub.netsec === "net-diag") renderActiveDiagPane();
       if (activeTab === "system" && activeSub.system === "sys-sysctl" && sysctlState) renderSysctlGroups();
-      // Audit F-15.2/R-05.2: split-rules modal is fully JS-rendered; refresh on language switch.
-      if (activeTab === "gateway" && $("modalGwSplit") && !$("modalGwSplit").classList.contains("hidden")) {
-        renderSplitPresetGrid();
-        renderSplitRulesList();
-        refreshSplitNewTargetSelect();
-        updateSplitFormButtons();
+      if (activeTab === "gateway" && activeSub.gateway === "gw-simple") {
+        renderSimpleRouting();
       }
-      if (activeTab === "gateway" && activeSub.gateway === "gw-proxy") {
-        renderSplitComplement();
+      if (activeTab === "gateway" && activeSub.gateway === "gw-smart") renderSmartSelect();
+      if (activeTab === "gateway" && $("modalSrRule") && !$("modalSrRule").classList.contains("hidden")) {
+        renderSrBuiltinChips();
       }
       const etDlg = $("modalNicEthtool");
       if (etDlg && !etDlg.classList.contains("hidden") && ethtoolState) renderEthtoolModal();
@@ -565,7 +563,7 @@
     });
     const map = {
       netsec: ["net-ifaces", "net-fw", "net-diag"],
-      gateway: ["gw-proxy", "gw-ss", "gw-bird"],
+      gateway: ["gw-proxy", "gw-simple", "gw-smart", "gw-ss", "gw-bird"],
       vms: ["vm-list", "vm-create", "vm-pci"],
       console: ["con-term", "con-logs"],
       system: ["sys-maint", "sys-ota", "sys-sysctl"]
@@ -576,6 +574,8 @@
     else if (subId === "net-fw") loadFirewall();
     else if (subId === "net-diag") loadDiagnosticsTab();
     else if (subId === "gw-proxy") { loadGateway(gwProfileDirty); startGwTelemetryPoller(); }
+    else if (subId === "gw-simple") { loadSimpleRouting(); startGwTelemetryPoller(); }
+    else if (subId === "gw-smart") { loadSmartSelectStatus(); startSmartSelectPoller(); }
     else if (subId === "gw-ss") { loadSsShare(false); startSsSharePoller(); }
     else if (subId === "gw-bird") loadGateway(gwProfileDirty);
     else if (subId === "sys-maint") { refreshOverview(); loadSystemBackupTab(); }
@@ -600,7 +600,7 @@
 
   const SUBTAB_MAP = {
     netsec: ["net-ifaces", "net-fw", "net-diag"],
-    gateway: ["gw-proxy", "gw-ss", "gw-bird"],
+    gateway: ["gw-proxy", "gw-simple", "gw-smart", "gw-ss", "gw-bird"],
     vms: ["vm-list", "vm-create", "vm-pci"],
     console: ["con-term", "con-logs"],
     system: ["sys-maint", "sys-ota", "sys-sysctl"]
@@ -1214,7 +1214,7 @@
   if ($("btnGoNetFromTopo")) $("btnGoNetFromTopo").addEventListener("click", () => { activeSub.netsec = "net-ifaces"; switchTab("netsec"); });
 
   // ==================== 2A. UNIFIED INTERFACES TABLE + MODAL OVERLAYS ====================
-  const ALL_MODAL_IDS = ["drawerBridge", "drawerVlan", "drawerPhys", "drawerWg", "modalNicEthtool", "drawerFwRule", "modalFwTable", "modalFwSet", "modalFwSubchain", "modalFwVmap", "modalFwDiff", "modalFwRecipes", "modalFwTrace", "modalFwRouting", "modalFwDeleteTable", "modalGwJsonPreview", "modalProxyBin", "modalGwSub", "modalGwGroup", "modalSbOutbound", "modalSbImport", "modalGwBatchDel", "modalSbRoute", "modalMrNode", "modalMrRoute", "modalSbRuleSet", "modalBirdRosScript", "modalExportBackup", "modalFactoryReset", "vmNicMgrCard", "vmXmlCard", "modalVmAddNic", "modalVmPickPci", "modalConfirm", "modalGwSplit"];
+  const ALL_MODAL_IDS = ["drawerBridge", "drawerVlan", "drawerPhys", "drawerWg", "modalNicEthtool", "drawerFwRule", "modalFwTable", "modalFwSet", "modalFwSubchain", "modalFwVmap", "modalFwDiff", "modalFwRecipes", "modalFwTrace", "modalFwRouting", "modalFwDeleteTable", "modalGwJsonPreview", "modalProxyBin", "modalGwSub", "modalGwGroup", "modalSbOutbound", "modalSbImport", "modalGwBatchDel", "modalSbRoute", "modalMrNode", "modalMrRoute", "modalSbRuleSet", "modalBirdRosScript", "modalExportBackup", "modalFactoryReset", "vmNicMgrCard", "vmXmlCard", "modalVmAddNic", "modalVmPickPci", "modalConfirm", "modalSrRule", "modalSsLogs"];
   const _FOCUSABLE_SEL = 'button:not([disabled]):not(.hidden), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   let activeModalId = "";
   let lastFocusedBeforeModal = null;
@@ -2476,7 +2476,7 @@
         rows.push(`
           <tr style="${en ? "" : "opacity:0.55;"}">
             <td data-label="${colState}">
-              <label class="check-row" style="min-height:22px; gap:5px;">
+              <label class="check-row">
                 <input type="checkbox" ${en ? "checked" : ""} onchange="window._toggleFwRule(${idx}, this.checked)">
                 <span class="mono" style="font-size:11.5px;">#${idx + 1}</span>
                 ${!hasLiveCnt && en ? `<span class="nft-draft-dot" title="${L("草稿未应用", "Unapplied draft")}"></span>` : ""}
@@ -2515,7 +2515,7 @@
         rows.push(`
           <tr style="${en ? "" : "opacity:0.55;"}">
             <td data-label="${colState}">
-              <label class="check-row" style="min-height:22px; gap:5px;">
+              <label class="check-row">
                 <input type="checkbox" ${en ? "checked" : ""} onchange="window._toggleCustomRule('${escJsStr(selectedNftTableKey)}','${escJsStr(curChain.name)}',${idx},this.checked)">
                 <span class="mono" style="font-size:11.5px;">#${idx + 1}</span>
               </label>
@@ -2619,8 +2619,8 @@
           <div class="nft-chip-list">${chips}</div>
           ${isLive && isEdit ? `
             <div class="row" style="margin-top:10px;">
-              <input type="text" id="hotEl-${idx}" placeholder="${s.type === "inet_service" ? "e.g. 443" : (s.type === "ifname" ? "e.g. br-lan" : "e.g. 192.168.1.99")}" style="max-width:220px; min-height:36px;">
-              ${isDyn ? `<input type="text" id="hotTo-${idx}" placeholder="timeout e.g. 10m" value="${esc(s.timeout || "10m")}" style="max-width:130px; min-height:36px;">` : ""}
+              <input type="text" id="hotEl-${idx}" placeholder="${s.type === "inet_service" ? "e.g. 443" : (s.type === "ifname" ? "e.g. br-lan" : "e.g. 192.168.1.99")}" style="max-width:220px;">
+              ${isDyn ? `<input type="text" id="hotTo-${idx}" placeholder="timeout e.g. 10m" value="${esc(s.timeout || "10m")}" style="max-width:130px;">` : ""}
               <button type="button" class="btn btn-ok btn-sm" onclick="window._hotAddSetFromInput(${idx},'${escJsStr(fam)}','${escJsStr(tname)}','${escJsStr(s.name)}',${isDyn})">+ Hot Add (Zero Reload)</button>
             </div>` : ""}
         </div>`;
@@ -3634,7 +3634,7 @@
         rows.push(`
           <tr>
             <td data-label="Enabled">
-              <label class="check-row" style="min-height:24px;">
+              <label class="check-row">
                 <input type="checkbox" ${en ? "checked" : ""} onchange="window._toggleFwRule(${idx}, this.checked)">
                 <span>${en ? "ON" : "OFF"}</span>
               </label>
@@ -4820,6 +4820,7 @@
   let gwPreviewData = { engine: "sing-box", mirage_content: "", singbox_content: "", content: "" };
   let gwEditSubId = "";
   let gwEditGroupIdx = -1;
+  let gwGroupAfterSaveCb = null;
   let gwEditOutIdx = -1;
   let gwEditRuleIdx = -1;
   let gwEditRsIdx = -1;
@@ -4857,6 +4858,23 @@
     if (!p.route || typeof p.route !== "object") p.route = {};
     if (!Array.isArray(p.route.rules)) p.route.rules = [];
     if (!Array.isArray(p.route.rule_sets)) p.route.rule_sets = [];
+    if (!p.simple_routing || typeof p.simple_routing !== "object") {
+      p.simple_routing = {
+        enabled: false,
+        default_outbound: (p.groups && p.groups.selector_tag) || "proxy",
+        fallback_outbounds: [],
+        ruleset_mirror: "",
+        health_url: "https://www.gstatic.com/generate_204",
+        health_interval: "5m",
+        health_tolerance: 50,
+        rules: [],
+      };
+    } else {
+      p.simple_routing.enabled = !!p.simple_routing.enabled;
+      p.simple_routing.default_outbound = p.simple_routing.default_outbound || (p.groups && p.groups.selector_tag) || "proxy";
+      if (!Array.isArray(p.simple_routing.fallback_outbounds)) p.simple_routing.fallback_outbounds = [];
+      if (!Array.isArray(p.simple_routing.rules)) p.simple_routing.rules = [];
+    }
     return p;
   }
 
@@ -5505,8 +5523,8 @@
             <td data-label="${esc(L("动作 / 出口", "Action"))}"><span class="topo-tag ${tagCls}">${esc(actStr)}</span></td>
             <td class="no-label">
               <div class="iface-actions">
-                <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px;" onclick="window._moveSbRule(${idx},-1)" ${dispIdx === 0 ? "disabled" : ""}>↑</button>
-                <button type="button" class="btn btn-secondary btn-sm" style="padding:2px 7px;" onclick="window._moveSbRule(${idx},1)" ${dispIdx === visibleRules.length - 1 ? "disabled" : ""}>↓</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="window._moveSbRule(${idx},-1)" ${dispIdx === 0 ? "disabled" : ""}>↑</button>
+                <button type="button" class="btn btn-secondary btn-sm" onclick="window._moveSbRule(${idx},1)" ${dispIdx === visibleRules.length - 1 ? "disabled" : ""}>↓</button>
                 <button type="button" class="btn btn-secondary btn-sm" onclick="${editFn}">${L("编辑", "Edit")}</button>
                 <button type="button" class="btn btn-danger btn-sm" onclick="window._delSbRule(${idx})">${L("删除", "Delete")}</button>
               </div>
@@ -5585,6 +5603,10 @@
       }
       renderGwTelemetryHeader();
       renderGwNodesTable();
+      if (activeTab === "gateway" && activeSub.gateway === "gw-simple") {
+        renderSrActivePrimaryLine();
+        renderSrGroupsSection();
+      }
     } catch (_) {}
   }
 
@@ -5593,7 +5615,7 @@
       fn: pollGwTelemetry,
       intervalMs: 5000,
       immediate: true,
-      isActive: () => activeTab === "gateway" && activeSub.gateway === "gw-proxy",
+      isActive: () => activeTab === "gateway" && (activeSub.gateway === "gw-proxy" || activeSub.gateway === "gw-simple"),
     });
   }
   if ($("btnGwRefreshTel")) $("btnGwRefreshTel").addEventListener("click", pollGwTelemetry);
@@ -5735,12 +5757,13 @@
     });
   });
 
-  window._editGwGroup = (idx) => {
+  window._editGwGroup = (idx, opts) => {
+    const o = (opts && typeof opts === "object") ? opts : {};
     gwEditGroupIdx = idx;
     const g = (gwProfile && idx >= 0) ? gwProfile.urltest_groups[idx] : null;
     if ($("gwGrpModalTitle")) $("gwGrpModalTitle").textContent = g ? L("编辑测速代理组", "Edit URLTest Group") : L("添加自定义测速代理组", "Add Custom URLTest Group");
-    $("gwGrpTag").value = (g && g.tag) || "";
-    $("gwGrpMatchMode").value = (g && g.match_mode) || "manual";
+    $("gwGrpTag").value = (g && g.tag) || (!g ? (o.defaultTag || "") : "");
+    $("gwGrpMatchMode").value = (g && g.match_mode) || (!g ? (o.defaultMatchMode || "manual") : "manual");
     $("gwGrpPattern").value = (g && g.pattern) || "";
     $("gwGrpExclude").value = (g && g.exclude) || "";
     gwEditGroupManualSet = new Set((g && Array.isArray(g.manual_nodes)) ? g.manual_nodes : []);
@@ -5750,6 +5773,7 @@
     $("gwGrpInterval").value = (g && g.interval) || "5m";
     $("gwGrpTol").value = (g && g.tolerance !== undefined) ? g.tolerance : 50;
     $("gwGrpFinal").value = (g && g.final) || "";
+    gwGroupAfterSaveCb = (typeof o.onSaved === "function") ? o.onSaved : null;
     updateGwGroupPreview();
     openModal("modalGwGroup");
   };
@@ -5778,6 +5802,8 @@
       window._closeAllModals();
       // Immediately persist group changes to RAM profile.json so subscription sync & topbar Save-to-USB always include them
       submitGatewayProfile(false);
+      const cb = gwGroupAfterSaveCb; gwGroupAfterSaveCb = null; if (cb) cb(item.tag);
+      if (activeTab === "gateway" && activeSub.gateway === "gw-simple") renderSimpleRouting();
     });
   }
   window._delGwGroup = (idx) => {
@@ -5790,6 +5816,21 @@
       }
     });
     gwProfileDirty = true;
+    if (srDraft) {
+      let srMod = false;
+      const fbs = (srDraft.fallback_outbounds || []).filter((x) => x !== removedTag);
+      if (fbs.length !== (srDraft.fallback_outbounds || []).length) { srDraft.fallback_outbounds = fbs; srMod = true; }
+      const selTag = (gwProfile.groups && gwProfile.groups.selector_tag) || "proxy";
+      if (srDraft.default_outbound === removedTag) { srDraft.default_outbound = selTag; srMod = true; }
+      (srDraft.rules || []).forEach((r) => {
+        if (!r || typeof r !== "object") return;
+        if (r.target === removedTag) { r.target = "default"; srMod = true; }
+        if (r.fallback === removedTag) { r.fallback = ""; srMod = true; }
+        if (r.detour === removedTag) { r.detour = ""; srMod = true; }
+      });
+      if (srMod) srDirty = true;
+      if (activeTab === "gateway" && activeSub.gateway === "gw-simple") renderSimpleRouting();
+    }
     renderGatewayPipeline();
     submitGatewayProfile(false);
   };
@@ -5798,13 +5839,19 @@
     const g = gwProfile.urltest_groups[idx];
     const eng = currentGwEngine();
     const list = expandUrltestGroupLeafNodes(g, gwProfile.nodes || [], eng, gwProfile.urltest_groups || []);
-    if (!list.length) return showAlert("gwProxyMsg", "warn", L(`代理组 ${g.tag} 当前未勾选或未匹配任何已启用节点。`, `Group ${g.tag} has 0 enabled nodes.`));
-    const gBtn = $("btnTestGrp-" + idx);
-    if (gBtn) { gBtn.disabled = true; gBtn.textContent = L("测速中", "..."); }
+    if (!list.length) return showAlert(activeSub.gateway === "gw-simple" ? "srAlert" : "gwProxyMsg", "warn", L(`代理组 ${g.tag} 当前未勾选或未匹配任何已启用节点。`, `Group ${g.tag} has 0 enabled nodes.`));
+    const setTestBtn = (label, disabled) => {
+      [`btnTestGrp-${idx}`, `btnSrTestGrp-${idx}`].forEach((bid) => {
+        const b = $(bid);
+        if (b) { b.disabled = disabled; b.textContent = label; }
+      });
+    };
+    setTestBtn(L("测速中", "..."), true);
     try {
       await runDelayProbe(list, g.mode || "http", g.url || "https://www.gstatic.com/generate_204", g.tag);
     } finally {
-      if ($("btnTestGrp-" + idx)) { $("btnTestGrp-" + idx).disabled = false; $("btnTestGrp-" + idx).textContent = L("测速", "Test"); }
+      setTestBtn(L("测速", "Test"), false);
+      if (activeTab === "gateway" && activeSub.gateway === "gw-simple") renderSimpleRouting();
     }
   };
 
@@ -7314,9 +7361,6 @@
   if ($("btnGwPrevMirage")) $("btnGwPrevMirage").addEventListener("click", () => setPreviewTab("mirage"));
   if ($("btnGwPrevSingbox")) $("btnGwPrevSingbox").addEventListener("click", () => setPreviewTab("singbox"));
 
-  if ($("btnGwSplitManage")) {
-    $("btnGwSplitManage").addEventListener("click", () => openSplitModal());
-  }
   if ($("btnGwPreviewJson")) {
     $("btnGwPreviewJson").addEventListener("click", async () => {
       collectInlineProfileFields();
@@ -7498,515 +7542,986 @@
   }
 
   // --- Load Gateway Profile & BIRD 2 ---
-  // ===== Split-Tunneling Rules (分流规则) =====
-  let splitState = { engine: "", rules: [], nodes: [], groups: [], presets: [] };
-  let splitEditingId = "";
-  let splitEditingRule = null;
-  let splitEditingOrigType = "";  // Audit V-02: match type the form loaded for the rule being edited
+  // --- Sub 3E: PassWall-style Simple Routing (简洁分流) ---
+  let srDraft = null;
+  let srDirty = false;
+  let srBuiltinCatalog = [];
+  let srEditIdx = -1;
+  let srEditBuiltinSet = new Set();
+  let srDragFromIdx = -1;
 
-  function splitTargetGroups() {
-    // Split-rule targets are the complement layer of the routing/rule-set
-    // system: urltest groups (and the selector) are first-class targets —
-    // traffic matched by a split rule can ride a latency-tested group, the
-    // same outbounds the profile routing rules select from. Groups are kept
-    // visually separate from plain nodes so the hierarchy is obvious.
-    const out = [];
-    const gItems = (splitState.groups || []).map((g) => ({ value: g.tag, label: g.name || g.tag }));
-    if (gItems.length) out.push({ key: "split_optgroup_groups", items: gItems });
-    const nItems = splitState.nodes
-      .filter((n) => n.enabled !== false && n.routable !== false)
-      .map((n) => ({ value: n.tag, label: n.name || n.tag }));
-    if (nItems.length) out.push({ key: "split_optgroup_nodes", items: nItems });
-    return out;
-  }
+  const SR_FALLBACK_BUILTIN_CATALOG = [
+    { key: "private", label_zh: "私有网络 (RFC1918)", label_en: "Private LAN (private)", category: "basic", ip_only: true },
+    { key: "geolocation-cn", label_zh: "国内域名 (geolocation-cn)", label_en: "China Domains (geolocation-cn)", category: "basic", ip_only: false },
+    { key: "cn", label_zh: "CN 域名 (cn)", label_en: "CN Domains (cn)", category: "basic", ip_only: false },
+    { key: "geoip-cn", label_zh: "国内 IP (geoip-cn)", label_en: "China IP (geoip-cn)", category: "basic", ip_only: true },
+    { key: "domestic_video", label_zh: "国内视频 (B站/爱奇艺/优酷)", label_en: "Domestic Video (Bilibili/iQiyi)", category: "basic", ip_only: false },
+    { key: "category-ai-!cn", label_zh: "AI 服务集合 (category-ai-!cn)", label_en: "AI Services (category-ai-!cn)", category: "ai", ip_only: false },
+    { key: "openai", label_zh: "OpenAI / ChatGPT", label_en: "OpenAI / ChatGPT", category: "ai", ip_only: false },
+    { key: "anthropic", label_zh: "Anthropic / Claude", label_en: "Anthropic / Claude", category: "ai", ip_only: false },
+    { key: "gemini", label_zh: "Google Gemini / AI Studio", label_en: "Google Gemini / AI Studio", category: "ai", ip_only: false },
+    { key: "youtube", label_zh: "YouTube", label_en: "YouTube", category: "streaming", ip_only: false },
+    { key: "netflix", label_zh: "Netflix", label_en: "Netflix", category: "streaming", ip_only: false },
+    { key: "disney", label_zh: "Disney+", label_en: "Disney+", category: "streaming", ip_only: false },
+    { key: "tiktok", label_zh: "TikTok", label_en: "TikTok", category: "streaming", ip_only: false },
+    { key: "spotify", label_zh: "Spotify", label_en: "Spotify", category: "streaming", ip_only: false },
+    { key: "twitch", label_zh: "Twitch", label_en: "Twitch", category: "streaming", ip_only: false },
+    { key: "telegram", label_zh: "Telegram 域名", label_en: "Telegram Domains", category: "apps", ip_only: false },
+    { key: "ip:telegram", label_zh: "Telegram IP 段", label_en: "Telegram IPs (ip:telegram)", category: "apps", ip_only: true },
+    { key: "github", label_zh: "GitHub", label_en: "GitHub", category: "apps", ip_only: false },
+    { key: "google", label_zh: "Google", label_en: "Google", category: "apps", ip_only: false },
+    { key: "apple", label_zh: "Apple", label_en: "Apple", category: "apps", ip_only: false },
+    { key: "microsoft", label_zh: "Microsoft", label_en: "Microsoft", category: "apps", ip_only: false },
+    { key: "adblock", label_zh: "广告拦截 (category-ads-all)", label_en: "Ad Blocking (category-ads-all)", category: "apps", ip_only: false },
+    { key: "geolocation-!cn", label_zh: "非中国域名 (geolocation-!cn)", label_en: "Non-China Domains (geolocation-!cn)", category: "apps", ip_only: false },
+  ];
 
-  function splitTargetOptions() {
-    const opts = [];
-    splitTargetGroups().forEach((g) => g.items.forEach((i) => opts.push(i)));
-    return opts;
-  }
-
-  function splitFullMatchList(rule) {
-    const m = rule.match || {};
-    const parts = [];
-    ["domain_suffix", "domain", "domain_keyword", "ip_cidr"].forEach((k) => {
-      if (Array.isArray(m[k]) && m[k].length) parts.push(m[k].join(", "));
+  function srGetTargetBuckets() {
+    const p = gwProfile || ensureGwProfile({});
+    const eng = currentGwEngine();
+    const isMr = eng === "mirage-rs";
+    const compatSet = isMr
+      ? new Set(["mirage", "pyreality", "shadowsocks", "wireguard"])
+      : new Set(["vless", "vmess", "trojan", "shadowsocks", "hysteria2", "hysteria", "tuic", "anytls", "naive", "wireguard", "ssh", "socks", "http"]);
+    const groups = [];
+    const selTag = (p.groups && p.groups.selector_tag) || "proxy";
+    groups.push({ tag: selTag, label: `${selTag} (${L("手动选择组", "Selector")})` });
+    (p.urltest_groups || []).forEach((g) => {
+      if (g && g.tag) groups.push({ tag: g.tag, label: `${g.tag} (${L("自动测速组", "URLTest")})` });
     });
-    return parts.join("\n");
+    const nodes = [];
+    (p.nodes || []).forEach((n) => {
+      if (!n || !n.tag || n.enabled === false) return;
+      const tp = String(n.type || "").toLowerCase();
+      if (tp === "shadowtls" || !compatSet.has(tp)) return;
+      nodes.push({ tag: n.tag, label: `${n.tag} (${tp})`, type: tp });
+    });
+    return { groups, nodes };
   }
 
-  function splitBuildTargetSelect(selected, onChange) {
-    const el = document.createElement("select");
-    el.style.maxWidth = "200px";
-    const groups = splitTargetGroups();
+  function srBuildSelectOptions(sel, opts) {
+    if (!sel) return;
+    const {
+      includeUseDefault = false,
+      includeEmpty = false,
+      emptyLabel = L("-- 请选择 --", "-- None --"),
+      includeDirect = true,
+      includeBlock = false,
+      excludeTag = "",
+      groupsFirst = true,
+      nodesOnly = false,
+      selectedValue = "",
+    } = opts || {};
+    sel.textContent = "";
     const known = new Set();
-    groups.forEach((g) => g.items.forEach((i) => known.add(i.value)));
-    known.add("direct");
-    known.add("block");
-    const mkOpt = (parent, value, label, sel) => {
-      const op = document.createElement("option");
-      op.value = value;
-      op.textContent = label;
-      if (sel) op.selected = true;
-      parent.appendChild(op);
+    const mkOpt = (parent, val, lbl) => {
+      const o = document.createElement("option");
+      o.value = val;
+      o.textContent = lbl;
+      parent.appendChild(o);
+      known.add(val);
     };
-    // Audit F-10.2: never let the browser silently land on "direct" — when the
-    // current selection is empty (preset default) or vanished (orphaned rule),
-    // show an explicit placeholder first.
-    if (!selected || !known.has(selected)) {
-      mkOpt(el, "", selected ? `${t("split_target_missing")}: ${selected}` : t("split_target_placeholder"), true);
+    if (includeEmpty) mkOpt(sel, "", emptyLabel);
+    if (includeUseDefault) mkOpt(sel, "default", L("使用默认出站节点", "Use Default Outbound"));
+    if (includeDirect || includeBlock) {
+      const ogSys = document.createElement("optgroup");
+      ogSys.label = L("系统动作", "Built-in Actions");
+      if (includeDirect) mkOpt(ogSys, "direct", L("直连 (direct)", "Direct (direct)"));
+      if (includeBlock) mkOpt(ogSys, "block", L("阻断 (block)", "Block (block)"));
+      sel.appendChild(ogSys);
     }
-    groups.forEach((g) => {
-      const og = document.createElement("optgroup");
-      og.label = t(g.key);
-      g.items.forEach((i) => mkOpt(og, i.value, i.label, i.value === selected));
-      el.appendChild(og);
-    });
-    mkOpt(el, "direct", t("split_target_direct"), selected === "direct");
-    mkOpt(el, "block", t("split_target_block"), selected === "block");
-    if (onChange) el.addEventListener("change", () => onChange(el.value));
-    return el;
-  }
-
-  function refreshSplitNewTargetSelect(preferredTarget) {
-    const nt = $("splitNewTarget");
-    if (!nt) return;
-    // Audit R-05.1: an explicit preferredTarget (e.g. the rule being edited) wins
-    // over the current DOM value. Audit V-05.3: while EDITING a rule the DOM
-    // value may be empty (orphan target shown only via the placeholder) — fall
-    // back to the edited rule's target so a language switch keeps the localized
-    // "target unavailable: <tag>" label instead of degrading to the bare placeholder.
-    const cur = preferredTarget !== undefined
-      ? String(preferredTarget || "")
-      : (nt.value || (splitEditingId && splitEditingRule && splitEditingRule.target ? String(splitEditingRule.target) : ""));
-    nt.textContent = "";
-    const groups = splitTargetGroups();
-    const known = new Set();
-    groups.forEach((g) => g.items.forEach((i) => known.add(i.value)));
-    known.add("direct");
-    known.add("block");
-    const mk = (parent, v, l) => {
-      const op = document.createElement("option");
-      op.value = v;
-      op.textContent = l;
-      parent.appendChild(op);
-    };
-    if (!cur || !known.has(cur)) mk(nt, "", cur ? `${t("split_target_missing")}: ${cur}` : t("split_target_placeholder"));
-    groups.forEach((g) => {
-      const og = document.createElement("optgroup");
-      og.label = t(g.key);
-      g.items.forEach((i) => mk(og, i.value, i.label));
-      nt.appendChild(og);
-    });
-    mk(nt, "direct", t("split_target_direct"));
-    mk(nt, "block", t("split_target_block"));
-    if (cur && known.has(cur)) nt.value = cur;
-    else nt.value = "";
-  }
-
-  function splitMatchSummary(rule) {
-    const m = rule.match || {};
-    const parts = [];
-    if (m.domain_suffix && m.domain_suffix.length) parts.push(`${t("split_match_suffix")}: ${m.domain_suffix.length}`);
-    if (m.domain && m.domain.length) parts.push(`${t("split_match_domain")}: ${m.domain.length}`);
-    if (m.domain_keyword && m.domain_keyword.length) parts.push(`${t("split_match_keyword")}: ${m.domain_keyword.length}`);
-    if (m.ip_cidr && m.ip_cidr.length) parts.push(`${t("split_match_cidr")}: ${m.ip_cidr.length}`);
-    return parts.join(" · ");
-  }
-
-  async function splitPost(payload) {
-    try {
-      const res = await api("/api/proxy/split-rules", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(Object.assign({ activate: true }, payload)),
-      });
-      const warns = (res.warnings || []).filter((w) => w);
-      if (res.applied) showToast("ok", t("split_applied"));
-      else showToast("warn", t("split_saved_not_applied"));
-      warns.forEach((w) => showToast("warn", w, 8000));
-      await loadSplitRules();
-      return true;
-    } catch (e) {
-      showToast("err", e.message || String(e));
-      return false;
+    const { groups, nodes } = srGetTargetBuckets();
+    if (!nodesOnly && groups.length && groupsFirst) {
+      const ogGrp = document.createElement("optgroup");
+      ogGrp.label = L("策略组 / 测速组", "Strategy & Speed-Test Groups");
+      groups.forEach((g) => { if (g.tag !== excludeTag) mkOpt(ogGrp, g.tag, g.label); });
+      if (ogGrp.children.length) sel.appendChild(ogGrp);
     }
+    if (nodes.length) {
+      const ogNd = document.createElement("optgroup");
+      ogNd.label = L("代理节点", "Proxy Nodes");
+      nodes.forEach((n) => { if (n.tag !== excludeTag) mkOpt(ogNd, n.tag, n.label); });
+      if (ogNd.children.length) sel.appendChild(ogNd);
+    }
+    if (selectedValue && !known.has(selectedValue)) {
+      mkOpt(sel, selectedValue, `${selectedValue} (${L("未在当前列表", "unavailable")})`);
+    }
+    sel.value = selectedValue && known.has(selectedValue) ? selectedValue : (includeEmpty ? "" : (includeUseDefault ? "default" : (sel.options[0] ? sel.options[0].value : "")));
   }
 
-  function renderSplitPresetGrid() {
-    const grid = $("splitPresetGrid");
-    if (!grid) return;
-    grid.textContent = "";
-    splitState.presets.forEach((p) => {
-      const existing = splitState.rules.find((r) => r.preset === p.key);
-      const card = document.createElement("div");
-      card.className = "sub-card";
-      const head = document.createElement("div");
-      head.className = "row";
-      head.style.cssText = "justify-content:space-between; align-items:center; gap:8px;";
-      const title = document.createElement("strong");
-      title.textContent = t(`split_preset_${p.key}`);
-      head.appendChild(title);
-      if (existing && existing.enabled) {
-        const dot = document.createElement("span");
-        dot.className = "badge";
-        // Audit R-05.4: an enabled preset whose target node vanished must NOT
-        // show the green "Active" badge — flag it as broken instead.
-        if (existing.target_missing) {
-          dot.textContent = `⚠ ${t("split_target_missing")}`;
-          dot.style.cssText = "background:var(--danger, #c0392b); color:#fff;";
-        } else {
-          dot.textContent = t("split_active");
-        }
-        head.appendChild(dot);
+  function srResolveLivePrimary(targetTag) {
+    const tl = gwTelemetry || {};
+    if (!tl.running) return { state: "stopped", text: L("代理引擎未运行", "Proxy engine stopped") };
+    if (targetTag === "direct") return { state: "ok", text: "direct" };
+    if (targetTag === "block") return { state: "ok", text: "block" };
+    const p = gwProfile || {};
+    const selTag = (p.groups && p.groups.selector_tag) || "proxy";
+    const gMap = tl.group_now || {};
+    const gTags = new Set((p.urltest_groups || []).map((g) => g.tag));
+    let cur = targetTag;
+    const seen = new Set();
+    const chain = [];
+    while (cur && !seen.has(cur) && chain.length < 5) {
+      seen.add(cur);
+      if (cur === selTag && tl.selected_now) {
+        chain.push(cur);
+        cur = tl.selected_now;
+      } else if (gMap[cur]) {
+        chain.push(cur);
+        cur = gMap[cur];
+      } else if (gTags.has(cur) && tl.urltest_now && cur === ((p.urltest_groups[0] && p.urltest_groups[0].tag) || "auto")) {
+        chain.push(cur);
+        cur = tl.urltest_now;
+      } else {
+        break;
       }
-      card.appendChild(head);
-      const desc = document.createElement("p");
-      desc.className = "muted";
-      desc.style.cssText = "margin:6px 0 8px;";
-      desc.textContent = `${t(`split_preset_${p.key}_desc`)} (${p.domain_count})`;
-      card.appendChild(desc);
-      const row = document.createElement("div");
-      row.className = "row";
-      row.style.cssText = "gap:8px; flex-wrap:wrap; align-items:center;";
-      // Audit F-10.1/R-05.3: an enabled preset's target select updates live; the
-      // button only toggles enabled state (disable path ignores empty target).
-      const sel = splitBuildTargetSelect(existing ? existing.target : p.default_target,
-        existing && existing.enabled ? async (v) => {
-          // Audit V-05.1: revert to the rule's ACTUAL target on placeholder pick
-          // or server failure — mirroring the custom-rule rows so an orphaned
-          // preset select never goes blank (selectedIndex = -1).
-          const revert = () => { sel.value = existing.target_missing ? "" : (existing.target || ""); };
-          if (!v) { showToast("warn", t("split_target_required")); revert(); return; }
-          const okP = await splitPost({ action: "preset", key: p.key, target: v, enabled: true });
-          if (!okP) revert();
-        } : null);
-      row.appendChild(sel);
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "btn btn-sm " + (existing && existing.enabled ? "btn-secondary" : "btn-primary");
-      btn.textContent = existing && existing.enabled ? t("split_preset_disable") : t("split_preset_enable");
-      btn.addEventListener("click", () => {
-        const enabled = !(existing && existing.enabled);
-        const target = sel.value;
-        if (enabled && !target) { showToast("warn", t("split_target_required")); return; }
-        splitPost({ action: "preset", key: p.key, target, enabled });
-      });
-      row.appendChild(btn);
-      card.appendChild(row);
-      grid.appendChild(card);
-    });
+    }
+    if (!chain.length && tl.group_now && tl.group_now["sr-default-auto"]) {
+      return { state: "ok", text: `${tl.group_now["sr-default-auto"]} (sr-default-auto)` };
+    }
+    if (chain.length && cur) {
+      return { state: "ok", text: `${cur} (${chain.join(" → ")})` };
+    }
+    return { state: "ok", text: cur || targetTag };
   }
 
-  function renderSplitRulesList() {
-    const box = $("splitRulesList");
-    if (!box) return;
+  function renderSrActivePrimaryLine() {
+    const el = $("srActivePrimaryLine");
+    if (!el || !srDraft) return;
+    const tgt = srDraft.default_outbound || "proxy";
+    const res = srResolveLivePrimary(tgt);
+    el.className = "sr-primary-live" + (res.state === "ok" ? "" : " is-idle");
+    el.textContent = res.state === "ok"
+      ? L(`当前自动优选主出站：${res.text}`, `Active Primary Outbound: ${res.text}`)
+      : L(`运行状态：${res.text}`, `Status: ${res.text}`);
+  }
+
+  function renderSrFallbackChips() {
+    const box = $("srFallbackChips");
+    const addSel = $("srFallbackAddSel");
+    if (!box || !srDraft) return;
+    const fbs = Array.isArray(srDraft.fallback_outbounds) ? srDraft.fallback_outbounds : [];
+    const defOb = srDraft.default_outbound || "proxy";
+    const isDirectOrBlk = defOb === "direct" || defOb === "block";
+
     box.textContent = "";
-    const custom = splitState.rules.filter((r) => !r.preset);
-    if (!custom.length) {
-      const empty = document.createElement("p");
-      empty.className = "muted";
-      empty.textContent = t("split_empty");
-      box.appendChild(empty);
-      return;
+    if (!fbs.length) {
+      const hint = document.createElement("span");
+      hint.className = "muted";
+      hint.style.fontSize = "12px";
+      hint.textContent = isDirectOrBlk
+        ? L("当前默认出站为直连/阻断，无需配置后备节点。", "Fallback disabled when Default Outbound is direct/block.")
+        : L("暂未添加后备节点（可选）", "No failover nodes configured (optional)");
+      box.appendChild(hint);
+    } else {
+      fbs.forEach((tag, idx) => {
+        const chip = document.createElement("span");
+        chip.className = "sr-fb-chip";
+        const idxEl = document.createElement("span");
+        idxEl.className = "sr-fb-chip-idx";
+        idxEl.textContent = `#${idx + 1}`;
+        const lbl = document.createElement("span");
+        lbl.className = "mono";
+        lbl.textContent = tag;
+        chip.appendChild(idxEl);
+        chip.appendChild(lbl);
+        if (idx > 0) {
+          const up = document.createElement("button");
+          up.type = "button";
+          up.textContent = "↑";
+          up.title = L("上移", "Move up");
+          up.addEventListener("click", () => {
+            const arr = srDraft.fallback_outbounds.slice();
+            [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+            srDraft.fallback_outbounds = arr;
+            srDirty = true;
+            renderSrFallbackChips();
+          });
+          chip.appendChild(up);
+        }
+        if (idx < fbs.length - 1) {
+          const dn = document.createElement("button");
+          dn.type = "button";
+          dn.textContent = "↓";
+          dn.title = L("下移", "Move down");
+          dn.addEventListener("click", () => {
+            const arr = srDraft.fallback_outbounds.slice();
+            [arr[idx], arr[idx + 1]] = [arr[idx + 1], arr[idx]];
+            srDraft.fallback_outbounds = arr;
+            srDirty = true;
+            renderSrFallbackChips();
+          });
+          chip.appendChild(dn);
+        }
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.textContent = "×";
+        rm.title = L("移除", "Remove");
+        rm.addEventListener("click", () => {
+          srDraft.fallback_outbounds = srDraft.fallback_outbounds.filter((_, j) => j !== idx);
+          srDirty = true;
+          renderSrFallbackChips();
+        });
+        chip.appendChild(rm);
+        box.appendChild(chip);
+      });
     }
-    custom.forEach((rule) => {
-      const row = document.createElement("div");
-      row.className = "row";
-      row.style.cssText = "justify-content:space-between; align-items:center; gap:8px; padding:8px 0; border-bottom:1px solid var(--border); flex-wrap:wrap;";
-      const info = document.createElement("div");
-      info.style.minWidth = "0";
-      const name = document.createElement("strong");
-      name.textContent = rule.name;
-      const meta = document.createElement("div");
-      meta.className = "muted";
-      meta.textContent = splitMatchSummary(rule);
-      // Audit F-09: surface rules whose target node vanished instead of hiding them.
-      if (rule.target_missing) {
-        meta.textContent = `${meta.textContent ? meta.textContent + " · " : ""}⚠ ${t("split_target_missing")}: ${rule.target || "?"}`;
-      }
-      info.title = splitFullMatchList(rule);
-      info.appendChild(name);
-      info.appendChild(meta);
-      row.appendChild(info);
-      const ctl = document.createElement("div");
-      ctl.className = "row";
-      ctl.style.cssText = "gap:8px; align-items:center;";
-      const en = document.createElement("input");
-      en.type = "checkbox";
-      en.checked = rule.enabled !== false;
-      en.title = t("split_rule_enable");
-      en.addEventListener("change", async () => {
-        // Audit R-05.3: enabling a rule with a vanished target is pointless and
-        // the server would 400 — block it and revert; also revert on failure.
-        if (en.checked && rule.target_missing) {
-          en.checked = false;
-          showToast("warn", t("split_target_required"));
-          return;
-        }
-        const cleanRule = Object.assign({}, rule, { enabled: en.checked });
-        delete cleanRule.target_missing;
-        const okEn = await splitPost({ action: "upsert", rule: cleanRule });
-        if (!okEn) en.checked = !en.checked;
+    if (addSel) {
+      addSel.disabled = isDirectOrBlk;
+      srBuildSelectOptions(addSel, {
+        includeEmpty: true,
+        emptyLabel: L("+ 添加有序后备节点或策略组...", "+ Add failover node or group..."),
+        includeDirect: true,
+        includeBlock: false,
+        excludeTag: defOb,
+        selectedValue: "",
       });
-      ctl.appendChild(en);
-      const sel = splitBuildTargetSelect(rule.target, async (v) => {
-        if (!v) {
-          showToast("warn", t("split_target_required"));
-          sel.value = rule.target_missing ? "" : (rule.target || "");
-          return;
-        }
-        const cleanRule = Object.assign({}, rule, { target: v });
-        delete cleanRule.target_missing;
-        const okSel = await splitPost({ action: "upsert", rule: cleanRule });
-        if (!okSel) sel.value = rule.target_missing ? "" : (rule.target || "");
-      });
-      ctl.appendChild(sel);
-      // Audit F-15.3: custom rules are editable — load them back into the form.
-      const edit = document.createElement("button");
-      edit.type = "button";
-      edit.className = "btn btn-sm btn-secondary";
-      edit.textContent = t("split_rule_edit");
-      edit.title = splitFullMatchList(rule);
-      edit.addEventListener("click", () => startSplitEdit(rule));
-      ctl.appendChild(edit);
-      const del = document.createElement("button");
-      del.type = "button";
-      del.className = "btn btn-sm btn-danger";
-      del.textContent = t("split_rule_delete");
-      del.addEventListener("click", async () => {
-        const okDel = await confirmAction({ title: t("split_rule_delete"), message: rule.name, danger: true });
-        if (!okDel) return;
-        // Audit V-05.2: deleting the rule currently loaded in the edit form must
-        // exit edit mode — otherwise "Save changes" would silently re-create it.
-        const okDelPost = await splitPost({ action: "delete", id: rule.id });
-        if (okDelPost && splitEditingId === rule.id) cancelSplitEdit();
-      });
-      ctl.appendChild(del);
-      row.appendChild(ctl);
-      box.appendChild(row);
+    }
+  }
+
+  function srRuleTagsSummary(rule) {
+    const tokens = [];
+    (rule.builtin_sets || []).forEach((k) => tokens.push(k));
+    (rule.custom_ruleset_urls || []).forEach((u) => {
+      const seg = String(u || "").split("/").pop().split("?")[0] || u;
+      tokens.push(seg);
     });
+    const dCnt = (rule.domains || []).length;
+    const iCnt = (rule.ips || []).length;
+    if (dCnt) tokens.push(L(`${dCnt} 域名`, `${dCnt} domains`));
+    if (iCnt) tokens.push(L(`${iCnt} IP`, `${iCnt} IPs`));
+    if (!tokens.length) return L("（暂无匹配条件 — 请点击编辑配置）", "(No match conditions yet)");
+    if (tokens.length <= 3) return tokens.join(", ");
+    return `${tokens.slice(0, 3).join(", ")} (+${tokens.length - 3})`;
   }
 
-  function openSplitModal() {
-    // Split rules live INSIDE the routing & rule-set module as its advanced
-    // option (opened from the gwSecRoute header / complement bar), not as a
-    // standalone page — they complement the routing rules and depend on the
-    // selector + custom urltest groups maintained by subscriptions & nodes.
-    openModal("modalGwSplit");
-    loadSplitRules();
-  }
-
-  function renderSplitQuickGroupNodes() {
-    const wrap = $("splitQuickGroupNodes");
-    if (!wrap) return;
-    wrap.textContent = "";
-    const nodes = (splitState.nodes || []).filter((n) => n.enabled !== false && n.routable !== false);
-    if (!nodes.length) {
-      const d = document.createElement("div");
-      d.className = "muted";
-      d.style.fontSize = "12px";
-      d.textContent = t("split_qg_none");
-      wrap.appendChild(d);
+  function renderSrRulesTable() {
+    const tbody = $("srRulesBody");
+    const cntPill = $("srRuleCountPill");
+    if (!srDraft || !tbody) return;
+    const rules = Array.isArray(srDraft.rules) ? srDraft.rules : [];
+    if (cntPill) cntPill.textContent = String(rules.length);
+    tbody.textContent = "";
+    if (!rules.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6;
+      td.className = "muted";
+      td.style.padding = "18px 8px";
+      td.style.textAlign = "center";
+      td.textContent = L("暂无简洁分流规则，点击右上角「+ 添加规则」或「恢复默认规则」。", "No rules yet — click \"+ Add Rule\" or \"Restore Defaults\".");
+      tr.appendChild(td);
+      tbody.appendChild(tr);
       return;
     }
-    nodes.forEach((n) => {
-      const lab = document.createElement("label");
-      lab.className = "check-row";
-      lab.style.margin = "0";
+
+    rules.forEach((rule, idx) => {
+      const tr = document.createElement("tr");
+      if (rule.enabled === false) tr.classList.add("is-disabled");
+      tr.draggable = true;
+      tr.dataset.idx = String(idx);
+
+      tr.addEventListener("dragstart", (e) => {
+        srDragFromIdx = idx;
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", String(idx));
+        }
+      });
+      tr.addEventListener("dragover", (e) => {
+        if (srDragFromIdx < 0 || srDragFromIdx === idx) return;
+        e.preventDefault();
+        tr.classList.add("sr-drag-over");
+      });
+      tr.addEventListener("dragleave", () => tr.classList.remove("sr-drag-over"));
+      tr.addEventListener("drop", (e) => {
+        e.preventDefault();
+        tr.classList.remove("sr-drag-over");
+        if (srDragFromIdx < 0 || srDragFromIdx === idx) return;
+        const arr = srDraft.rules.slice();
+        const [moved] = arr.splice(srDragFromIdx, 1);
+        arr.splice(idx, 0, moved);
+        srDraft.rules = arr;
+        srDragFromIdx = -1;
+        srDirty = true;
+        renderSrRulesTable();
+      });
+      tr.addEventListener("dragend", () => {
+        srDragFromIdx = -1;
+        tbody.querySelectorAll("tr.sr-drag-over").forEach((r) => r.classList.remove("sr-drag-over"));
+      });
+
+      // Col 1: Enabled checkbox + mobile reorder
+      const tdOn = document.createElement("td");
       const cb = document.createElement("input");
       cb.type = "checkbox";
-      cb.value = n.tag;
-      cb.className = "split-qg-node-cb";
-      const sp = document.createElement("span");
-      sp.textContent = n.name || n.tag;
-      sp.style.overflow = "hidden";
-      sp.style.textOverflow = "ellipsis";
-      sp.style.whiteSpace = "nowrap";
-      lab.appendChild(cb);
-      lab.appendChild(sp);
-      wrap.appendChild(lab);
+      cb.checked = rule.enabled !== false;
+      cb.title = L("启用/停用", "Enable / Disable");
+      cb.addEventListener("change", () => {
+        rule.enabled = cb.checked;
+        srDirty = true;
+        tr.classList.toggle("is-disabled", !cb.checked);
+      });
+      tdOn.appendChild(cb);
+      tr.appendChild(tdOn);
+
+      // Col 2: Rule name + tag summary
+      const tdRule = document.createElement("td");
+      const titleBtn = document.createElement("button");
+      titleBtn.type = "button";
+      titleBtn.className = "sr-rule-title";
+      titleBtn.textContent = rule.name || rule.id;
+      titleBtn.addEventListener("click", () => openSrRuleModal(idx));
+      tdRule.appendChild(titleBtn);
+      if (rule.detour) {
+        const badges = document.createElement("span");
+        badges.className = "sr-rule-badges";
+        const b = document.createElement("span");
+        b.className = "bento-pill mono";
+        b.style.fontSize = "10.5px";
+        b.textContent = `detour:${rule.detour}`;
+        badges.appendChild(b);
+        tdRule.appendChild(badges);
+      }
+      const sub = document.createElement("div");
+      sub.className = "sr-rule-sub";
+      sub.textContent = srRuleTagsSummary(rule);
+      tdRule.appendChild(sub);
+      tr.appendChild(tdRule);
+
+      const isDirectOrBlk = rule.target === "direct" || rule.target === "block";
+
+      // Col 3: Target Outbound inline select
+      const tdNode = document.createElement("td");
+      tdNode.setAttribute("data-lbl", t("sr_col_node"));
+      const selTgt = document.createElement("select");
+      selTgt.className = "ctrl-sm";
+      srBuildSelectOptions(selTgt, {
+        includeUseDefault: true,
+        includeDirect: true,
+        includeBlock: true,
+        selectedValue: rule.target || "default",
+      });
+      selTgt.addEventListener("change", () => {
+        rule.target = selTgt.value;
+        if (rule.target === "direct" || rule.target === "block") {
+          rule.fallback = "";
+          rule.fakedns = false;
+          rule.detour = "";
+        }
+        srDirty = true;
+        renderSrRulesTable();
+      });
+      tdNode.appendChild(selTgt);
+      tr.appendChild(tdNode);
+
+      // Col 4: Fallback Outbound inline select
+      const tdFb = document.createElement("td");
+      tdFb.setAttribute("data-lbl", t("sr_col_fallback"));
+      if (!isDirectOrBlk) {
+        const selFb = document.createElement("select");
+        selFb.className = "ctrl-sm";
+        srBuildSelectOptions(selFb, {
+          includeEmpty: true,
+          emptyLabel: L("-- 无后备 --", "-- None --"),
+          includeDirect: true,
+          includeBlock: false,
+          excludeTag: rule.target === "default" ? (srDraft.default_outbound || "") : (rule.target || ""),
+          selectedValue: rule.fallback || "",
+        });
+        selFb.addEventListener("change", () => {
+          rule.fallback = selFb.value;
+          srDirty = true;
+        });
+        tdFb.appendChild(selFb);
+      } else {
+        const dash = document.createElement("span");
+        dash.className = "muted";
+        dash.textContent = "—";
+        tdFb.appendChild(dash);
+      }
+      tr.appendChild(tdFb);
+
+      // Col 5: FakeDNS switch
+      const tdDns = document.createElement("td");
+      tdDns.setAttribute("data-lbl", "FakeDNS");
+      const swLab = document.createElement("label");
+      swLab.className = "sr-switch";
+      const swInp = document.createElement("input");
+      swInp.type = "checkbox";
+      swInp.checked = !isDirectOrBlk && !!rule.fakedns;
+      swInp.disabled = isDirectOrBlk;
+      swInp.addEventListener("change", () => {
+        rule.fakedns = swInp.checked;
+        srDirty = true;
+      });
+      const swTrk = document.createElement("span");
+      swTrk.className = "sr-switch-track";
+      swLab.appendChild(swInp);
+      swLab.appendChild(swTrk);
+      tdDns.appendChild(swLab);
+      tr.appendChild(tdDns);
+
+      // Col 6: Edit, Delete, Drag Handle (plus mobile Up/Down)
+      const tdAct = document.createElement("td");
+      const actWrap = document.createElement("div");
+      actWrap.className = "sr-row-actions";
+
+      const mvBox = document.createElement("div");
+      mvBox.className = "sr-move-btns";
+      const upBtn = document.createElement("button");
+      upBtn.type = "button";
+      upBtn.className = "btn btn-secondary btn-sm";
+      upBtn.textContent = "↑";
+      upBtn.disabled = idx === 0;
+      upBtn.addEventListener("click", () => {
+        const arr = srDraft.rules.slice();
+        [arr[idx - 1], arr[idx]] = [arr[idx], arr[idx - 1]];
+        srDraft.rules = arr;
+        srDirty = true;
+        renderSrRulesTable();
+      });
+      const dnBtn = document.createElement("button");
+      dnBtn.type = "button";
+      dnBtn.className = "btn btn-secondary btn-sm";
+      dnBtn.textContent = "↓";
+      dnBtn.disabled = idx === rules.length - 1;
+      dnBtn.addEventListener("click", () => {
+        const arr = srDraft.rules.slice();
+        [arr[idx], arr[idx + 1]] = [arr[idx + 1], arr[idx]];
+        srDraft.rules = arr;
+        srDirty = true;
+        renderSrRulesTable();
+      });
+      mvBox.appendChild(upBtn);
+      mvBox.appendChild(dnBtn);
+      actWrap.appendChild(mvBox);
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "btn btn-secondary btn-sm";
+      editBtn.textContent = t("sr_rule_edit");
+      editBtn.addEventListener("click", () => openSrRuleModal(idx));
+      actWrap.appendChild(editBtn);
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "btn btn-danger btn-sm";
+      delBtn.textContent = t("sr_rule_delete");
+      delBtn.addEventListener("click", async () => {
+        const ok = await confirmAction({ title: t("sr_rule_delete"), message: rule.name || rule.id, danger: true });
+        if (!ok) return;
+        srDraft.rules = srDraft.rules.filter((_, j) => j !== idx);
+        srDirty = true;
+        renderSrRulesTable();
+      });
+      actWrap.appendChild(delBtn);
+
+      const handle = document.createElement("button");
+      handle.type = "button";
+      handle.className = "sr-drag-handle";
+      handle.textContent = "⠿";
+      handle.title = L("拖动调整优先级", "Drag to reorder");
+      actWrap.appendChild(handle);
+
+      tdAct.appendChild(actWrap);
+      tr.appendChild(tdAct);
+      tbody.appendChild(tr);
     });
   }
 
-  async function createSplitQuickGroup() {
-    const nameEl = $("splitQuickGroupName");
-    const name = nameEl ? (nameEl.value || "").trim() : "";
-    const members = Array.from(document.querySelectorAll(".split-qg-node-cb:checked")).map((cb) => cb.value);
-    if (!members.length) { showToast("warn", t("split_qg_pick_nodes_required")); return; }
+  function renderSimpleRouting() {
+    if (!gwProfile) return;
+    if (!srDraft || !srDirty) {
+      srDraft = JSON.parse(JSON.stringify(gwProfile.simple_routing || {}));
+      if (!Array.isArray(srDraft.rules)) srDraft.rules = [];
+      if (!Array.isArray(srDraft.fallback_outbounds)) srDraft.fallback_outbounds = [];
+    }
+    const eng = currentGwEngine();
+    if ($("srEngineBadge")) $("srEngineBadge").textContent = eng;
+
+    const isActive = !!(gwProfile.simple_routing && gwProfile.simple_routing.enabled);
+    if ($("srStatusBanner")) $("srStatusBanner").classList.toggle("is-active", isActive);
+    if ($("srStatusText")) $("srStatusText").textContent = isActive ? t("sr_status_active") : t("sr_status_inactive");
+    if ($("btnSrSwitchStandard")) $("btnSrSwitchStandard").classList.toggle("hidden", !isActive);
+
+    const defTarget = (srDraft.default_outbound || (gwProfile.groups && gwProfile.groups.selector_tag) || "proxy");
+    if ($("srCurrentModeText")) {
+      const modeName = isActive
+        ? L(`简洁分流模式（默认出站：[${defTarget}]）`, `Simple Routing Mode (Default: [${defTarget}])`)
+        : L(
+          `标准分流模式（当前默认出站：[${(gwProfile.route && gwProfile.route.final) || "proxy"}]）。可先调整下方节点与分流规则，再点击右侧按钮一键保存本页全部修改并切换为简洁分流模式。`,
+          `Standard Mode (Default: [${(gwProfile.route && gwProfile.route.final) || "proxy"}]). Configure nodes and rules below, then click the button on the right to save and activate Simple Routing.`
+        );
+      $("srCurrentModeText").textContent = isActive
+        ? L(`当前正在使用：${modeName}。调整下方规则或节点后点击右侧按钮即可保存并热生效。`, `Active: ${modeName}. Edit rules or outbounds below and apply.`)
+        : L(`当前正在使用：${modeName}`, `Currently using: ${modeName}`);
+    }
+    if ($("btnSrSaveApply")) {
+      $("btnSrSaveApply").textContent = isActive ? t("sr_btn_save_apply") : t("sr_btn_enable_apply");
+    }
+
+    srBuildSelectOptions($("srDefaultOutbound"), {
+      includeDirect: true,
+      includeBlock: true,
+      selectedValue: defTarget,
+    });
+    renderSrActivePrimaryLine();
+    renderSrFallbackChips();
+
+    // Advanced panel fields synced from profile
+    const dns = (gwProfile && gwProfile.dns) || {};
+    const tr = (gwProfile && gwProfile.transparent) || {};
+    if ($("srAdvFakeip")) $("srAdvFakeip").checked = !!dns.fakeip_enabled;
+    if ($("srAdvLanDns")) $("srAdvLanDns").checked = !!tr.lan_dns_enabled;
+    if ($("srAdvFakeipRange")) $("srAdvFakeipRange").value = dns.fakeip_range || "198.18.0.0/15";
+    if ($("srAdvDnsDirect")) $("srAdvDnsDirect").value = Array.isArray(dns.direct_servers) ? dns.direct_servers.join(", ") : "223.5.5.5, 114.114.114.114";
+    if ($("srAdvDnsRemote")) $("srAdvDnsRemote").value = dns.remote_server || "1.1.1.1";
+    if ($("srAdvDnsRtype")) $("srAdvDnsRtype").value = dns.remote_type || "https";
+    if ($("srAdvHealthUrl")) $("srAdvHealthUrl").value = srDraft.health_url || "https://www.gstatic.com/generate_204";
+    if ($("srAdvHealthInterval")) $("srAdvHealthInterval").value = srDraft.health_interval || "5m";
+    if ($("srAdvHealthTol")) $("srAdvHealthTol").value = String(srDraft.health_tolerance !== undefined ? srDraft.health_tolerance : 50);
+    if ($("srAdvMirror")) $("srAdvMirror").value = srDraft.ruleset_mirror || "";
+
+    renderSrRulesTable();
+    renderSrGroupsSection();
+  }
+
+  async function quickAddSrRegionGroup(code) {
+    const preset = GW_REGION_PRESETS[code];
+    if (!preset || !gwProfile) return;
+    if (!Array.isArray(gwProfile.urltest_groups)) gwProfile.urltest_groups = [];
+    if (gwProfile.urltest_groups.some((g0) => g0 && String(g0.tag || "").trim() === preset.tag)) return;
+    gwProfile.urltest_groups.push({
+      tag: preset.tag,
+      match_mode: "region",
+      pattern: code,
+      exclude: "",
+      manual_nodes: [],
+      mode: "http",
+      url: "https://www.gstatic.com/generate_204",
+      interval: "5m",
+      tolerance: 50,
+      final: "",
+    });
+    gwProfileDirty = true;
+    await submitGatewayProfile(false);
+    renderGatewayPipeline();
+    renderSimpleRouting();
+    if (!gwProfileDirty) {
+      showToast("ok", L(`已一键添加测速组 ${preset.tag}。`, `Added URLTest group ${preset.tag}.`));
+    }
+  }
+
+  function renderSrGroupsSection() {
+    const pill = $("srGroupCountPill");
+    const bar = $("srQuickRegBar");
+    const list = $("srGroupsList");
+    if (!pill && !bar && !list) return;
+    const p = gwProfile || ensureGwProfile({});
+    const groups = Array.isArray(p.urltest_groups) ? p.urltest_groups : [];
+    const nodes = p.nodes || [];
+    const eng = currentGwEngine();
+    const tl = gwTelemetry || { nodes: {}, group_now: {}, group_best: {} };
+
+    if (pill) pill.textContent = String(groups.length);
+
+    if (bar) {
+      bar.textContent = "";
+      const existingTags = new Set(groups.map((g0) => String((g0 && g0.tag) || "").trim()));
+      Object.keys(GW_REGION_PRESETS).forEach((code) => {
+        const preset = GW_REGION_PRESETS[code];
+        if (!preset || existingTags.has(preset.tag)) return;
+        const res = matchUrltestGroupNodes(
+          { tag: preset.tag, match_mode: "region", pattern: code, exclude: "", manual_nodes: [] },
+          nodes, eng, groups
+        );
+        if (res.error || !res.tags.length) return;
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn btn-secondary btn-sm";
+        btn.textContent = `+ ${preset.tag} (${res.tags.length})`;
+        btn.title = lang === "zh" ? `一键添加 ${preset.zh} 测速组` : `One-click add ${preset.en} URLTest group`;
+        btn.addEventListener("click", () => quickAddSrRegionGroup(code));
+        bar.appendChild(btn);
+      });
+    }
+
+    if (list) {
+      list.innerHTML = groups.map((g, idx) => {
+        if (!g || typeof g !== "object") return "";
+        const leafNodes = expandUrltestGroupLeafNodes(g, nodes, eng, groups);
+        const gBest = (tl.group_best && tl.group_best[g.tag]) || null;
+        const nowNode = (gBest && gBest.node) || (tl.group_now && tl.group_now[g.tag]) || "";
+        const nowDelay = (gBest && gBest.delay_ms) || (nowNode && tl.nodes && tl.nodes[nowNode] && tl.nodes[nowNode].delay_ms) || null;
+        const mmMap = { all: L("全部", "All"), region: L("地区", "Region"), keyword: L("关键字", "KW"), regex: "Regex", manual: L("手动", "Manual") };
+        const mmKey = String(g.match_mode || "manual");
+        const mmLbl = mmMap[mmKey] || mmKey;
+        const hasPat = mmKey === "region" || mmKey === "keyword" || mmKey === "regex";
+        const metaTxt = `${mmLbl}${hasPat ? `: ${g.pattern || "-"}` : ""} · ${g.interval || "5m"} · ±${g.tolerance !== undefined ? g.tolerance : 50}`;
+        let bestHtml;
+        if (nowNode) {
+          const dCls = nowDelay ? (nowDelay < 120 ? "gw-delay-ok" : (nowDelay < 350 ? "gw-delay-warn" : "gw-delay-err")) : "";
+          bestHtml = `⚡ ${esc(nowNode)}${nowDelay ? ` <span class="${dCls}">(${nowDelay}ms)</span>` : ""}`;
+        } else if (gBest && gBest.status === "timeout") {
+          bestHtml = `<span class="gw-delay-err">${esc(L("本组全部超时", "All timed out"))}</span>`;
+        } else {
+          bestHtml = `<span class="muted">${esc(L("未测速", "Not tested"))}</span>`;
+        }
+        const delBtn = idx > 0
+          ? `<button type="button" class="btn btn-danger btn-sm" onclick="window._delGwGroup(${idx})">${esc(t("sr_grp_del"))}</button>`
+          : "";
+        return `
+          <div class="sr-group-item">
+            <div class="sr-group-head">
+              <strong class="sr-group-tag" title="${esc(g.tag)}">${esc(g.tag)}</strong>
+              <span class="bento-pill">${leafNodes.length} ${esc(t("sr_grp_nodes_unit"))}</span>
+            </div>
+            <div class="sr-group-meta" title="${esc(metaTxt)}">${esc(metaTxt)}</div>
+            <div class="sr-group-best" title="${esc(nowNode || "")}">${bestHtml}</div>
+            <div class="sr-group-actions">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnSrTestGrp-${idx}" onclick="window._testGwGroup(${idx})">${esc(t("sr_grp_test"))}</button>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="window._editGwGroup(${idx})">${esc(t("sr_grp_edit"))}</button>
+              ${delBtn}
+            </div>
+          </div>`;
+      }).join("");
+    }
+  }
+
+  function renderSrBuiltinChips() {
+    const wrap = $("srEditBuiltinWrap");
+    if (!wrap) return;
+    const catList = srBuiltinCatalog.length ? srBuiltinCatalog : SR_FALLBACK_BUILTIN_CATALOG;
+    const groups = [
+      { key: "basic", lbl: L("基础 / 国内分流", "Base / Direct") },
+      { key: "ai", lbl: L("AI 服务", "AI Services") },
+      { key: "streaming", lbl: L("海外流媒体", "Streaming") },
+      { key: "apps", lbl: L("常用应用与聚合集", "Apps & Rule-Sets") },
+    ];
+    wrap.textContent = "";
+    groups.forEach((g) => {
+      const items = catList.filter((it) => it.category === g.key);
+      if (!items.length) return;
+      const gDiv = document.createElement("div");
+      gDiv.className = "sr-builtin-group";
+      const gTit = document.createElement("div");
+      gTit.className = "sr-builtin-group-title";
+      gTit.textContent = g.lbl;
+      gDiv.appendChild(gTit);
+      const chipBox = document.createElement("div");
+      chipBox.className = "sr-builtin-chips";
+      items.forEach((it) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "sr-chip" + (srEditBuiltinSet.has(it.key) ? " active" : "");
+        btn.textContent = lang === "zh" ? it.label_zh : it.label_en;
+        btn.addEventListener("click", () => {
+          if (srEditBuiltinSet.has(it.key)) srEditBuiltinSet.delete(it.key);
+          else srEditBuiltinSet.add(it.key);
+          btn.classList.toggle("active", srEditBuiltinSet.has(it.key));
+        });
+        chipBox.appendChild(btn);
+      });
+      gDiv.appendChild(chipBox);
+      wrap.appendChild(gDiv);
+    });
+  }
+
+  function openSrRuleModal(idx) {
+    if (!srDraft) return;
+    srEditIdx = idx;
+    const rule = idx >= 0 && srDraft.rules[idx] ? srDraft.rules[idx] : {
+      id: "sr-" + Date.now().toString(36),
+      name: "",
+      enabled: true,
+      target: "default",
+      fallback: "",
+      fakedns: true,
+      detour: "",
+      builtin_sets: [],
+      custom_ruleset_urls: [],
+      domains: [],
+      ips: [],
+    };
+    if ($("srModalTitle")) $("srModalTitle").textContent = idx >= 0 ? t("sr_modal_title") : t("sr_modal_title_add");
+    if ($("srEditName")) $("srEditName").value = rule.name || "";
+    if ($("srEditEnabled")) $("srEditEnabled").checked = rule.enabled !== false;
+    if ($("srEditFakedns")) $("srEditFakedns").checked = !!rule.fakedns;
+
+    srBuildSelectOptions($("srEditTarget"), {
+      includeUseDefault: true,
+      includeDirect: true,
+      includeBlock: true,
+      selectedValue: rule.target || "default",
+    });
+    srBuildSelectOptions($("srEditFallback"), {
+      includeEmpty: true,
+      emptyLabel: L("-- 无后备 --", "-- None --"),
+      includeDirect: true,
+      includeBlock: false,
+      excludeTag: rule.target === "default" ? (srDraft.default_outbound || "") : (rule.target || ""),
+      selectedValue: rule.fallback || "",
+    });
+    srBuildSelectOptions($("srEditDetour"), {
+      includeEmpty: true,
+      emptyLabel: L("-- 不使用前置代理 --", "-- No Pre-Proxy Detour --"),
+      includeDirect: false,
+      includeBlock: false,
+      excludeTag: rule.target || "",
+      selectedValue: rule.detour || "",
+    });
+    srEditBuiltinSet = new Set(Array.isArray(rule.builtin_sets) ? rule.builtin_sets : []);
+    renderSrBuiltinChips();
+    if ($("srEditCustomUrls")) $("srEditCustomUrls").value = (rule.custom_ruleset_urls || []).join("\n");
+    if ($("srEditDomains")) $("srEditDomains").value = (rule.domains || []).join("\n");
+    if ($("srEditIps")) $("srEditIps").value = (rule.ips || []).join("\n");
+    syncSrModalTargetFields();
+    openModal("modalSrRule");
+  }
+
+  function saveSrRuleFromModal() {
+    if (!srDraft) return;
+    const name = ($("srEditName") && $("srEditName").value || "").trim();
+    if (!name) { showToast("warn", t("sr_rule_name_required")); return; }
+    const target = ($("srEditTarget") && $("srEditTarget").value) || "default";
+    const isDirectOrBlk = target === "direct" || target === "block";
+    const parseLines = (id) => ($(id) && $(id).value || "").split("\n").map((s) => s.trim()).filter(Boolean);
+    const urls = parseLines("srEditCustomUrls");
+    const domains = parseLines("srEditDomains");
+    const ips = parseLines("srEditIps");
+    const builtins = Array.from(srEditBuiltinSet);
+    if (!builtins.length && !urls.length && !domains.length && !ips.length) {
+      showToast("warn", L("请至少选择一个内置规则集或填写一条规则条件。", "Select at least one built-in rule-set or enter custom domains/IPs/URLs."));
+      return;
+    }
+    const existing = srEditIdx >= 0 ? srDraft.rules[srEditIdx] : null;
+    const obj = {
+      id: (existing && existing.id) || ("sr-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5)),
+      name,
+      enabled: $("srEditEnabled") ? $("srEditEnabled").checked : true,
+      target,
+      fallback: isDirectOrBlk ? "" : (($("srEditFallback") && $("srEditFallback").value) || ""),
+      fakedns: isDirectOrBlk ? false : ($("srEditFakedns") ? $("srEditFakedns").checked : false),
+      detour: isDirectOrBlk ? "" : (($("srEditDetour") && $("srEditDetour").value) || ""),
+      builtin_sets: builtins,
+      custom_ruleset_urls: urls,
+      domains,
+      ips,
+    };
+    if (srEditIdx >= 0) srDraft.rules[srEditIdx] = obj;
+    else srDraft.rules.push(obj);
+    srDirty = true;
+    closeModal("modalSrRule");
+    renderSrRulesTable();
+  }
+
+  function collectSrAdvancedFields() {
+    if (!srDraft) return {};
+    if ($("srAdvHealthUrl")) srDraft.health_url = $("srAdvHealthUrl").value.trim() || "https://www.gstatic.com/generate_204";
+    if ($("srAdvHealthInterval")) srDraft.health_interval = $("srAdvHealthInterval").value.trim() || "5m";
+    if ($("srAdvHealthTol")) srDraft.health_tolerance = Math.max(0, Number($("srAdvHealthTol").value) || 50);
+    if ($("srAdvMirror")) srDraft.ruleset_mirror = $("srAdvMirror").value.trim();
+
+    const dnsPatch = {};
+    if ($("srAdvFakeip")) dnsPatch.fakeip_enabled = $("srAdvFakeip").checked;
+    if ($("srAdvFakeipRange")) dnsPatch.fakeip_range = $("srAdvFakeipRange").value.trim() || "198.18.0.0/15";
+    if ($("srAdvDnsDirect")) {
+      const ds = $("srAdvDnsDirect").value.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
+      if (ds.length) dnsPatch.direct_servers = ds;
+    }
+    if ($("srAdvDnsRemote")) dnsPatch.remote_server = $("srAdvDnsRemote").value.trim() || "1.1.1.1";
+    if ($("srAdvDnsRtype")) dnsPatch.remote_type = $("srAdvDnsRtype").value;
+
+    const trPatch = {};
+    if ($("srAdvLanDns")) trPatch.lan_dns_enabled = $("srAdvLanDns").checked;
+    return { dnsPatch, trPatch };
+  }
+
+  async function saveSimpleRouting(enableMode, action) {
+    hideAlert("srAlert");
+    const eng = currentGwEngine();
+    const { dnsPatch, trPatch } = collectSrAdvancedFields();
+    const payload = action === "reset_presets"
+      ? { action: "reset_presets", engine: eng, activate: !!(gwProfile && gwProfile.simple_routing && gwProfile.simple_routing.enabled), revision: gwProfileRevision }
+      : {
+          engine: eng,
+          activate: true,
+          revision: gwProfileRevision,
+          simple_routing: Object.assign({}, srDraft || {}, { enabled: enableMode }),
+          dns: dnsPatch,
+          transparent: trPatch,
+        };
+    const btn = $("btnSrSaveApply");
+    if (btn) btn.disabled = true;
     try {
-      const res = await api("/api/proxy/urltest-groups", {
+      const r = await api("/api/proxy/simple-routing/apply", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, members, engine: splitState.engine || "" }),
+        body: JSON.stringify(payload),
       });
-      const g = res && res.group;
-      if (!g || !g.tag) throw new Error((res && res.error) || "create failed");
-      splitState.groups = (splitState.groups || []).concat([{ tag: g.tag, name: g.name || g.tag, kind: "urltest" }]);
-      // Adopt the fresh group as the target of the rule currently being edited.
-      refreshSplitNewTargetSelect(g.tag);
-      renderSplitQuickGroupNodes();
-      if (nameEl) nameEl.value = "";
-      showToast("ok", t("split_qg_created").replace("{tag}", g.tag));
-    } catch (e) {
-      showToast("err", e.message || String(e));
-    }
-  }
-
-  async function renderSplitComplement() {
-    // Split rules are the complement layer of routing/rule-sets: surface a
-    // slim summary on the proxy-engine (routing) subtab so they are no longer
-    // an isolated island; the manage button jumps to the full editor.
-    const badge = $("gwSplitBadge");
-    const summary = $("gwSplitSummary");
-    if (!badge || !summary) return;
-    badge.textContent = t("gw_split_complement_label");
-    try {
-      const data = await api("/api/proxy/split-rules");
-      const rules = data.rules || [];
-      if (!rules.length) {
-        summary.textContent = t("gw_split_complement_empty");
-        return;
+      if (r.profile) {
+        gwProfile = ensureGwProfile(r.profile);
+        gwProfile.engine = eng;
       }
-      const enabled = rules.filter((r) => r.enabled !== false).length;
-      const orphan = rules.filter((r) => r.target_missing).length;
-      let txt = `${enabled}/${rules.length} ${t("gw_split_complement_enabled")}`;
-      if (orphan) txt += ` · ${orphan} ${t("gw_split_complement_orphan")}`;
-      summary.textContent = txt;
-    } catch (_) {
-      summary.textContent = "";
-    }
-  }
-
-  async function loadSplitRules() {
-    try {
-      const data = await api("/api/proxy/split-rules");
-      splitState = { engine: data.engine || "", rules: data.rules || [], nodes: data.nodes || [], groups: data.groups || [], presets: data.presets || [] };
-      const badge = $("splitEngineBadge");
-      if (badge) badge.textContent = splitState.engine;
-      refreshSplitNewTargetSelect();
-      renderSplitQuickGroupNodes();
-      renderSplitPresetGrid();
-      renderSplitRulesList();
+      if (r.revision) gwProfileRevision = r.revision;
+      if (Array.isArray(r.simple_builtin_sets)) srBuiltinCatalog = r.simple_builtin_sets;
+      gwProfileDirty = false;
+      srDirty = false;
+      srDraft = JSON.parse(JSON.stringify(gwProfile.simple_routing || {}));
+      syncActiveProfileCache();
+      renderSimpleRouting();
+      renderGatewayPipeline();
+      pollGwTelemetry();
+      const okText = action === "reset_presets"
+        ? L("已恢复默认简洁分流规则。", "Default simple routing rules restored.")
+        : (enableMode
+          ? L(`${r.message || "简洁分流已保存并热生效"} — 如需重启后自动保留请点击右上角「保存到 U 盘」。`, `${r.message || "Simple routing saved & applied"} — click Save to USB to persist across reboots.`)
+          : L("已切换回标准分流模式并重新激活代理引擎。", "Switched back to Standard Routing mode and reactivated engine."));
+      showAlert("srAlert", "ok", okText);
+      showToast("ok", okText);
+      (r.warnings || []).forEach((w) => showToast("warn", w, 7500));
     } catch (e) {
-      showToast("err", e.message || String(e));
+      if (e && e.status === 409) {
+        if (e.data && e.data.revision) gwProfileRevision = e.data.revision;
+        showAlert("srAlert", "warn", L("配置版本在外部发生了更新（如订阅刷新），请点击刷新后重试。", "Profile revision changed concurrently; reload and retry."));
+      } else {
+        showAlert("srAlert", "err", e.message || String(e));
+      }
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
-  function startSplitEdit(rule) {
-    splitEditingId = rule.id || "";
-    splitEditingRule = rule;
-    $("splitNewName").value = rule.name || "";
-    const m = rule.match || {};
-    const typeKey = ["domain_suffix", "domain", "domain_keyword", "ip_cidr"].find((k) => Array.isArray(m[k]) && m[k].length) || "domain_suffix";
-    splitEditingOrigType = typeKey;  // Audit V-02: remember the loaded match type
-    $("splitNewType").value = typeKey;
-    $("splitNewValues").value = (m[typeKey] || []).join("\n");
-    refreshSplitNewTargetSelect(rule.target || "");
-    updateSplitFormButtons();
-    const nameEl = $("splitNewName");
-    if (nameEl && nameEl.scrollIntoView) nameEl.scrollIntoView({ behavior: "smooth", block: "center" });
-    showToast("ok", t("split_editing_hint").replace("{name}", rule.name || rule.id || ""));
-  }
-
-  function cancelSplitEdit() {
-    splitEditingId = "";
-    splitEditingRule = null;
-    splitEditingOrigType = "";
-    $("splitNewName").value = "";
-    $("splitNewValues").value = "";
-    updateSplitFormButtons();
-    refreshSplitNewTargetSelect();
-  }
-
-  function updateSplitFormButtons() {
-    const addBtn = $("btnSplitAdd");
-    const cancelBtn = $("btnSplitCancelEdit");
-    if (addBtn) addBtn.textContent = splitEditingId ? t("split_btn_update") : t("split_btn_add");
-    if (cancelBtn) cancelBtn.classList.toggle("hidden", !splitEditingId);
-  }
-
-  async function submitSplitRule() {
-    const name = ($("splitNewName").value || "").trim();
-    const type = $("splitNewType").value;
-    const target = $("splitNewTarget").value;
-    const values = ($("splitNewValues").value || "").split("\n").map((s) => s.trim()).filter(Boolean);
-    if (!name) { showToast("warn", t("split_rule_name_required")); return; }
-    if (!values.length) { showToast("warn", t("split_values_required")); return; }
-    if (!target) { showToast("warn", t("split_target_required")); return; }
-    const rid = splitEditingId || ("c-" + Date.now().toString(36) + Math.random().toString(36).slice(2, 6));
-    // Audit R-05.5/V-02: when editing, KEEP the rule's OTHER match types (a rule
-    // may carry domain_suffix + ip_cidr simultaneously) — but exclude the type
-    // the form originally loaded, so switching e.g. domain_suffix -> domain
-    // replaces instead of leaving the stale suffix behind forever.
-    const origMatch = splitEditingRule && splitEditingRule.id === rid && splitEditingRule.match
-      ? Object.assign({}, splitEditingRule.match) : {};
-    const match = {};
-    ["domain_suffix", "domain", "domain_keyword", "ip_cidr"].forEach((k) => {
-      if (k !== type && k !== splitEditingOrigType && Array.isArray(origMatch[k]) && origMatch[k].length) match[k] = origMatch[k];
-    });
-    match[type] = values;
-    const base = splitEditingRule && splitEditingRule.id === rid ? Object.assign({}, splitEditingRule) : {};
-    const rule = Object.assign(base, { id: rid, name, enabled: base.enabled !== false, preset: "", match, target });
-    delete rule.target_missing;
-    // Audit F-10.3: only clear the form once the server accepted the change.
-    const ok = await splitPost({ action: "upsert", rule });
-    if (ok) cancelSplitEdit();
-  }
-
-  document.addEventListener("DOMContentLoaded", () => {
-    const refreshBtn = $("btnSplitRefresh");
-    if (refreshBtn) refreshBtn.addEventListener("click", () => loadSplitRules());
-    const addBtn = $("btnSplitAdd");
-    if (addBtn) addBtn.addEventListener("click", () => submitSplitRule());
-    const cancelBtn = $("btnSplitCancelEdit");
-    if (cancelBtn) cancelBtn.addEventListener("click", () => cancelSplitEdit());
-    // Routing-module entry points for the split-rules advanced modal.
-    const splitOpenBtn = $("btnGwSplitOpen");
-    if (splitOpenBtn) splitOpenBtn.addEventListener("click", () => openSplitModal());
-    const qgToggle = $("btnSplitQuickGroupToggle");
-    if (qgToggle) qgToggle.addEventListener("click", () => {
-      const panel = $("splitQuickGroupPanel");
-      if (panel) panel.classList.toggle("hidden");
-    });
-    const qgCreate = $("btnSplitQuickGroupCreate");
-    if (qgCreate) qgCreate.addEventListener("click", () => createSplitQuickGroup());
-    // Audit E-06 (was P2-7): switching the match TYPE must stay in sync with
-    // the values textarea — domain-family switches keep the text (most common
-    // action: suffix -> exact domain), while a cross-family switch (domains
-    // <-> ip_cidr) clears it with a placeholder hint instead of letting stale
-    // domains fail as "invalid CIDR" on submit.
-    const typeSel = $("splitNewType");
-    if (typeSel) {
-      let lastType = "";
-      const DOMAIN_TYPES = ["domain_suffix", "domain", "domain_keyword"];
-      const applyPlaceholder = (typ) => {
-        const v = $("splitNewValues");
-        if (v) v.placeholder = t(typ === "ip_cidr" ? "split_values_placeholder_cidr" : "split_values_placeholder_domain");
-      };
-      typeSel.addEventListener("change", () => {
-        const newType = typeSel.value;
-        const prevType = lastType || splitEditingOrigType;
-        lastType = newType;
-        const vals = $("splitNewValues");
-        if (!vals) return;
-        // While editing a multi-type rule, show the target type's existing values
-        const mm = (splitEditingRule && splitEditingRule.id === splitEditingId && splitEditingRule.match) || {};
-        if (newType !== splitEditingOrigType && Array.isArray(mm[newType]) && mm[newType].length) {
-          vals.value = mm[newType].join("\n");
-          applyPlaceholder(newType);
-          return;
-        }
-        const crossFamily = DOMAIN_TYPES.includes(prevType) !== DOMAIN_TYPES.includes(newType);
-        if (crossFamily) vals.value = "";
-        applyPlaceholder(newType);
-      });
+  async function loadSimpleRouting() {
+    hideAlert("srAlert");
+    if (!gwLoadedOnce || !gwProfile) {
+      await loadGateway(true);
     }
+    if (gwOverview && Array.isArray(gwOverview.simple_builtin_sets) && gwOverview.simple_builtin_sets.length) {
+      srBuiltinCatalog = gwOverview.simple_builtin_sets;
+    }
+    renderSimpleRouting();
+  }
+
+  if ($("srDefaultOutbound")) {
+    $("srDefaultOutbound").addEventListener("change", () => {
+      if (!srDraft) return;
+      srDraft.default_outbound = $("srDefaultOutbound").value;
+      srDraft.fallback_outbounds = (srDraft.fallback_outbounds || []).filter((x) => x !== srDraft.default_outbound);
+      srDirty = true;
+      renderSrActivePrimaryLine();
+      renderSrFallbackChips();
+    });
+  }
+  if ($("srFallbackAddSel")) {
+    $("srFallbackAddSel").addEventListener("change", () => {
+      if (!srDraft) return;
+      const v = $("srFallbackAddSel").value;
+      if (v && v !== srDraft.default_outbound && !(srDraft.fallback_outbounds || []).includes(v)) {
+        srDraft.fallback_outbounds = (srDraft.fallback_outbounds || []).concat([v]);
+        srDirty = true;
+        renderSrFallbackChips();
+      }
+      $("srFallbackAddSel").value = "";
+    });
+  }
+  if ($("btnSrToggleAdv")) {
+    $("btnSrToggleAdv").addEventListener("click", () => {
+      const p = $("srAdvPanel");
+      if (!p) return;
+      const hiddenNow = p.classList.toggle("hidden");
+      $("btnSrToggleAdv").textContent = hiddenNow ? t("sr_adv_toggle") : t("sr_adv_toggle_hide");
+    });
+  }
+  document.querySelectorAll(".sr-mirror-chip").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if ($("srAdvMirror")) $("srAdvMirror").value = btn.dataset.mirror || "";
+      srDirty = true;
+    });
   });
+  if ($("btnSrSaveApply")) $("btnSrSaveApply").addEventListener("click", () => saveSimpleRouting(true));
+  if ($("btnSrSwitchStandard")) {
+    $("btnSrSwitchStandard").addEventListener("click", async () => {
+      const ok = await confirmAction({
+        title: t("sr_switch_standard"),
+        message: L("切换回标准模式将按高级路由/规则集与补充规则重新编译配置，当前简洁分流规则配置会保留在档案中。", "Switch back to Standard Routing mode? Your simple routing rules will stay saved."),
+      });
+      if (ok) saveSimpleRouting(false);
+    });
+  }
+  if ($("btnSrAddRule")) $("btnSrAddRule").addEventListener("click", () => openSrRuleModal(-1));
+  if ($("btnSrAddGroup")) $("btnSrAddGroup").addEventListener("click", () => window._editGwGroup(-1, { defaultMatchMode: "region" }));
+  if ($("btnSrResetPresets")) {
+    $("btnSrResetPresets").addEventListener("click", async () => {
+      const ok = await confirmAction({
+        title: t("sr_btn_reset"),
+        message: L("将简洁分流规则恢复为默认的 4 条精选规则（国内直连、AI 服务、流媒体、Telegram）？", "Restore Simple Routing rules to the 4 default curated presets?"),
+        danger: true,
+      });
+      if (ok) saveSimpleRouting(!!(gwProfile && gwProfile.simple_routing && gwProfile.simple_routing.enabled), "reset_presets");
+    });
+  }
+  if ($("btnSrSaveModal")) $("btnSrSaveModal").addEventListener("click", saveSrRuleFromModal);
+  function syncSrModalTargetFields() {
+    const tgt = ($("srEditTarget") && $("srEditTarget").value) || "default";
+    const dis = tgt === "direct" || tgt === "block";
+    if ($("srEditFallback")) $("srEditFallback").disabled = dis;
+    if ($("srEditDetour")) $("srEditDetour").disabled = dis;
+    if ($("srEditFakedns")) {
+      if (dis) $("srEditFakedns").checked = false;
+      $("srEditFakedns").disabled = dis;
+    }
+  }
+  if ($("srEditTarget")) $("srEditTarget").addEventListener("change", syncSrModalTargetFields);
+  if ($("btnSrEditQuickGroup")) {
+    $("btnSrEditQuickGroup").addEventListener("click", () => {
+      // Remember in-progress rule-modal inputs so they survive the quick
+      // group-editor round-trip (opening modalGwGroup closes modalSrRule).
+      const snap = {
+        name: ($("srEditName") && $("srEditName").value) || "",
+        enabled: $("srEditEnabled") ? $("srEditEnabled").checked : true,
+        fakedns: $("srEditFakedns") ? $("srEditFakedns").checked : false,
+        customUrls: ($("srEditCustomUrls") && $("srEditCustomUrls").value) || "",
+        domains: ($("srEditDomains") && $("srEditDomains").value) || "",
+        ips: ($("srEditIps") && $("srEditIps").value) || "",
+        builtins: Array.from(srEditBuiltinSet),
+      };
+      window._editGwGroup(-1, {
+        defaultMatchMode: "region",
+        onSaved: (newTag) => {
+          openSrRuleModal(srEditIdx);
+          if ($("srEditName")) $("srEditName").value = snap.name;
+          if ($("srEditEnabled")) $("srEditEnabled").checked = snap.enabled;
+          if ($("srEditFakedns")) $("srEditFakedns").checked = snap.fakedns;
+          if ($("srEditCustomUrls")) $("srEditCustomUrls").value = snap.customUrls;
+          if ($("srEditDomains")) $("srEditDomains").value = snap.domains;
+          if ($("srEditIps")) $("srEditIps").value = snap.ips;
+          srEditBuiltinSet = new Set(snap.builtins);
+          renderSrBuiltinChips();
+          srBuildSelectOptions($("srEditTarget"), {
+            includeUseDefault: true,
+            includeDirect: true,
+            includeBlock: true,
+            selectedValue: newTag,
+          });
+          srBuildSelectOptions($("srEditFallback"), {
+            includeEmpty: true,
+            emptyLabel: L("-- 无后备 --", "-- None --"),
+            includeDirect: true,
+            includeBlock: false,
+            excludeTag: newTag,
+            selectedValue: "",
+          });
+          if ($("srEditTarget")) $("srEditTarget").value = newTag;
+          syncSrModalTargetFields();
+        },
+      });
+    });
+  }
 
   async function loadGateway(preserveDraft, explicitEngine) {
     hideAlert("gwProxyMsg"); hideAlert("gwBirdMsg");
-    renderSplitComplement();  // complement bar: split rules sit alongside routing
     const reqEng = explicitEngine || ((gwLoadedOnce && $("gwEngineSel")) ? $("gwEngineSel").value : "");
     try {
       const [p, b] = await Promise.all([
@@ -8014,6 +8529,9 @@
         api("/api/bird/status")
       ]);
       gwOverview = p || {};
+      if (Array.isArray(gwOverview.simple_builtin_sets) && gwOverview.simple_builtin_sets.length) {
+        srBuiltinCatalog = gwOverview.simple_builtin_sets;
+      }
       gwProfileRevision = (p && p.revision) || "";
       lastBirdOverview = b || null;
       const resolvedEng = reqEng || p.engine || "sing-box";
@@ -8032,9 +8550,15 @@
         gwProfile.engine = resolvedEng;
         gwProfileDirty = false;
       }
+      if (!srDirty) {
+        srDraft = JSON.parse(JSON.stringify(gwProfile.simple_routing || {}));
+      }
       gwLoadedOnce = true;
       gwActiveBucket = targetBucket;
       syncActiveProfileCache();
+      if (activeTab === "gateway" && activeSub.gateway === "gw-simple") {
+        renderSimpleRouting();
+      }
 
       const st = p.status || {};
       $("gwProxyBadge").textContent = st.active_engine || "none";
@@ -8053,22 +8577,6 @@
     } catch (e) { showAlert("gwProxyMsg", "err", e.message); }
   }
 
-  // Audit E-05 (was P2-6): confirm with the user when an engine switch would
-  // silently disable split rules (fail-open: preview errors never block).
-  async function checkSplitImpactBeforeSwitch(nextEng) {
-    try {
-      const prev = await api("/api/proxy/split-rules/switch-preview?engine=" + encodeURIComponent(nextEng));
-      if (prev && Number(prev.count) > 0) {
-        return await confirmAction({
-          title: t("split_switch_warn_title"),
-          message: (prev.warnings || []).join("\n"),
-          danger: true,
-        });
-      }
-    } catch (e) { /* fail-open */ }
-    return true;
-  }
-
   $("gwEngineSel").addEventListener("change", async () => {
     const nextEng = $("gwEngineSel").value;
     const nextBucket = nextEng === "mirage-rs" ? "mirage-rs" : "sing-box";
@@ -8080,14 +8588,9 @@
       syncActiveProfileCache();
     }
     if (nextBucket !== gwActiveBucket) {
-      // Ask BEFORE mutating any state so a cancel can cleanly revert the select.
-      const prevEng = gwActiveBucket === "mirage-rs" ? "mirage-rs" : "sing-box";
-      const goOn = await checkSplitImpactBeforeSwitch(nextEng);
-      if (!goOn) {
-        $("gwEngineSel").value = prevEng;
-        return;
-      }
       gwNodeSelectedSet.clear();
+      srDirty = false;
+      srDraft = null;
       gwTelemetry = { running: gwTelemetry.running, active_engine: gwTelemetry.active_engine, selected_now: "", urltest_now: "", group_now: {}, group_best: {}, active_conns: 0, total_upload: 0, total_download: 0, nft_tproxy: { packets: 0, bytes: 0 }, nodes: {} };
     } else if (gwProfile && gwProfile.engine !== nextEng) {
       gwProfile.engine = nextEng;
@@ -8122,6 +8625,7 @@
         ));
       renderGatewayPipeline();
       pollGwTelemetry();
+      if (activeTab === "gateway" && activeSub.gateway === "gw-simple") renderSimpleRouting();
       refreshOverview();
     } catch (e) {
       // Phase 2 P4 (honk If-Match): 409 revision conflict — the profile was
@@ -8436,6 +8940,526 @@
         showAlert("ssShareMsg", "warn", r.message);
         refreshOverview();
       } catch (e) { showAlert("ssShareMsg", "err", e.message); }
+    });
+  }
+
+  // ==================== Smart Select (智能优选) — Stage 3 Web UI ====================
+  // Read-mostly control plane for the autonomous node optimizer: status polling
+  // (KPIs / candidate pool / decision logs) + form editing with dirty-state
+  // protection + revision-aware save & immediate probe.
+  let ssStatusData = null;
+  let ssFormDirty = false;
+  let ssDraft = null;          // normalized collectSmartSelectForm() snapshot while dirty
+  let ssBaselineOptKey = "";   // last tag-set key used to build #ssBaselineNode options
+  let ssCustomOptKey = "";     // last tag-set key used to build #ssCustomNodesList
+  let ssPoolOpen = false;
+  let ssProbeWaitUntilTs = 0;      // grace window until the daemon SIGUSR1 wakeup flips probe_progress.active
+  let ssProbeSeenActive = false;   // probe_progress.active observed at least once (completion detector)
+  let ssBaselineDelayKey = "";     // last measured-delay signature used for #ssBaselineNode option labels
+
+  function ssSelectHasValue(sel, v) {
+    if (!sel) return false;
+    for (let i = 0; i < sel.options.length; i++) { if (sel.options[i].value === v) return true; }
+    return false;
+  }
+
+  function ssIntVal(el, fallback, lo, hi) {
+    const v = parseInt(el && el.value, 10);
+    if (!Number.isFinite(v)) return fallback;
+    return Math.max(lo, Math.min(hi, v));
+  }
+
+  function ssPool() {
+    return (ssStatusData && ssStatusData.pool && typeof ssStatusData.pool === "object") ? ssStatusData.pool : {};
+  }
+
+  function ssState() {
+    return (ssStatusData && ssStatusData.state && typeof ssStatusData.state === "object") ? ssStatusData.state : {};
+  }
+
+  // Union of candidate + excluded tags = every engine-compatible node (stable order).
+  function ssAllPoolTags() {
+    const tags = [];
+    const push = (tg) => { const s = String(tg || "").trim(); if (s && !tags.includes(s)) tags.push(s); };
+    (Array.isArray(ssPool().candidates) ? ssPool().candidates : []).forEach(push);
+    (Array.isArray(ssPool().excluded) ? ssPool().excluded : []).forEach((e) => push(e && e.tag));
+    return tags;
+  }
+
+  async function loadSmartSelectStatus(silent) {
+    try {
+      if (!gwLoadedOnce || !gwProfile) await loadGateway(true);  // keep profile + revision in sync
+      const eng = currentGwEngine();
+      const data = await api(`/api/proxy/smart-select/status?engine=${encodeURIComponent(eng)}`);
+      ssStatusData = (data && typeof data === "object") ? data : {};
+      renderSmartSelect();
+      const logsDlg = $("modalSsLogs");
+      if (logsDlg && !logsDlg.classList.contains("hidden")) renderSmartSelectLogsModal();
+    } catch (e) {
+      if (!silent) showAlert("ssAlert", "err", (e && e.message) || String(e));
+    }
+  }
+
+  function startSmartSelectPoller() {
+    Pollers.start("gw-smart-select", {
+      intervalMs: 5000,
+      pauseWhenHidden: true,
+      isActive: () => activeTab === "gateway" && activeSub.gateway === "gw-smart",
+      fn: () => loadSmartSelectStatus(true),
+    });
+  }
+
+  // Dual-mode probe: preview (dry-run) whenever Smart Select is disabled, the form has
+  // unsaved edits, or the proxy engine is stopped — never disturbs live traffic then.
+  function ssIsPreviewMode(d) {
+    return !d || !d.enabled || ssFormDirty || !d.proxy_running;
+  }
+
+  // 1s fast-poller gate for an active probe round: true while probe_progress.active
+  // or within the daemon-wakeup grace window; on observed completion it clears the
+  // window, stops itself and toasts the probe summary exactly once.
+  function ssProbeFastActive() {
+    const d = ssStatusData;
+    const prog = (d && d.probe_progress) || {};
+    if (prog.active) {
+      ssProbeSeenActive = true;
+      return true;
+    }
+    if (ssProbeSeenActive) {
+      ssProbeWaitUntilTs = 0;
+      ssProbeSeenActive = false;
+      Pollers.stop("gw-smart-probe");
+      showToast("ok", prog.summary || t("ss_probe_done_toast"));
+      return false;
+    }
+    return Date.now() < ssProbeWaitUntilTs;
+  }
+
+  function startSmartSelectProbePoller() {
+    Pollers.start("gw-smart-probe", {
+      intervalMs: 1000,
+      pauseWhenHidden: true,
+      isActive: () => activeTab === "gateway" && activeSub.gateway === "gw-smart" && ssProbeFastActive(),
+      fn: () => loadSmartSelectStatus(true),
+    });
+  }
+
+  function ssStatusPillState(d) {
+    if (d && d.probe_progress && d.probe_progress.active) return { cls: "is-probing", key: "ss_status_probing_round" };
+    if (!d || !d.enabled) return { cls: "is-disabled", key: "ss_status_disabled" };
+    const mode = String(ssState().state_mode || "");
+    if (mode === "stopped") return { cls: "is-warning", key: "ss_status_stopped" };
+    if (mode === "no_candidates") return { cls: "is-warning", key: "ss_status_no_candidates" };
+    if (mode === "comfort_silent" || mode === "bw_silent") return { cls: "is-silent", key: "ss_status_silent" };
+    if (mode === "probing_retry") return { cls: "is-warning", key: "ss_status_probing" };
+    return { cls: "is-running", key: "ss_status_running" };
+  }
+
+  function renderSmartSelect() {
+    const d = ssStatusData;
+    if (!d) return;
+    const st = ssState();
+    const pool = ssPool();
+    const candidates = Array.isArray(pool.candidates) ? pool.candidates : [];
+    const excluded = Array.isArray(pool.excluded) ? pool.excluded : [];
+    // Delay source: merged controller-state + preview-probe measurements (newest ts wins per tag).
+    const delays = (d.merged_node_delays && typeof d.merged_node_delays === "object")
+      ? d.merged_node_delays
+      : ((st.node_delays && typeof st.node_delays === "object") ? st.node_delays : {});
+    const prog = (d && d.probe_progress) || {};
+    const strategy = String(d.strategy || "latency_failover") === "failover_sticky" ? "failover_sticky" : "latency_failover";
+    const eng = String(d.engine || "sing-box");
+    const isMr = eng === "mirage-rs";
+
+    // -- status pill + badges --
+    const pill = ssStatusPillState(d);
+    if ($("ssStatusPill")) $("ssStatusPill").className = "sr-status-pill " + pill.cls;
+    if ($("ssStatusText")) $("ssStatusText").textContent = t(pill.key);
+    if ($("ssStrategyBadge")) $("ssStrategyBadge").textContent = strategy === "failover_sticky" ? t("ss_strat_sticky") : t("ss_strat_latency");
+    if ($("ssEngineBadge")) $("ssEngineBadge").textContent = eng;
+    if ($("ssEngineHint")) $("ssEngineHint").textContent = isMr ? t("ss_probe_hint_mr") : t("ss_probe_hint_sb");
+
+    // -- Probe Now button: dual-mode label + live counter while a round is active --
+    const probeBtn = $("btnSsProbeNow");
+    if (probeBtn) {
+      if (prog.active) {
+        probeBtn.disabled = true;
+        probeBtn.textContent = `${t("ss_btn_probing")} ${prog.done || 0}/${prog.total || 0}`;
+      } else {
+        probeBtn.disabled = false;
+        probeBtn.textContent = ssIsPreviewMode(d) ? t("ss_btn_probe_preview") : t("ss_btn_probe");
+      }
+    }
+
+    // -- probe progress bar (preview dry-run / offline preview / live inspection) --
+    const progWrap = $("ssProbeProgressWrap");
+    if (progWrap) {
+      if (prog.active) {
+        const pTotal = Number(prog.total) || 0;
+        const pDone = Number(prog.done) || 0;
+        const pct = pTotal > 0 ? Math.min(100, Math.round(pDone * 100 / pTotal)) : 0;
+        const modeLabel = prog.mode === "preview"
+          ? (!prog.proxy_running ? t("ss_probe_mode_offline") : t("ss_probe_mode_preview"))
+          : t("ss_probe_mode_live");
+        progWrap.classList.remove("hidden");
+        if ($("ssProbeProgressText")) $("ssProbeProgressText").textContent = `${modeLabel} · ${pDone}/${pTotal}`;
+        if ($("ssProbeProgressPct")) $("ssProbeProgressPct").textContent = `${pct}%`;
+        if ($("ssProbeProgressFill")) $("ssProbeProgressFill").style.width = `${pct}%`;
+      } else {
+        progWrap.classList.add("hidden");
+      }
+    }
+
+    // -- KPI tiles --
+    if ($("ssKpiBaseline")) $("ssKpiBaseline").textContent = String(pool.baseline || st.baseline_node || "-");
+    if ($("ssKpiManagedTag")) $("ssKpiManagedTag").textContent = d.managed_entry === "simple_routing" ? t("ss_managed_simple") : t("ss_managed_global");
+    if ($("ssKpiActive")) $("ssKpiActive").textContent = String(st.current_node || "-");
+    const metricParts = [];
+    const delayMs = Number(st.current_delay_ms);
+    if (Number.isFinite(delayMs) && delayMs > 0) metricParts.push(Math.round(delayMs) + " ms");
+    const bwKbps = Number(st.bw_kbps);
+    if (Number.isFinite(bwKbps) && bwKbps > 0) metricParts.push(Math.round(bwKbps) + " KB/s");
+    if ($("ssKpiMetrics")) $("ssKpiMetrics").textContent = metricParts.length ? metricParts.join(" · ") : "-";
+    if ($("ssKpiPoolCount")) $("ssKpiPoolCount").textContent = String(candidates.length);
+
+    // -- candidate pool drawer (chips: fastest-first ordering, best/timeout states) --
+    const chipsEl = $("ssPoolChips");
+    if (chipsEl) {
+      const activeTag = String(st.current_node || "");
+      const chipRows = candidates.map((tg, idx) => {
+        const rec = (delays[tg] && typeof delays[tg] === "object") ? delays[tg] : {};
+        const rawMs = Number(rec.delay_ms);
+        const ms = Number.isFinite(rawMs) && rawMs > 0 ? rawMs : 0;
+        return { tg, idx, rec, ms };
+      });
+      // Reachable entries first (ascending delay), then unprobed/timeout in original order.
+      chipRows.sort((a, b) => {
+        const ra = a.ms > 0 ? 1 : 0;
+        const rb = b.ms > 0 ? 1 : 0;
+        if (ra !== rb) return rb - ra;
+        if (ra && rb) return a.ms - b.ms;
+        return a.idx - b.idx;
+      });
+      const bestRow = chipRows.find((c) => c.ms > 0) || null;
+      chipsEl.innerHTML = candidates.length ? chipRows.map(({ tg, rec, ms }) => {
+        const timedOut = Boolean(rec.ts) && !(ms > 0);
+        const cls = ["ss-pool-chip"];
+        if (tg === activeTag) cls.push("is-active");
+        if (bestRow && tg === bestRow.tg) cls.push("is-best");
+        if (timedOut) cls.push("is-timeout");
+        const delay = ms > 0 ? `<b class="ss-pool-delay">${escHtml(Math.round(ms) + " ms")}</b>` : "";
+        const timeout = timedOut ? `<b class="ss-pool-delay-timeout">${escHtml(t("ss_probe_timeout"))}</b>` : "";
+        const method = rec.method ? `<span class="ss-pool-method">${escHtml(String(rec.method))}</span>` : "";
+        return `<span class="${cls.join(" ")}">${escHtml(String(tg))}${delay}${timeout}${method}</span>`;
+      }).join("") : `<span class="muted">${escHtml(t("ss_pool_empty"))}</span>`;
+    }
+    const exEl = $("ssPoolExcluded");
+    if (exEl) {
+      if (!excluded.length) {
+        exEl.textContent = "";
+      } else {
+        const counts = { info: 0, multiplier: 0, scope: 0 };
+        excluded.forEach((e) => { const r = String((e && e.reason) || ""); if (Object.prototype.hasOwnProperty.call(counts, r)) counts[r] += 1; });
+        const parts = [];
+        if (counts.info) parts.push(L(`资讯 ${counts.info}`, `info ${counts.info}`));
+        if (counts.multiplier) parts.push(L(`高倍率 ${counts.multiplier}`, `multiplier ${counts.multiplier}`));
+        if (counts.scope) parts.push(L(`范围外 ${counts.scope}`, `out-of-scope ${counts.scope}`));
+        exEl.textContent = L(`已排除 ${excluded.length} 个候选：`, `Excluded ${excluded.length} candidate(s): `) + parts.join(L("、", ", "));
+      }
+    }
+
+    // -- latest decision log preview strip (newest of decision log vs probe summary) --
+    const logs = Array.isArray(st.logs) ? st.logs : [];
+    const lastLog = logs.length ? logs[logs.length - 1] : null;
+    if ($("ssLastLogLine")) {
+      const probe = (d && d.probe) || {};
+      let line = "";
+      if (probe.summary && (!lastLog || Number(probe.finished_at || 0) >= Number(lastLog.ts || 0))) {
+        line = `[${probe.mode || "preview"}] ${probe.summary}`;
+      } else if (lastLog) {
+        line = `[${lastLog.iso || ""}] ${lastLog.event || ""}: ${lastLog.message || ""}`;
+      }
+      $("ssLastLogLine").textContent = line;
+    }
+
+    // -- baseline select + custom node checkboxes (rebuild on tag-set or delay-signature change) --
+    const tags = ssAllPoolTags();
+    const optKey = tags.join("\u0001");
+    const baseSel = $("ssBaselineNode");
+    if (baseSel) {
+      // Rebuild when the tag set OR the measured-delay signature changes, so option
+      // labels stay fresh ("tg (123 ms)" / "tg (Timeout)") while values stay exact tags.
+      const delayKey = tags.map((tg) => {
+        const rec = (delays[tg] && typeof delays[tg] === "object") ? delays[tg] : {};
+        const rawMs = Number(rec.delay_ms);
+        const sig = Number.isFinite(rawMs) && rawMs > 0 ? `+${Math.round(rawMs)}` : (rec.ts ? "-t" : "-u");
+        return `${tg}:${sig}`;
+      }).join("\u0001");
+      if (optKey !== ssBaselineOptKey || delayKey !== ssBaselineDelayKey) {
+        ssBaselineOptKey = optKey;
+        ssBaselineDelayKey = delayKey;
+        const prev = baseSel.value;
+        baseSel.innerHTML = `<option value="" data-i18n="ss_baseline_auto">${escHtml(t("ss_baseline_auto"))}</option>` +
+          tags.map((tg) => {
+            const rec = (delays[tg] && typeof delays[tg] === "object") ? delays[tg] : {};
+            const rawMs = Number(rec.delay_ms);
+            let label = escHtml(tg);
+            if (Number.isFinite(rawMs) && rawMs > 0) label += ` (${Math.round(rawMs)} ms)`;
+            else if (rec.ts) label += ` (${escHtml(t("ss_probe_timeout"))})`;
+            return `<option value="${escHtml(tg)}">${label}</option>`;
+          }).join("");
+        baseSel.value = ssSelectHasValue(baseSel, prev) ? prev : "";
+      }
+    }
+    const customList = $("ssCustomNodesList");
+    if (customList && optKey !== ssCustomOptKey) {
+      ssCustomOptKey = optKey;
+      const cfg0 = (d.smart_select && typeof d.smart_select === "object") ? d.smart_select : {};
+      const srcSet = (ssFormDirty && ssDraft && Array.isArray(ssDraft.custom_nodes))
+        ? new Set(ssDraft.custom_nodes.map(String))
+        : new Set((Array.isArray(cfg0.custom_nodes) ? cfg0.custom_nodes : []).map(String));
+      customList.innerHTML = tags.length ? tags.map((tg) => `
+        <label class="check-row">
+          <input type="checkbox" data-tag="${escHtml(tg)}"${srcSet.has(tg) ? " checked" : ""}>
+          <span class="mono">${escHtml(tg)}</span>
+        </label>`).join("") : `<div class="muted">${escHtml(t("ss_pool_empty"))}</div>`;
+    }
+
+    // -- form hydration (skipped while the user has unsaved edits) --
+    if (!ssFormDirty) {
+      const cfg = (d.smart_select && typeof d.smart_select === "object") ? d.smart_select : {};
+      const num = (v, dflt) => { const n = Number(v); return Number.isFinite(n) ? String(Math.round(n)) : String(dflt); };
+      if ($("ssEnabled")) $("ssEnabled").checked = !!cfg.enabled;
+      if ($("ssTakeoverDefault")) $("ssTakeoverDefault").checked = cfg.takeover_default !== false;
+      if ($("ssStrategy")) $("ssStrategy").value = strategy;
+      if (baseSel) {
+        const want = String(cfg.baseline_node || "");
+        baseSel.value = ssSelectHasValue(baseSel, want) ? want : "";
+      }
+      if ($("ssPoolScope")) $("ssPoolScope").value = cfg.pool_scope === "custom" ? "custom" : "all";
+      if ($("ssFilterInfo")) $("ssFilterInfo").checked = cfg.filter_info_nodes !== false;
+      if ($("ssExcludeMult")) $("ssExcludeMult").checked = cfg.exclude_high_multiplier !== false;
+      if ($("ssHealthInterval")) $("ssHealthInterval").value = num(cfg.health_interval_sec, 30);
+      if ($("ssFailThreshold")) $("ssFailThreshold").value = num(cfg.fail_threshold, 2);
+      if ($("ssComfortMs")) $("ssComfortMs").value = num(cfg.comfort_ms, 130);
+      if ($("ssHighBwKbps")) $("ssHighBwKbps").value = num(cfg.high_bw_kbps, 512);
+      if ($("ssOptimizeInterval")) $("ssOptimizeInterval").value = num(cfg.optimize_interval_sec, 600);
+      if ($("ssImprovePct")) $("ssImprovePct").value = num(cfg.improve_percent, 35);
+      if ($("ssImproveMs")) $("ssImproveMs").value = num(cfg.improve_ms, 60);
+      if ($("ssConsecutiveWins")) $("ssConsecutiveWins").value = num(cfg.consecutive_wins, 2);
+      if ($("ssFailbackRounds")) $("ssFailbackRounds").value = num(cfg.failback_stable_rounds, 3);
+      if ($("ssProbeUrl")) $("ssProbeUrl").value = String(cfg.probe_url || "https://www.gstatic.com/generate_204");
+      if (customList) {
+        const cfgSet = new Set((Array.isArray(cfg.custom_nodes) ? cfg.custom_nodes : []).map(String));
+        customList.querySelectorAll("input[type=checkbox][data-tag]").forEach((cb) => {
+          cb.checked = cfgSet.has(String(cb.dataset.tag || ""));
+        });
+      }
+    }
+    syncSsVisibility();
+    renderSsDirtyState();
+  }
+
+  function syncSsVisibility() {
+    const strat = ($("ssStrategy") && $("ssStrategy").value) || "latency_failover";
+    if ($("ssFailbackRoundsWrap")) $("ssFailbackRoundsWrap").classList.toggle("hidden", strat !== "failover_sticky");
+    const scope = ($("ssPoolScope") && $("ssPoolScope").value) || "all";
+    if ($("ssCustomNodesWrap")) $("ssCustomNodesWrap").classList.toggle("hidden", scope !== "custom");
+  }
+
+  function renderSsDirtyState() {
+    const hint = $("ssUnsavedPill");
+    if (!hint) return;
+    hint.classList.toggle("hidden", !ssFormDirty);
+    if (ssFormDirty) hint.textContent = t("ss_unsaved");
+  }
+
+  function collectSmartSelectForm() {
+    const cfg = (ssStatusData && ssStatusData.smart_select && typeof ssStatusData.smart_select === "object") ? ssStatusData.smart_select : {};
+    const custom = [];
+    const list = $("ssCustomNodesList");
+    if (list) {
+      list.querySelectorAll('input[type="checkbox"][data-tag]:checked').forEach((cb) => {
+        const tg = String(cb.dataset.tag || "").trim();
+        if (tg && !custom.includes(tg)) custom.push(tg);
+      });
+    }
+    return {
+      enabled: !!($("ssEnabled") && $("ssEnabled").checked),
+      strategy: ($("ssStrategy") && $("ssStrategy").value) === "failover_sticky" ? "failover_sticky" : "latency_failover",
+      baseline_node: (($("ssBaselineNode") && $("ssBaselineNode").value) || "").trim(),
+      takeover_default: !!($("ssTakeoverDefault") && $("ssTakeoverDefault").checked),
+      pool_scope: ($("ssPoolScope") && $("ssPoolScope").value) === "custom" ? "custom" : "all",
+      custom_nodes: custom,
+      filter_info_nodes: !!($("ssFilterInfo") && $("ssFilterInfo").checked),
+      exclude_high_multiplier: !!($("ssExcludeMult") && $("ssExcludeMult").checked),
+      health_interval_sec: ssIntVal($("ssHealthInterval"), Number(cfg.health_interval_sec) || 30, 10, 300),
+      fail_threshold: ssIntVal($("ssFailThreshold"), Number(cfg.fail_threshold) || 2, 1, 5),
+      comfort_ms: ssIntVal($("ssComfortMs"), Number(cfg.comfort_ms) || 130, 20, 2000),
+      high_bw_kbps: ssIntVal($("ssHighBwKbps"), Number(cfg.high_bw_kbps) || 512, 0, 1048576),
+      optimize_interval_sec: ssIntVal($("ssOptimizeInterval"), Number(cfg.optimize_interval_sec) || 600, 60, 86400),
+      improve_percent: ssIntVal($("ssImprovePct"), Number(cfg.improve_percent) || 35, 5, 90),
+      improve_ms: ssIntVal($("ssImproveMs"), Number(cfg.improve_ms) || 60, 10, 2000),
+      consecutive_wins: ssIntVal($("ssConsecutiveWins"), Number(cfg.consecutive_wins) || 2, 1, 10),
+      failback_stable_rounds: ssIntVal($("ssFailbackRounds"), Number(cfg.failback_stable_rounds) || 3, 1, 20),
+      probe_url: (($("ssProbeUrl") && $("ssProbeUrl").value) || "").trim(),
+    };
+  }
+
+  async function saveSmartSelect() {
+    hideAlert("ssAlert");
+    const btn = $("btnSsSaveApply");
+    if (btn) btn.disabled = true;
+    const eng = currentGwEngine();
+    const payload = {
+      engine: eng,
+      activate: true,
+      revision: gwProfileRevision,
+      smart_select: collectSmartSelectForm(),
+    };
+    try {
+      const r = await api("/api/proxy/smart-select/apply", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const fresh = (r && r.profile) ? ensureGwProfile(r.profile) : null;
+      if (fresh) {
+        fresh.engine = eng;
+        if (gwProfileDirty && gwProfile) {
+          // keep unsaved main-gateway-form edits; merge in the newly applied block
+          gwProfile.smart_select = fresh.smart_select;
+        } else {
+          gwProfile = fresh;
+        }
+      }
+      if (r && r.revision) gwProfileRevision = r.revision;
+      if (r && r.smart_select_status) ssStatusData = r.smart_select_status;
+      syncActiveProfileCache();
+      ssFormDirty = false;
+      ssDraft = null;
+      renderSmartSelect();
+      const msg = L("智能优选配置已保存并热生效。", "Smart Select configuration saved & applied.");
+      showAlert("ssAlert", "ok", msg);
+      showToast("ok", msg);
+    } catch (e) {
+      if (e && e.status === 409) {
+        showAlert("ssAlert", "warn", L(
+          "配置修订版本冲突（配置已在外部更新，例如订阅刷新）。已重新加载最新配置，请确认后再次点击保存。",
+          "Profile revision conflict (config was updated externally, e.g. a subscription refresh). Latest config reloaded; review and save again."
+        ));
+        try { await loadGateway(true); } catch (_) {}
+        renderSmartSelect();
+      } else {
+        showAlert("ssAlert", "err", (e && e.message) || String(e));
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function triggerSmartSelectProbe() {
+    const btn = $("btnSsProbeNow");
+    if (btn) btn.disabled = true;
+    try {
+      const isPreview = ssIsPreviewMode(ssStatusData);
+      const r = await api("/api/proxy/smart-select/probe-now", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          engine: currentGwEngine(),
+          mode: isPreview ? "preview" : "live",
+          draft: isPreview ? collectSmartSelectForm() : null,
+        }),
+      });
+      if (r && r.probed === false && r.reason === "no_candidates") {
+        showToast("warn", t("ss_probe_preview_empty"));
+        return;
+      }
+      // Auto-expand the candidate pool drawer so live progress stays visible.
+      ssPoolOpen = true;
+      const dr = $("ssPoolDrawer");
+      if (dr) dr.classList.remove("hidden");
+      if ($("btnSsTogglePool")) $("btnSsTogglePool").textContent = t("ss_btn_collapse_pool");
+      // Keep the fast poller alive across the daemon SIGUSR1 wakeup gap, then toast on completion.
+      ssProbeWaitUntilTs = Date.now() + 8000;
+      ssProbeSeenActive = !!(r && r.status && r.status.probe_progress && r.status.probe_progress.active);
+      if (r && r.status) {
+        ssStatusData = r.status;
+        renderSmartSelect();
+      }
+      startSmartSelectProbePoller();
+      showToast("ok", isPreview ? t("ss_probe_started_preview") : t("ss_probe_started_live"));
+    } catch (e) {
+      showToast("err", (e && e.message) || String(e));
+    } finally {
+      // Re-enable unless a probe round is (or just became) active — renderSmartSelect owns the state then.
+      if (btn && !(ssStatusData && ssStatusData.probe_progress && ssStatusData.probe_progress.active)) btn.disabled = false;
+    }
+  }
+
+  function openSmartSelectLogsModal() {
+    openModal("modalSsLogs");
+    renderSmartSelectLogsModal();
+  }
+
+  function renderSmartSelectLogsModal() {
+    const body = $("ssLogsBody");
+    if (!body) return;
+    const logs = Array.isArray(ssState().logs) ? ssState().logs : [];
+    if (!logs.length) {
+      body.innerHTML = `<div class="muted" style="padding:6px 2px;">${escHtml(t("ss_logs_empty"))}</div>`;
+      return;
+    }
+    // newest first, bounded render
+    const rows = logs.slice(-150).reverse();
+    body.innerHTML = rows.map((e) => {
+      const ev = String((e && e.event) || "info");
+      let cls = "is-info";
+      if (/fail|error/i.test(ev)) cls = "is-err";
+      else if (/warn/i.test(ev)) cls = "is-warn";
+      else if (/switch|failback|optimize/i.test(ev)) cls = "is-ok";
+      return `<div class="ss-log-row">` +
+        `<span class="ss-log-time mono">${escHtml(String((e && e.iso) || ""))}</span>` +
+        `<span class="ss-log-lvl ${cls}">${escHtml(ev)}</span>` +
+        `<span class="ss-log-msg">${escHtml(String((e && e.message) || ""))}</span>` +
+        `</div>`;
+    }).join("");
+  }
+
+  const SS_FORM_IDS = ["ssEnabled", "ssTakeoverDefault", "ssStrategy", "ssBaselineNode", "ssPoolScope", "ssFilterInfo", "ssExcludeMult", "ssHealthInterval", "ssFailThreshold", "ssComfortMs", "ssHighBwKbps", "ssOptimizeInterval", "ssImprovePct", "ssImproveMs", "ssConsecutiveWins", "ssFailbackRounds", "ssProbeUrl"];
+  function onSsFormEdit() {
+    ssFormDirty = true;
+    ssDraft = collectSmartSelectForm();
+    renderSsDirtyState();
+  }
+  SS_FORM_IDS.forEach((id) => {
+    const el = $(id);
+    if (!el) return;
+    el.addEventListener("change", () => {
+      if (id === "ssStrategy" || id === "ssPoolScope") syncSsVisibility();
+      onSsFormEdit();
+    });
+    if (el.tagName === "INPUT" && (el.type === "number" || el.type === "text")) {
+      el.addEventListener("input", onSsFormEdit);
+    }
+  });
+  if ($("ssCustomNodesList")) {
+    $("ssCustomNodesList").addEventListener("change", (ev) => {
+      if (ev && ev.target && ev.target.matches('input[type="checkbox"][data-tag]')) onSsFormEdit();
+    });
+  }
+  if ($("btnSsSaveApply")) $("btnSsSaveApply").addEventListener("click", saveSmartSelect);
+  if ($("btnSsProbeNow")) $("btnSsProbeNow").addEventListener("click", triggerSmartSelectProbe);
+  if ($("btnSsLogs")) $("btnSsLogs").addEventListener("click", openSmartSelectLogsModal);
+  if ($("btnSsLogsRefresh")) $("btnSsLogsRefresh").addEventListener("click", () => { loadSmartSelectStatus(true); });
+  if ($("btnSsTogglePool")) {
+    $("btnSsTogglePool").addEventListener("click", () => {
+      ssPoolOpen = !ssPoolOpen;
+      const dr = $("ssPoolDrawer");
+      if (dr) dr.classList.toggle("hidden", !ssPoolOpen);
+      const btn = $("btnSsTogglePool");
+      if (btn) btn.textContent = ssPoolOpen ? t("ss_btn_collapse_pool") : t("ss_btn_expand_pool");
     });
   }
 
@@ -10617,9 +11641,13 @@
     const supported = !!st.ota_supported;
     if ($("otaBootDev")) $("otaBootDev").textContent = st.boot_device || L("传统 ISO 模式", "Legacy ISO");
     if ($("otaSigBadge")) {
-      const sigEnforced = !!st.signature_enforced;
-      $("otaSigBadge").textContent = sigEnforced ? t("ota_sig_enforced") : t("ota_sig_unsigned");
-      $("otaSigBadge").className = sigEnforced ? "badge ok" : "badge warn";
+      const sigInstalled = st.pubkey_installed !== undefined ? !!st.pubkey_installed : !!st.signature_enforced;
+      $("otaSigBadge").textContent = sigInstalled ? t("ota_sig_enforced") : t("ota_sig_unsigned");
+      $("otaSigBadge").className = sigInstalled ? "badge ok" : "badge warn";
+      const fps = Array.isArray(st.pubkey_fingerprints) ? st.pubkey_fingerprints : [];
+      $("otaSigBadge").title = sigInstalled
+        ? L(`已启用 Ed25519 验签 · 受信任公钥指纹: ${fps.join(", ") || "-"}`, `Ed25519 signature verification enabled · trusted key fingerprints: ${fps.join(", ") || "-"}`)
+        : L("未置入公钥：默认拦截所有未签名固件（Fail-Closed）", "No public key installed: unsigned firmware is rejected by default (fail-closed)");
     }
     if ($("otaLayoutBadge")) {
       const lv = st.layout_version !== undefined && st.layout_version !== null ? st.layout_version : 1;
@@ -10739,12 +11767,18 @@
         confirmText: { zh: "确认切换", en: "Arm switch" },
         danger: false,
       }))) return;
+      const allowUnsigned = !!($("otaAllowUnsigned") && $("otaAllowUnsigned").checked);
+      if (allowUnsigned && !(await confirmAction({
+        message: { zh: "已勾选「允许未签名固件」：备用槽将跳过 Ed25519 验签直接切换启动，仅限本地测试！确认继续？", en: "'Allow unsigned firmware' is enabled: the standby slot will be armed WITHOUT Ed25519 signature verification. Local testing only. Continue?" },
+        confirmText: { zh: "仍要切换未验签槽位", en: "Switch unsigned anyway" },
+        danger: true,
+      }))) return;
       hideAlert("otaActionMsg");
       try {
         const r = await api("/api/ota/switch", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ target_slot: lastOtaStatus.target_slot }),
+          body: JSON.stringify({ target_slot: lastOtaStatus.target_slot, allow_unsigned: allowUnsigned }),
         });
         showAlert("otaActionMsg", "ok", r.message);
         if ($("otaRebootRow")) $("otaRebootRow").classList.remove("hidden");
@@ -10831,7 +11865,9 @@
     const stopPoller = () => Pollers.stop("otaUpload");
 
     const xhr = new XMLHttpRequest();
-    xhr.open("PUT", `/api/ota/upload?filename=${encodeURIComponent(file.name)}`, true);
+    let uploadUrl = `/api/ota/upload?filename=${encodeURIComponent(file.name)}`;
+    if (opts.allowUnsigned) uploadUrl += "&allow_unsigned=1";
+    xhr.open("PUT", uploadUrl, true);
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) {
         uploadLoaded = e.loaded;
@@ -10901,19 +11937,28 @@
   }
 
   if ($("btnOtaUpload")) {
-    $("btnOtaUpload").addEventListener("click", () => runOtaUploadFlow({
-      fileInputId: "otaFileInput",
-      btnId: "btnOtaUpload",
-      progWrapId: "otaProgWrap",
-      progBarId: "otaProgBar",
-      progTextId: "otaProgText",
-      msgId: "otaInstallMsg",
-      rebootRowId: "otaRebootRow",
-      onDone: async (d) => {
-        if (d && d.status) renderOtaStatus(d.status);
-        else await loadOtaTab();
-      },
-    }));
+    $("btnOtaUpload").addEventListener("click", async () => {
+      const allowUnsigned = !!($("otaAllowUnsigned") && $("otaAllowUnsigned").checked);
+      if (allowUnsigned && !(await confirmAction({
+        message: { zh: "已勾选「允许未签名固件」：上传的固件将跳过 Ed25519 验签直接写入启动分区，仅限本地测试！确认继续？", en: "'Allow unsigned firmware' is enabled: the uploaded firmware will bypass Ed25519 signature verification. Local testing only. Continue?" },
+        confirmText: { zh: "仍要上传未签名固件", en: "Upload unsigned anyway" },
+        danger: true,
+      }))) return;
+      runOtaUploadFlow({
+        fileInputId: "otaFileInput",
+        btnId: "btnOtaUpload",
+        progWrapId: "otaProgWrap",
+        progBarId: "otaProgBar",
+        progTextId: "otaProgText",
+        msgId: "otaInstallMsg",
+        rebootRowId: "otaRebootRow",
+        allowUnsigned,
+        onDone: async (d) => {
+          if (d && d.status) renderOtaStatus(d.status);
+          else await loadOtaTab();
+        },
+      });
+    });
   }
 
   if ($("btnOtaPullUrl")) {
@@ -10923,11 +11968,21 @@
       if (!/^https?:\/\/\S+$/i.test(url)) {
         return showAlert("otaInstallMsg", "err", L("请输入有效的 http:// 或 https:// 固件下载地址。", "Enter a valid http:// or https:// firmware URL."));
       }
+      const allowInsecureUrl = !!($("otaAllowInsecureUrl") && $("otaAllowInsecureUrl").checked);
+      const allowUnsigned = !!($("otaAllowUnsigned") && $("otaAllowUnsigned").checked);
+      if (!allowInsecureUrl && !/^https:\/\//i.test(url)) {
+        return showAlert("otaInstallMsg", "err", L("默认仅允许 https:// 固件源；如为可信局域网源，请勾选「允许局域网 HTTP / 私网源」。", "Only https:// firmware sources are allowed by default; tick 'Allow LAN HTTP / private sources' for a trusted LAN server."));
+      }
+      if (allowUnsigned && !(await confirmAction({
+        message: { zh: "已勾选「允许未签名固件」：从 URL 拉取的固件将跳过 Ed25519 验签直接写入启动分区，仅限本地测试！确认继续？", en: "'Allow unsigned firmware' is enabled: firmware pulled from the URL will bypass Ed25519 signature verification. Local testing only. Continue?" },
+        confirmText: { zh: "仍要拉取未签名固件", en: "Pull unsigned anyway" },
+        danger: true,
+      }))) return;
       try {
         const r = await api("/api/ota/install-url", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url }),
+          body: JSON.stringify({ url, allow_insecure_url: allowInsecureUrl, allow_unsigned: allowUnsigned }),
         });
         showAlert("otaInstallMsg", "ok", r.message);
         if ($("otaProgWrap")) $("otaProgWrap").classList.remove("hidden");

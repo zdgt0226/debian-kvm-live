@@ -1,0 +1,17 @@
+[Unit]
+Description=Appliance Smart Select Outbound Controller (v4)
+After=network-online.target appliance-web.service sing-box.service mirage-rs.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B /usr/local/sbin/appliance-smart-select
+ExecReload=/bin/kill -HUP $MAINPID
+MemoryHigh=48M
+MemoryMax=64M
+Restart=on-failure
+RestartSec=5s
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

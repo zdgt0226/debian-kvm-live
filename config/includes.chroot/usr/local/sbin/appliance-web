@@ -46,7 +46,7 @@ import gw_telemetry
 import gw_bird
 import gw_proxy
 import gw_ssshare
-import gw_splitrules
+import gw_smartselect
 import metrics_logs_mgr
 import net_diag_mgr
 import network_mgr
@@ -685,6 +685,9 @@ def make_handler(web_port):
             if not self._require_preinit_or_auth(qs=qs):
                 return
             was_preinit = not INIT_MARKER.exists()
+            # P1-1: the unsigned-firmware escape hatch is NEVER available during
+            # the unauthenticated first-boot pre-init phase.
+            allow_unsigned = (not was_preinit) and ((qs.get("allow_unsigned") or ["0"])[0].strip().lower() in ("1", "true", "yes"))
             try:
                 length = self._parse_content_length(required=True)
             except LookupError as exc:
@@ -707,7 +710,7 @@ def make_handler(web_port):
                 pass
             bounded = pm_backup_stream._BoundedReader(self.rfile, length)
             try:
-                res = ota_mgr.install_ota_from_stream(bounded, total_bytes=length, source_label=fname)
+                res = ota_mgr.install_ota_from_stream(bounded, total_bytes=length, source_label=fname, allow_unsigned=allow_unsigned)
                 # Drain exact remaining trailing bytes from HTTP body so browser XHR never receives TCP RST
                 while bounded.remaining > 0:
                     ck = bounded.read(min(65536, bounded.remaining))
@@ -1056,34 +1059,22 @@ def make_handler(web_port):
                     self._send_json(500, {"error": str(exc)})
                 return
 
-            if path == "/api/proxy/split-rules":
-                if not self._require_auth():
-                    return
-                eng = (qs.get("engine") or [""])[0].strip()
-                try:
-                    self._send_json(200, gw_splitrules.get_split_overview(engine=eng))
-                except Exception as exc:
-                    self._send_json(500, {"error": str(exc)})
-                return
-
-            # Audit E-05 (was P2-6): read-only pre-flight for engine switches —
-            # lists split rules that would be disabled on the target engine.
-            if path == "/api/proxy/split-rules/switch-preview":
-                if not self._require_auth():
-                    return
-                eng = (qs.get("engine") or [""])[0].strip()
-                try:
-                    self._send_json(200, gw_splitrules.preview_engine_switch(eng))
-                except Exception as exc:
-                    self._send_json(500, {"error": str(exc)})
-                return
-
             if path == "/api/proxy/telemetry":
                 if not self._require_auth():
                     return
                 eng = (qs.get("engine") or [""])[0].strip()
                 try:
                     self._send_json(200, gw_telemetry.get_proxy_telemetry(engine=eng))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/smart-select/status":
+                if not self._require_auth():
+                    return
+                eng = (qs.get("engine") or [""])[0].strip()
+                try:
+                    self._send_json(200, gw_smartselect.get_smart_select_status(engine=eng))
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
@@ -1578,7 +1569,11 @@ def make_handler(web_port):
                 if not self._require_auth():
                     return
                 try:
-                    res = ota_mgr.install_ota_from_url_async(str(data.get("url", "")).strip())
+                    res = ota_mgr.install_ota_from_url_async(
+                        str(data.get("url", "")).strip(),
+                        allow_insecure_url=bool(data.get("allow_insecure_url", False)),
+                        allow_unsigned=bool(data.get("allow_unsigned", False)),
+                    )
                     self._send_json(202, res)
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -1618,7 +1613,10 @@ def make_handler(web_port):
 
             if path == "/api/ota/switch":
                 try:
-                    res = ota_mgr.switch_to_standby_slot(str(data.get("target_slot", "")).strip())
+                    res = ota_mgr.switch_to_standby_slot(
+                        str(data.get("target_slot", "")).strip(),
+                        allow_unsigned=bool(data.get("allow_unsigned", False)),
+                    )
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -2069,23 +2067,42 @@ def make_handler(web_port):
                     self._send_json(400, {"error": str(exc)})
                 return
 
-            if path == "/api/proxy/split-rules":
+            if path == "/api/proxy/simple-routing/apply":
                 try:
+                    eng = str(data.get("engine", "")).strip()
                     activate = bool(data.get("activate", True))
-                    self._send_json(200, gw_splitrules.apply_split_action(data, activate=activate))
+                    expected_rev = str(data.get("revision", "")).strip()
+                    self._send_json(200, gw_profile.apply_simple_routing(
+                        data, engine=eng, activate=activate, expected_revision=expected_rev))
+                except gw_profile.ProfileRevisionConflict as exc:
+                    self._send_json(409, {"error": str(exc), "revision": exc.revision})
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
 
-            if path == "/api/proxy/urltest-groups":
+            if path == "/api/proxy/smart-select/apply":
                 try:
-                    name = str(data.get("name", "")).strip()
-                    members = data.get("members") if isinstance(data.get("members"), list) else []
                     eng = str(data.get("engine", "")).strip()
-                    group = gw_profile.create_urltest_group(name, members, engine=eng)
-                    self._send_json(200, {"ok": True, "group": group})
+                    activate = bool(data.get("activate", True))
+                    expected_rev = str(data.get("revision", "")).strip()
+                    self._send_json(200, gw_smartselect.apply_smart_select(
+                        data, engine=eng, activate=activate, expected_revision=expected_rev))
+                except gw_profile.ProfileRevisionConflict as exc:
+                    self._send_json(409, {"error": str(exc), "revision": exc.revision})
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/smart-select/probe-now":
+                try:
+                    eng = str(data.get("engine", "")).strip()
+                    mode = str(data.get("mode", "auto")).strip()
+                    draft = data.get("draft") if isinstance(data.get("draft"), dict) else None
+                    self._send_json(200, gw_smartselect.trigger_probe_now(engine=eng, mode=mode, draft=draft))
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                 except Exception as exc:

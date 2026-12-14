@@ -17,11 +17,14 @@ import sys
 sys.dont_write_bytecode = True
 
 
+import ast
 import importlib.machinery
 import importlib.util
 import io
 import json
 import os
+import signal
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -66,10 +69,10 @@ import fw_rollback
 import fw_rules
 import fw_nft
 import fw_routing
-import gw_splitrules
 import metrics_logs_mgr
 import backup_crypto
 import remote_backup_mgr
+import gw_smartselect
 
 
 def _load_appliance_web():
@@ -2581,37 +2584,6 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 self.assertTrue(sshdir.is_dir())
                 self.assertEqual(sshdir.stat().st_mode & 0o777, 0o700)
 
-    def test_dns_and_hijack_rules_stay_in_front_of_reject_splits(self):
-        # Audit V-06.2: protocol (str OR list) DNS rules and action:'hijack-dns'
-        # rules must be classified as FRONT rules, never demoted behind reject
-        # split rules.
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "split-rules.json"
-            path.write_text(json.dumps({"schema_version": 1, "rules": [
-                {"id": "c-ad", "name": "ad", "enabled": True, "preset": "", "match": {"domain": ["doubleclick.net"]}, "target": "block"},
-            ]}))
-            profile = sb_profile.default_gateway_profile("sing-box")
-            profile["route"]["rules"].append({"kind": "hijack-dns", "inbound": "dns-in", "enabled": True})
-            profile["route"]["rules"].append({"kind": "route", "protocol": ["dns"], "outbound": "direct", "enabled": True})
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
-                comp = gw_profile.compile_gateway_profile(profile, engine="sing-box")
-            rules = json.loads(comp["content"])["route"]["rules"]
-
-            def idx_of(needle):
-                for i, r in enumerate(rules):
-                    if needle in json.dumps(r):
-                        return i
-                return -1
-
-            i_reject = idx_of("doubleclick.net")
-            i_hijack = idx_of("hijack-dns")
-            i_proto = idx_of('"dns"')
-            self.assertGreater(i_reject, -1)
-            self.assertGreater(i_hijack, -1)
-            self.assertGreater(i_proto, -1)
-            self.assertLess(i_hijack, i_reject, "hijack-dns must precede reject splits")
-            self.assertLess(i_proto, i_reject, "protocol:[dns] must precede reject splits")
-
     def test_china_apt_mirrors_and_remote_backup(self):
         import datetime as _dt
         import http.server
@@ -3105,19 +3077,22 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
             with tempfile.TemporaryDirectory() as td:
                 td_p = Path(td)
                 disk = td_p / "test-unified.img"
-                # 48 MiB raw GPT disk with P1 (1M BIOSBOOT) + P2 (40M FAT32 APPLIANCE)
-                disk.write_bytes(b"\x00" * (48 * 1024 * 1024))
+                # 134 MiB raw GPT disk with P1 (1M BIOSBOOT) + P2 (130M FAT32 APPLIANCE).
+                # NOTE: -s 4 (2 KiB clusters, like the production builder's 4 KiB family) so
+                # the /slots/a directory never needs a second cluster — a split directory
+                # cluster landing after the file data clusters breaks streaming extraction.
+                disk.write_bytes(b"\x00" * (134 * 1024 * 1024))
                 subprocess.run(["sgdisk", "-Z", str(disk)], check=True, capture_output=True)
                 subprocess.run([
                     "sgdisk",
                     "-n", "1:2048:+1M", "-t", "1:ef02", "-c", "1:BIOSBOOT",
-                    "-n", "2:4096:+40M", "-t", "2:ef00", "-c", "2:APPLIANCE",
+                    "-n", "2:4096:+130M", "-t", "2:ef00", "-c", "2:APPLIANCE",
                     str(disk),
                 ], check=True, capture_output=True)
 
                 p2_img = td_p / "p2.fat"
-                p2_img.write_bytes(b"\x00" * (40 * 1024 * 1024))
-                subprocess.run(["mkfs.vfat", "-F", "32", "-s", "1", "-S", "512", "-n", "APPLIANCE", str(p2_img)], check=True, capture_output=True)
+                p2_img.write_bytes(b"\x00" * (130 * 1024 * 1024))
+                subprocess.run(["mkfs.vfat", "-F", "32", "-s", "4", "-S", "512", "-n", "APPLIANCE", str(p2_img)], check=True, capture_output=True)
                 subprocess.run(["mmd", "-i", str(p2_img), "::/slots", "::/slots/a"], check=True, capture_output=True)
 
                 payloads = {
@@ -3134,7 +3109,16 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                     manifest_lines.append(f"{hashlib.sha256(blob).hexdigest()}  {fname}")
                 (td_p / "manifest.sha256").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
 
-                for fname in (*payloads.keys(), "manifest.sha256"):
+                # P1-1: sign the manifest with a throwaway Ed25519 test key and
+                # embed the matching public key as the runtime trust anchor.
+                test_key = td_p / "ota-test-key.pem"
+                test_pub = td_p / "ota-test-pub.pem"
+                subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(test_key)], check=True, capture_output=True)
+                subprocess.run(["openssl", "pkey", "-in", str(test_key), "-pubout", "-out", str(test_pub)], check=True, capture_output=True)
+                subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(test_key), "-rawin", "-in", str(td_p / "manifest.sha256"),
+                                "-out", str(td_p / "manifest.sha256.sig")], check=True, capture_output=True)
+
+                for fname in (*payloads.keys(), "manifest.sha256", "manifest.sha256.sig"):
                     subprocess.run(["mcopy", "-i", str(p2_img), str(td_p / fname), f"::/slots/a/{fname}"], check=True, capture_output=True)
 
                 # Embed P2 FAT32 image at sector 4096 (2 MiB) into GPT disk image & gzip-compress
@@ -3145,7 +3129,9 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
 
                 # Stream-extract into fresh destination dir and verify exact byte parity
                 out_dir = td_p / "extracted_slot_b"
-                res = ota_mgr.extract_slot_a_from_unified_stream(io.BytesIO(gz_bytes), out_dir, total_bytes=len(gz_bytes))
+                with mock.patch.object(ota_mgr, "OTA_BUILTIN_PUBKEY_PATH", test_pub), \
+                     mock.patch.object(ota_mgr, "OTA_PUBKEY_PATH", test_pub):
+                    res = ota_mgr.extract_slot_a_from_unified_stream(io.BytesIO(gz_bytes), out_dir, total_bytes=len(gz_bytes))
                 self.assertTrue(res["ok"])
                 self.assertEqual(res["version"], "v4.7")
                 self.assertEqual(res["kernel"], "6.12.118+deb13-amd64")
@@ -3158,7 +3144,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 (boot_mnt / "slots/a").mkdir(parents=True)
                 (boot_mnt / "slots/b").mkdir(parents=True)
                 (boot_mnt / "boot/grub/grubenv").write_bytes(ota_mgr.render_grubenv({"active_slot": "a", "try_slot": "", "boot_ok": "1"}))
-                for fname in (*payloads.keys(), "manifest.sha256"):
+                for fname in (*payloads.keys(), "manifest.sha256", "manifest.sha256.sig"):
                     shutil.copy2(td_p / fname, boot_mnt / "slots/a" / fname)
 
                 @contextlib.contextmanager
@@ -3173,7 +3159,9 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                      mock.patch.object(ota_mgr, "get_running_slot", return_value="a"), \
                      mock.patch.object(ota_mgr, "mount_boot_partition", side_effect=_fake_boot_mount), \
                      mock.patch.object(ota_mgr.persistence_mgr, "appliance_lock", side_effect=_fake_lock), \
-                     mock.patch.object(ota_mgr, "OTA_STATUS_FILE", td_p / "ota-status.json"):
+                     mock.patch.object(ota_mgr, "OTA_STATUS_FILE", td_p / "ota-status.json"), \
+                     mock.patch.object(ota_mgr, "OTA_BUILTIN_PUBKEY_PATH", test_pub), \
+                     mock.patch.object(ota_mgr, "OTA_PUBKEY_PATH", test_pub):
                     st_res = ota_mgr.install_ota_from_stream(io.BytesIO(gz_bytes), total_bytes=len(gz_bytes), source_label="test.img.gz")
                     self.assertTrue(st_res["ok"])
                     self.assertEqual(st_res["target_slot"], "b")
@@ -3780,6 +3768,22 @@ class TestBatch1SecurityHardening(unittest.TestCase):
         self.assertNotIn('"mirage-singbox"', (SBIN_DIR / "appliance-reconcile-autostart.sh").read_text())
         self.assertIn("command -v sfdisk", (SBIN_DIR / "appliance-grow-persistence.sh").read_text())
 
+    def test_ota_url_host_fail_closed_hardening(self):
+        # P1-1: OTA URLs are https-only by default and private (RFC1918/ULA/CGNAT)
+        # targets are rejected unless the expert escape hatch is enabled.
+        for u in ("http://192.168.1.10/a.img.gz", "https://192.168.1.10/a.img.gz",
+                  "https://10.0.0.1/a.img.gz", "https://172.16.5.5/a.img.gz"):
+            with self.assertRaises(ValueError, msg=u):
+                ota_mgr._check_ota_url_host(u)
+        # The escape hatch relaxes scheme + private-address rules ...
+        ota_mgr._check_ota_url_host("http://192.168.1.10/a.img.gz", allow_insecure=True)
+        # ... but loopback / link-local / IPv4-mapped loopback stay HARD-blocked.
+        for u in ("http://127.0.0.1/a.img.gz", "http://[::ffff:127.0.0.1]/a.img.gz",
+                  "https://169.254.169.254/latest", "http://[::1]/a.img.gz",
+                  "https://0.0.0.0/a.img.gz"):
+            with self.assertRaises(ValueError, msg=u):
+                ota_mgr._check_ota_url_host(u, allow_insecure=True)
+
 
 class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
     WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
@@ -3879,14 +3883,115 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
                             "-out", str(sig)], check=True, capture_output=True)
             r = ota_mgr.verify_manifest_signature(man, sig, pub)
             self.assertTrue(r["enforced"] and r["verified"])
+            self.assertEqual(r["reason"], "ok")
+            self.assertTrue(r.get("key_fingerprint"))
+            # Tampered manifest -> verification fails (even with the unsigned escape hatch)
             man.write_text("b" * 64 + "  file\n")
             with self.assertRaises(ValueError):
                 ota_mgr.verify_manifest_signature(man, sig, pub)
             with self.assertRaises(ValueError):
+                ota_mgr.verify_manifest_signature(man, sig, pub, allow_unsigned=True)
+            # Missing signature file: fail-closed by default, explicit override only
+            with self.assertRaises(ValueError):
                 ota_mgr.verify_manifest_signature(man, td / "missing.sig", pub)
-            r = ota_mgr.verify_manifest_signature(man, td / "missing.sig", td / "nopub.pem")
+            r = ota_mgr.verify_manifest_signature(man, td / "missing.sig", pub, allow_unsigned=True)
             self.assertFalse(r["enforced"])
-            self.assertEqual(r["reason"], "no_pubkey")
+            self.assertEqual(r["reason"], "unsigned_override_missing_sig")
+
+    def test_ota_signature_fail_closed_without_pubkey(self):
+        # P1-1: with no trusted public key installed the default is fail-closed;
+        # only the explicit allow_unsigned escape hatch downgrades to "not enforced".
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            man, sig = td / "manifest.sha256", td / "manifest.sha256.sig"
+            man.write_text("a" * 64 + "  file\n")
+            sig.write_bytes(b"\x00" * 64)
+            missing = td / "no-such-pubkey.pem"
+            with mock.patch.object(ota_mgr, "OTA_BUILTIN_PUBKEY_PATH", missing), \
+                 mock.patch.object(ota_mgr, "OTA_PUBKEY_PATH", missing):
+                with self.assertRaises(ValueError):
+                    ota_mgr.verify_manifest_signature(man, sig)
+                r = ota_mgr.verify_manifest_signature(man, sig, allow_unsigned=True)
+                self.assertFalse(r["enforced"])
+                self.assertFalse(r["verified"])
+                self.assertEqual(r["reason"], "unsigned_override_no_pubkey")
+
+    def test_ota_pubkey_rotation_multi_pem(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            keys, pubs = [], []
+            for name in ("k1", "k2"):
+                kp, pp = td / f"{name}.pem", td / f"{name}.pub"
+                subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(kp)], check=True, capture_output=True)
+                subprocess.run(["openssl", "pkey", "-in", str(kp), "-pubout", "-out", str(pp)], check=True, capture_output=True)
+                keys.append(kp)
+                pubs.append(pp.read_text(encoding="utf-8"))
+            combined = td / "combined.pem"
+            combined.write_text(pubs[0] + "\n" + pubs[1], encoding="utf-8")
+            loaded = ota_mgr.load_ota_pubkeys(combined)
+            self.assertEqual(len(loaded), 2)
+            self.assertEqual(len({k["fingerprint"] for k in loaded}), 2)
+            # Duplicate PEM blocks in one file are de-duplicated by fingerprint
+            dup = td / "dup.pem"
+            dup.write_text(pubs[0] + "\n" + pubs[0], encoding="utf-8")
+            self.assertEqual(len(ota_mgr.load_ota_pubkeys(dup)), 1)
+            # A manifest signed with EITHER key verifies against the rotated pair
+            man = td / "manifest.sha256"
+            sig = td / "manifest.sha256.sig"
+            man.write_text("c" * 64 + "  file\n")
+            for kp in keys:
+                subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(kp), "-rawin", "-in", str(man),
+                                "-out", str(sig)], check=True, capture_output=True)
+                r = ota_mgr.verify_manifest_signature(man, sig, combined)
+                self.assertTrue(r["enforced"] and r["verified"])
+                self.assertEqual(r["reason"], "ok")
+            # Explicit missing pubkey path -> empty list (caller decides policy)
+            self.assertEqual(ota_mgr.load_ota_pubkeys(td / "none.pem"), [])
+
+    def test_ota_signing_toolchain_and_ui_wiring(self):
+        import subprocess
+        keygen = REPO_ROOT / "tools/ota-keygen.sh"
+        builder = REPO_ROOT / "tools/build-disk-image.sh"
+        self.assertTrue(os.access(keygen, os.X_OK), "tools/ota-keygen.sh must be executable")
+        for p in (keygen, builder):
+            r = subprocess.run(["bash", "-n", str(p)], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        ksrc = keygen.read_text()
+        self.assertIn("genpkey", ksrc)
+        self.assertIn("ED25519", ksrc)
+        self.assertIn("pkey", ksrc)
+        self.assertIn("--force", ksrc)
+        self.assertIn("--append", ksrc)
+        self.assertIn("Refusing to write the signing PRIVATE key inside the repository", ksrc)
+        bsrc = builder.read_text()
+        self.assertIn("ALLOW_UNSIGNED_BUILD", bsrc)
+        self.assertIn("OTA_SIGNING_KEY", bsrc)
+        self.assertIn('"signed"', bsrc)
+        self.assertIn("manifest.sha256.sig", bsrc)
+        self.assertIn("ota-pubkey.pem", bsrc)
+        # Runtime fail-closed wiring
+        osrc = (LIB_DIR / "ota_mgr.py").read_text()
+        self.assertIn("OTA_BUILTIN_PUBKEY_PATH", osrc)
+        self.assertIn("fail-closed", osrc)
+        self.assertIn("allow_unsigned", osrc)
+        self.assertIn("load_ota_pubkeys", osrc)
+        # HTTP route wiring (upload / install-url / switch)
+        wsrc = (SBIN_DIR / "appliance-web").read_text()
+        self.assertIn("allow_unsigned", wsrc)
+        self.assertIn("allow_insecure_url", wsrc)
+        self.assertIn("(not was_preinit)", wsrc)
+        # Web UI expert escape hatches + i18n parity
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
+        for token in ('id="otaAllowUnsigned"', 'id="otaAllowInsecureUrl"'):
+            self.assertIn(token, html)
+        for token in ("otaAllowUnsigned", "otaAllowInsecureUrl", "allow_insecure_url", "allow_unsigned",
+                      "pubkey_installed", "pubkey_fingerprints", "&allow_unsigned=1"):
+            self.assertIn(token, js)
+        for k in ("ota_allow_unsigned", "ota_allow_insecure_url", "ota_sig_enforced", "ota_sig_unsigned"):
+            self.assertEqual(i18n.count(k + ":"), 2, f"i18n key {k} must exist in en+zh")
 
     # ---- persistence ----
     def test_preload_status_reads_warnings(self):
@@ -4286,76 +4391,10 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
         self.assertEqual([p for p in root.rglob("*") if p.name == "__pycache__" or p.suffix == ".pyc"], [])
 
 
-class TestSplitRules(unittest.TestCase):
-    """Split-tunneling rules (分流规则): validation, presets, compile merge, API wiring."""
+class TestGatewayProfileAndUi(unittest.TestCase):
+    """Gateway profile resolution, node table, font assets, and legacy split-rule removal."""
 
     WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
-
-    def test_split_rule_validation(self):
-        norm = gw_splitrules.validate_rule(
-            {"id": "c-1", "name": "test", "match": {"domain_suffix": ["Example.COM", ".foo.org"]}, "target": "direct"},
-            set(),
-        )
-        self.assertEqual(norm["match"]["domain_suffix"], ["example.com", "foo.org"])
-        with self.assertRaises(ValueError):
-            gw_splitrules.validate_rule({"id": "c-2", "name": "x", "match": {"domain": ["not a domain!"]}, "target": "direct"}, set())
-        with self.assertRaises(ValueError):
-            gw_splitrules.validate_rule({"id": "c-3", "name": "x", "match": {"domain": ["a.com"]}, "target": "ghost-node"}, {"node-a"})
-        norm = gw_splitrules.validate_rule({"id": "c-4", "name": "x", "match": {"domain_keyword": ["ad"]}, "target": "node-a"}, {"node-a"})
-        self.assertEqual(norm["target"], "node-a")
-        with self.assertRaises(ValueError):
-            gw_splitrules.validate_rule({"id": "c-5", "name": "x", "match": {}, "target": "direct"}, set())
-        norm = gw_splitrules.validate_rule({"id": "c-6", "name": "x", "match": {"ip_cidr": ["10.0.0.0/8", "10.0.0.0/9"]}, "target": "direct"}, set())
-        self.assertEqual(norm["match"]["ip_cidr"], ["10.0.0.0/8", "10.0.0.0/9"])
-        with self.assertRaises(ValueError):
-            gw_splitrules.validate_rule({"id": "c-7", "name": "x", "match": {"ip_cidr": ["999.0.0.0/8"]}, "target": "direct"}, set())
-
-    def test_split_preset_roundtrip_and_expand(self):
-        with tempfile.TemporaryDirectory() as td:
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", Path(td) / "split-rules.json"):
-                # Audit R-04: _node_tags now requires an engine-supported node
-                # type, so the fixture must carry one (shadowsocks works for both).
-                profile = {"engine": "sing-box", "nodes": [{"tag": "node-a", "name": "A", "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"}]}
-                cfg = gw_splitrules.set_preset("adblock", "block", True, profile)
-                self.assertEqual(len(cfg["rules"]), 1)
-                self.assertEqual(cfg["rules"][0]["target"], "block")
-                entries = gw_splitrules.expand_split_rules(profile)
-                self.assertEqual(len(entries), 1)
-                self.assertEqual(entries[0]["kind"], "reject")
-                self.assertIn("doubleclick.net", entries[0]["domain_suffix"])
-                cfg = gw_splitrules.set_preset("adblock", "block", False, profile)
-                self.assertEqual(gw_splitrules.expand_split_rules(profile), [])
-                with self.assertRaises(ValueError):
-                    gw_splitrules.set_preset("ai", "", True, profile)
-                gw_splitrules.set_preset("ai", "node-a", True, profile)
-                entries = gw_splitrules.expand_split_rules(profile)
-                self.assertEqual(entries[0]["outbound"], "node-a")
-                gw_splitrules.upsert_split_rule({"id": "c-x", "name": "custom", "match": {"domain": ["a.com"]}, "target": "direct"}, profile)
-                cfg = gw_splitrules.delete_split_rule("c-x", profile)
-                ids = [r["id"] for r in cfg["rules"]]
-                self.assertIn("preset-ai", ids)
-                adblock = next(r for r in cfg["rules"] if r["id"] == "preset-adblock")
-                self.assertFalse(adblock["enabled"])
-                self.assertEqual(len(gw_splitrules.expand_split_rules(profile)), 1)
-                Path(td, "split-rules.json").write_text("{not json")
-                self.assertEqual(gw_splitrules.expand_split_rules(profile), [])
-
-    def test_compile_gateway_profile_merges_split_rules(self):
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "split-rules.json"
-            path.write_text(json.dumps({"schema_version": 1, "rules": [
-                {"id": "c-1", "name": "ai", "enabled": True, "preset": "", "match": {"domain_suffix": ["chatgpt.com"]}, "target": "direct"},
-                {"id": "c-2", "name": "ads", "enabled": True, "preset": "", "match": {"domain": ["doubleclick.net"]}, "target": "block"},
-            ]}))
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
-                profile = sb_profile.default_gateway_profile("sing-box")
-                profile["route"]["rules"].append({"kind": "route", "geosite": ["cn"], "geoip": ["cn"], "outbound": "direct", "enabled": True})
-                comp = gw_profile.compile_gateway_profile(profile, engine="sing-box")
-                content = comp["content"]
-                self.assertIn("chatgpt.com", content)
-                self.assertIn("doubleclick.net", content)
-                self.assertNotIn("_split", content)
-                self.assertTrue(any("geosite/geoip" in w for w in comp["warnings"]))
 
     def test_singbox_geosite_only_rule_not_catchall(self):
         profile = sb_profile.default_gateway_profile("sing-box")
@@ -4366,16 +4405,6 @@ class TestSplitRules(unittest.TestCase):
         catchalls = [r for r in rules if set(r.keys()) == {"outbound"}]
         self.assertEqual(catchalls, [])
         self.assertTrue(any("geosite/geoip" in w for w in warnings))
-
-    def test_split_api_wiring_and_manifest(self):
-        src = (SBIN_DIR / "appliance-web").read_text()
-        self.assertIn("/api/proxy/split-rules", src)
-        self.assertIn("gw_splitrules.get_split_overview", src)
-        self.assertIn("gw_splitrules.apply_split_action", src)
-        idx = src.find('if path == "/api/proxy/split-rules":')
-        self.assertIn("_require_auth", src[idx:idx + 400])
-        manifest = (REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest").read_text()
-        self.assertIn("etc/appliance/proxy/split-rules.json", manifest)
 
     def test_resolve_active_engine_priority(self):
         # Audit F-05: explicit request -> running engine -> autostart -> profile default.
@@ -4392,53 +4421,11 @@ class TestSplitRules(unittest.TestCase):
              mock.patch.object(persistence_mgr, "load_autostart", return_value={}):
             self.assertIn(gw_profile.resolve_active_engine(""), sb_profile.SUPPORTED_ENGINES)
 
-    def test_split_rules_inserted_before_tail_rules(self):
-        # Audit F-07: reject-type splits first, then route splits, then any
-        # pre-existing domain/catch-all tail rules (never after geosite:cn).
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "split-rules.json"
-            path.write_text(json.dumps({"schema_version": 1, "rules": [
-                {"id": "c-route", "name": "ai", "enabled": True, "preset": "", "match": {"domain_suffix": ["ai-target.com"]}, "target": "direct"},
-                {"id": "c-block", "name": "ads", "enabled": True, "preset": "", "match": {"domain": ["ads-target.net"]}, "target": "block"},
-            ]}))
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
-                profile = sb_profile.default_gateway_profile("sing-box")
-                # Audit R-08: manual SPECIFIC rules keep priority over route
-                # splits, while geosite/rule_set catch-alls stay last.
-                profile["route"]["rules"].append({"kind": "route", "domain_suffix": ["manual-specific.com"], "outbound": "direct", "enabled": True})
-                profile["route"]["rules"].append({"kind": "route", "geosite": ["cn"], "geoip": ["cn"], "outbound": "direct", "enabled": True})
-                comp = gw_profile.compile_gateway_profile(profile, engine="sing-box")
-                rules = json.loads(comp["content"])["route"]["rules"]
-
-                def idx_of(needle):
-                    for i, r in enumerate(rules):
-                        if needle in json.dumps(r):
-                            return i
-                    return -1
-
-                i_block = idx_of("ads-target.net")
-                i_spec = idx_of("manual-specific.com")
-                i_route = idx_of("ai-target.com")
-                # (geosite:cn is SKIPPED for sing-box — assert it is gone and the
-                # splits still land in the catch-all slot; see checks below.)
-                self.assertGreater(i_block, -1)
-                self.assertGreater(i_spec, -1)
-                self.assertGreater(i_route, -1)
-                self.assertLess(i_block, i_route, "reject-type splits must precede route-type splits")
-                self.assertLess(i_spec, i_route, "manual specific rules beat route splits")
-                # geosite-only rule must not produce a matcher-less catch-all:
-                catchalls = [r for r in rules if set(r.keys()) == {"outbound"}]
-                self.assertEqual(catchalls, [])
-                # with the geosite catch-all skipped, the last emitted rule must
-                # be the final route split (proving splits sit in the catch-all slot)
-                last = json.dumps(rules[-1])
-                self.assertIn("ai-target.com", last)
-
     def test_empty_group_warning_wired(self):
         """honk's empty-subgroup diagnostic: a zero-member urltest group must
         be explicitly warned in both the group card and the editor preview
         (matching our compile-time zero-member skip)."""
-        js = (TestSplitRules.WEB_SHARE / "app.js").read_text()
+        js = (self.WEB_SHARE / "app.js").read_text()
         self.assertIn("renderGwUrltestGroups", js)
         self.assertIn("updateGwGroupPreview", js)
         # group card warning (cnt === 0 branch) + editor preview warning
@@ -4471,62 +4458,22 @@ class TestSplitRules(unittest.TestCase):
         self.assertIn('$("gwNodeProtoFilter").addEventListener("change", renderGwNodesTable)', js)
         self.assertIn('$("mrNodeProtoFilter").addEventListener("change", renderGwNodesTable)', js)
 
-    def test_create_urltest_group_quick_widget(self):
-        """Quick-group widget backend: checked nodes -> manual-membership
-        urltest group persisted to the active profile; the group becomes a
-        first-class split-rule target. Members are filtered to enabled,
-        engine-routable nodes (shadowtls/disabled/ghost dropped)."""
-        with tempfile.TemporaryDirectory() as td:
-            prof_p = Path(td) / "profile.json"
-            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p):
-                seed = sb_profile.default_gateway_profile("sing-box")
-                seed["nodes"] = [
-                    {"tag": "n-hk", "name": "HK", "enabled": True, "type": "shadowsocks",
-                     "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"},
-                    {"tag": "n-jp", "name": "JP", "enabled": True, "type": "shadowsocks",
-                     "server": "10.0.0.2", "server_port": 8388, "method": "aes-256-gcm", "password": "x"},
-                    {"tag": "n-st", "name": "ST", "enabled": True, "type": "shadowtls",
-                     "server": "10.0.0.3", "server_port": 443},
-                    {"tag": "n-off", "name": "OFF", "enabled": False, "type": "shadowsocks",
-                     "server": "10.0.0.4", "server_port": 8388, "method": "aes-256-gcm", "password": "x"},
-                ]
-                gw_profile.save_gateway_profile(seed, "sing-box")
-                g = gw_profile.create_urltest_group(
-                    "auto test", ["n-hk", "n-jp", "n-st", "n-off", "ghost"], engine="sing-box")
-                self.assertEqual(g["match_mode"], "manual")
-                self.assertEqual(g["manual_nodes"], ["n-hk", "n-jp"])  # filtered
-                self.assertTrue(g["tag"].startswith("auto-test"))
-                g2 = gw_profile.create_urltest_group("", ["n-hk"], engine="sing-box")
-                self.assertNotEqual(g2["tag"], g["tag"])  # tag dedupe
-                prof = json.loads(prof_p.read_text())
-                tags = [x["tag"] for x in prof["urltest_groups"]]
-                self.assertIn(g["tag"], tags)
-                self.assertIn(g2["tag"], tags)
-                # the fresh group is a first-class split/routing target
-                eff = gw_splitrules._effective_targets(prof)
-                self.assertIn(g["tag"], eff["valid"])
-                with self.assertRaises(ValueError):
-                    gw_profile.create_urltest_group("x", [], engine="sing-box")
-                with self.assertRaises(ValueError):
-                    gw_profile.create_urltest_group("x", ["ghost"], engine="sing-box")
-
-    def test_split_modal_and_font_wiring(self):
-        """Split rules live inside the routing module (modal, no subtab) and
-        the UI bundles the OFL Inter font (open-source, commercial-safe)."""
+    def test_bundled_inter_font_and_legacy_split_removed(self):
+        """The UI bundles the OFL Inter font and the deprecated Split Rules
+        (Advanced) module, routes, DOM, and manifest entry are completely removed."""
         html = (self.WEB_SHARE / "index.html").read_text()
         js = (self.WEB_SHARE / "app.js").read_text()
         css = (self.WEB_SHARE / "app.css").read_text()
         sbin = (SBIN_DIR / "appliance-web").read_text()
-        # modal replaced the standalone subtab
-        self.assertIn('id="modalGwSplit"', html)
-        self.assertNotIn('data-sub="gw-split"', html)
-        self.assertNotIn('"gw-split"', js.split("const SUBTAB_MAP")[1].split("};")[0])
-        self.assertIn('id="btnGwSplitOpen"', html)  # routing-module header entry
-        self.assertIn('id="splitQuickGroupPanel"', html)  # quick-group widget
-        self.assertIn("openSplitModal", js)
-        self.assertIn("createSplitQuickGroup", js)
-        self.assertIn('"/api/proxy/urltest-groups"', js)
-        self.assertIn('"/api/proxy/urltest-groups"', sbin)  # backend route
+        manifest = (REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest").read_text()
+        self.assertFalse((LIB_DIR / "gw_splitrules.py").exists())
+        for tok in ('id="modalGwSplit"', 'id="btnGwSplitOpen"', 'id="gwSplitComplement"', 'data-sub="gw-split"'):
+            self.assertNotIn(tok, html)
+        for tok in ("modalGwSplit", "openSplitModal", "/api/proxy/split-rules", "/api/proxy/urltest-groups"):
+            self.assertNotIn(tok, js)
+        for tok in ("gw_splitrules", "/api/proxy/split-rules", "/api/proxy/urltest-groups"):
+            self.assertNotIn(tok, sbin)
+        self.assertNotIn("etc/appliance/proxy/split-rules.json", manifest)
         # bundled open fonts (Inter, OFL) + woff2 MIME + CJK system fallback
         self.assertIn('fonts/inter-latin-400.woff2', css)
         self.assertIn('"Inter"', css)
@@ -4534,262 +4481,6 @@ class TestSplitRules(unittest.TestCase):
         self.assertIn('".woff2": "font/woff2"', sbin)
         for f in ("inter-latin-400.woff2", "inter-latin-600.woff2", "LICENSE-OFL.txt"):
             self.assertTrue((self.WEB_SHARE / "fonts" / f).is_file(), f"missing bundled font asset {f}")
-
-    def test_split_target_urltest_group_first_class(self):
-        """Split-rule targets may be urltest groups (测速组): the group tag must
-        validate, expand into a route rule riding the group outbound, and the
-        overview must expose groups for the UI dropdown."""
-        profile = sb_profile.default_gateway_profile("sing-box")
-        profile["nodes"] = [
-            {"tag": "node-a", "name": "A", "enabled": True, "type": "shadowsocks",
-             "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm",
-             "password": "x", "in_urltest": True},
-        ]
-        profile["groups"]["selector_tag"] = "sel-main"
-        profile["urltest_groups"] = [{"tag": "auto-best", "name": "Auto", "match_mode": "all"}]
-        eff = gw_splitrules._effective_targets(profile)
-        self.assertIn("auto-best", eff["valid"])
-        self.assertIn("sel-main", eff["valid"])
-        # A rule may target the speed-test group itself (not just a node).
-        norm = gw_splitrules.validate_rule(
-            {"id": "grp-1", "name": "grp", "match": {"domain_suffix": ["example.com"]},
-             "target": "auto-best"},
-            eff["valid"] | set(gw_splitrules.SPECIAL_TARGETS))
-        self.assertEqual(norm["target"], "auto-best")
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "split-rules.json"
-            cfg = {"schema_version": 1, "rules": [
-                {"id": "grp-1", "name": "grp", "enabled": True, "preset": "",
-                 "match": {"domain_suffix": ["example.com"]}, "target": "auto-best"},
-            ]}
-            path.write_text(json.dumps(cfg))
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
-                entries = gw_splitrules.expand_split_rules(profile)
-        route = next((e for e in entries if e.get("outbound") == "auto-best"), None)
-        self.assertIsNotNone(route, "group-target rule must expand to the group outbound")
-        # Overview exposes the group for the target dropdown (optgroup source).
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "split-rules.json"
-            path.write_text(json.dumps(cfg))
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path), \
-                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=profile), \
-                 mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"):
-                ov = gw_splitrules.get_split_overview("")
-        self.assertIn("auto-best", {g["tag"] for g in ov["groups"]})
-        self.assertEqual(ov["rules"][0]["target"], "auto-best")
-
-    def test_split_overview_groups_and_orphan_rules(self):
-        # Audit F-09/R-04: only engine-supported, enabled, non-shadowtls nodes are
-        # routable; orphaned targets stay visible with target_missing.
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "split-rules.json"
-            path.write_text(json.dumps({"schema_version": 1, "rules": [
-                {"id": "c-orphan", "name": "orphan", "enabled": True, "preset": "", "match": {"domain": ["a.com"]}, "target": "ghost-node"},
-            ]}))
-            profile = sb_profile.default_gateway_profile("sing-box")
-            profile["nodes"] = [
-                {"tag": "node-a", "name": "A", "enabled": True, "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x", "in_urltest": True},
-                {"tag": "node-st", "name": "ST", "enabled": True, "type": "shadowtls", "server": "10.0.0.2", "server_port": 443},
-                {"tag": "node-off", "name": "OFF", "enabled": False, "type": "shadowsocks", "server": "10.0.0.3", "server_port": 8388, "method": "aes-256-gcm", "password": "x"},
-            ]
-            profile["groups"]["selector_tag"] = "sel-main"
-            profile["urltest_groups"] = [{"tag": "auto-best", "name": "Auto", "match_mode": "all"}]
-            valid = gw_splitrules._node_tags(profile)
-            self.assertIn("sel-main", valid)
-            self.assertIn("auto-best", valid)  # matches node-a (in_urltest)
-            self.assertIn("node-a", valid)
-            self.assertNotIn("node-st", valid)   # shadowtls underlay
-            self.assertNotIn("node-off", valid)  # disabled
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path), \
-                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=profile), \
-                 mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"):
-                ov = gw_splitrules.get_split_overview("")
-            self.assertEqual({g["tag"] for g in ov["groups"]}, {"sel-main", "auto-best"})
-            node_map = {n["tag"]: n for n in ov["nodes"]}
-            self.assertTrue(node_map["node-a"]["routable"])
-            self.assertFalse(node_map["node-st"]["routable"])
-            self.assertNotIn("node-off", node_map)  # disabled nodes hidden entirely
-            orphan = next(r for r in ov["rules"] if r["id"] == "c-orphan")
-            self.assertTrue(orphan.get("target_missing"))
-            self.assertEqual(orphan["target"], "ghost-node")
-
-    def test_effective_targets_engine_protocol_filtering(self):
-        # Audit R-04: targets must mirror what sb_compile actually emits.
-        prof = sb_profile.default_gateway_profile("mirage-rs")
-        prof["nodes"] = [
-            {"tag": "vless-1", "name": "V1", "type": "vless", "server": "1.2.3.4", "server_port": 443, "enabled": True},
-            {"tag": "m1", "name": "M1", "type": "mirage", "server": "1.2.3.4", "server_port": 443, "enabled": True, "in_urltest": True},
-        ]
-        eff = gw_splitrules._effective_targets(prof)
-        self.assertIn("m1", eff["valid"])
-        self.assertNotIn("vless-1", eff["valid"], "mirage-rs must not offer sing-box-only protocols")
-        self.assertIn("proxy", eff["valid"])  # selector exists when compat node exists
-        # mirage-rs with ZERO compatible nodes: no selector/urltest emitted at all
-        prof0 = sb_profile.default_gateway_profile("mirage-rs")
-        prof0["nodes"] = [{"tag": "v1", "type": "vless", "server": "x", "server_port": 1, "enabled": True}]
-        eff0 = gw_splitrules._effective_targets(prof0)
-        self.assertNotIn("proxy", eff0["valid"])
-        self.assertNotIn("auto", eff0["valid"])
-        self.assertEqual(eff0["valid"], set())
-
-    def test_mirage_split_rule_ordering_before_geosite(self):
-        # Audit F-07/R-08: on mirage-rs, ad-block splits precede manual specific
-        # rules, which precede route splits, which precede geosite:cn catch-all.
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "split-rules.json"
-            path.write_text(json.dumps({"schema_version": 1, "rules": [
-                {"id": "c-ad", "name": "ad", "enabled": True, "preset": "adblock", "match": {"domain_suffix": ["doubleclick.net"]}, "target": "block"},
-                {"id": "c-ai", "name": "ai", "enabled": True, "preset": "", "match": {"domain_suffix": ["deepseek.com"]}, "target": "m1"},
-            ]}))
-            profile = sb_profile.default_gateway_profile("mirage-rs")
-            profile["nodes"].append({"tag": "m1", "name": "M1", "type": "mirage", "server": "1.2.3.4", "server_port": 443, "enabled": True, "in_urltest": True})
-            profile["route"]["rules"].append({"kind": "route", "domain_suffix": ["manual-specific.com"], "outbound": "direct", "enabled": True})
-            profile["route"]["rules"].append({"kind": "route", "geosite": ["cn"], "geoip": ["cn"], "outbound": "direct", "enabled": True})
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
-                comp = gw_profile.compile_gateway_profile(profile, engine="mirage-rs")
-            rules = json.loads(comp["content"])["routing"]["rules"]
-
-            def idx_of(needle):
-                for i, r in enumerate(rules):
-                    if needle in json.dumps(r):
-                        return i
-                return -1
-
-            i_ad, i_spec, i_ai, i_cn = idx_of("doubleclick.net"), idx_of("manual-specific.com"), idx_of("deepseek.com"), idx_of('"cn"')
-            self.assertGreater(i_ad, -1)
-            self.assertGreater(i_spec, -1)
-            self.assertGreater(i_ai, -1)
-            self.assertGreater(i_cn, -1)
-            self.assertLess(i_ad, i_spec, "reject splits first")
-            self.assertLess(i_spec, i_ai, "manual specific rules beat route splits")
-            self.assertLess(i_ai, i_cn, "splits precede geosite catch-all")
-
-    def test_apply_split_action_compiles_even_when_engine_down(self):
-        # Audit R-01/V-03: engine down -> persist rules AND refresh the compiled
-        # config.json once (profile.json untouched, no service restart); engine
-        # running -> config.json refresh + switch_proxy_engine hot-activate.
-        # Audit V-03: profile.json is NEVER rewritten on either path.
-        # Audit V-01: a PASSING check_proxy_config must not emit a warning.
-        import gw_proxy as gw_proxy_mod
-        import gw_binaries as gw_binaries_mod
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "split-rules.json"
-            profile = sb_profile.default_gateway_profile("sing-box")
-            profile["nodes"].append({"tag": "ss1", "name": "S1", "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"})
-            saved, switched, prof_saved = [], [], []
-            def fake_save(engine, content):
-                saved.append((engine, content))
-                return {"ok": True}
-            def fake_switch(eng):
-                switched.append(eng)
-                return {"ok": True, "message": f"activated {eng}"}
-            def fake_prof_save(prof, engine=""):
-                prof_saved.append(engine)
-                return prof
-            payload = {"action": "upsert", "rule": {"id": "c-1", "name": "x", "match": {"domain": ["a.com"]}, "target": "direct"}}
-            common = [
-                mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path),
-                mock.patch.object(gw_profile, "load_gateway_profile", return_value=profile),
-                mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"),
-                mock.patch.object(gw_profile, "save_gateway_profile", side_effect=fake_prof_save),
-                mock.patch.object(gw_proxy_mod, "save_proxy_config", side_effect=fake_save),
-                mock.patch.object(gw_proxy_mod, "check_proxy_config", return_value={"ok": True, "message": "sing-box configuration is valid."}),
-                mock.patch.object(gw_proxy_mod, "switch_proxy_engine", side_effect=fake_switch),
-                mock.patch.object(gw_binaries_mod, "get_binary_info", return_value={"installed": True}),
-            ]
-            for m in common:
-                m.start()
-            try:
-                with mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"running": False, "active_engine": ""}):
-                    res = gw_splitrules.apply_split_action(payload, activate=True)
-                self.assertFalse(res["applied"])
-                self.assertFalse(res["engine_running"])
-                self.assertEqual(switched, [], "no engine switch while engine is down")
-                self.assertEqual(prof_saved, [], "profile.json MUST NOT be rewritten (V-03)")
-                self.assertEqual(len(saved), 1, "config.json MUST be recompiled+written even when engine is down")
-                self.assertEqual(saved[0][0], "sing-box")
-                self.assertIn("a.com", saved[0][1])
-                self.assertEqual([w for w in res["warnings"] if "check" in w], [],
-                                 "passing config check must not warn (V-01)")
-                self.assertTrue(path.is_file())
-                with mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"running": True, "active_engine": "sing-box"}):
-                    res = gw_splitrules.apply_split_action(payload, activate=True)
-                self.assertTrue(res["applied"])
-                self.assertEqual(switched, ["sing-box"])
-                self.assertEqual(prof_saved, [], "live path must also never rewrite profile.json (V-03)")
-                self.assertEqual(len(saved), 2, "each action refreshes config.json exactly once")
-            finally:
-                for m in reversed(common):
-                    m.stop()
-
-    def test_split_apply_reports_config_check_failure(self):
-        # Audit V-10.2: a FAILING check_proxy_config surfaces as its own
-        # "config check failed" warning — never mislabelled as recompile failure.
-        import gw_proxy as gw_proxy_mod
-        import gw_binaries as gw_binaries_mod
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "split-rules.json"
-            profile = sb_profile.default_gateway_profile("sing-box")
-            profile["nodes"].append({"tag": "ss1", "name": "S1", "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"})
-            switched = []
-            payload = {"action": "upsert", "rule": {"id": "c-1", "name": "x", "match": {"domain": ["a.com"]}, "target": "direct"}}
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path), \
-                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=profile), \
-                 mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"), \
-                 mock.patch.object(gw_proxy_mod, "save_proxy_config", return_value={"ok": True}), \
-                 mock.patch.object(gw_proxy_mod, "check_proxy_config", side_effect=ValueError("bad rule at line 3")), \
-                 mock.patch.object(gw_proxy_mod, "switch_proxy_engine", side_effect=lambda e: switched.append(e) or {}), \
-                 mock.patch.object(gw_binaries_mod, "get_binary_info", return_value={"installed": True}), \
-                 mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"running": True, "active_engine": "sing-box"}):
-                res = gw_splitrules.apply_split_action(payload, activate=True)
-            self.assertFalse(res["applied"])
-            self.assertEqual(switched, [], "must not hot-activate a failing config")
-            self.assertTrue(any("config check failed" in w for w in res["warnings"]), res["warnings"])
-            self.assertFalse(any("recompile failed" in w for w in res["warnings"]), res["warnings"])
-
-    def test_upsert_preserves_rule_order_and_disable_orphan(self):
-        # Audit V-04: disabling an existing orphan rule must succeed without a
-        # valid target; re-enabling it still fails. Audit V-06.1: editing a
-        # rule replaces it IN PLACE (order == match precedence).
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "split-rules.json"
-            profile = sb_profile.default_gateway_profile("sing-box")
-            profile["nodes"].append({"tag": "ss1", "name": "S1", "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"})
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path):
-                gw_splitrules.upsert_split_rule({"id": "c-1", "name": "first", "match": {"domain": ["a.com"]}, "target": "direct"}, profile)
-                gw_splitrules.upsert_split_rule({"id": "c-2", "name": "second", "match": {"domain": ["b.com"]}, "target": "direct"}, profile)
-                gw_splitrules.upsert_split_rule({"id": "c-1", "name": "first-edited", "match": {"domain": ["a.com"]}, "target": "direct"}, profile)
-                cfg = gw_splitrules.load_split_rules()
-                self.assertEqual([r["id"] for r in cfg["rules"]], ["c-1", "c-2"], "editing must not reorder rules (V-06.1)")
-                self.assertEqual(cfg["rules"][0]["name"], "first-edited")
-                # now orphan c-2 by writing a ghost target directly
-                cfg["rules"][1]["target"] = "ghost-node"
-                gw_splitrules._atomic_save(cfg)
-                cfg2 = gw_splitrules.upsert_split_rule({"id": "c-2", "name": "second", "enabled": False, "match": {"domain": ["b.com"]}, "target": "ghost-node"}, profile)
-                self.assertFalse(cfg2["rules"][1]["enabled"], "disabling orphan must succeed (V-04)")
-                self.assertEqual(cfg2["rules"][1]["target"], "ghost-node", "target preserved while disabled")
-                with self.assertRaises(ValueError):
-                    gw_splitrules.upsert_split_rule({"id": "c-2", "name": "second", "enabled": True, "match": {"domain": ["b.com"]}, "target": "ghost-node"}, profile)
-
-    def test_split_overview_invalid_vs_target_missing(self):
-        # Audit V-10.1: unknown TARGET -> target_missing; valid target but corrupt
-        # match fields -> invalid flag (no false target_missing).
-        with tempfile.TemporaryDirectory() as td:
-            path = Path(td) / "split-rules.json"
-            path.write_text(json.dumps({"schema_version": 1, "rules": [
-                {"id": "c-orphan", "name": "orphan", "enabled": True, "preset": "", "match": {"domain": ["a.com"]}, "target": "ghost-node"},
-                {"id": "c-bad", "name": "bad", "enabled": True, "preset": "", "match": {"domain": ["not a domain!!"]}, "target": "direct"},
-            ]}))
-            profile = sb_profile.default_gateway_profile("sing-box")
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", path), \
-                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=profile), \
-                 mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"):
-                ov = gw_splitrules.get_split_overview("")
-            by_id = {r["id"]: r for r in ov["rules"]}
-            self.assertTrue(by_id["c-orphan"].get("target_missing"))
-            self.assertNotIn("invalid", by_id["c-orphan"])
-            self.assertTrue(by_id["c-bad"].get("invalid"))
-            self.assertNotIn("target_missing", by_id["c-bad"])
 
 
 class TestStaticIntegrity(unittest.TestCase):
@@ -5048,6 +4739,91 @@ class TestExternalAuditFixes(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         self.assertEqual(p.stdout, data)
 
+    def test_stream_restore_encrypted_wrong_passphrase_and_roundtrip(self):
+        # P3-1: bundles above STREAM_RESTORE_THRESHOLD stream through openssl;
+        # a wrong passphrase or corrupted ciphertext must be reported as a
+        # decryption failure BEFORE anything is committed (never the misleading
+        # "not a gzip file"), and the unencrypted streaming branch must not drop
+        # the leading bytes it already consumed for envelope detection.
+        import contextlib
+
+        pass_ok = "stream-secret-1"
+        pass_bad = "definitely-not-the-passphrase"
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            (root / "etc").mkdir(parents=True)
+            (root / "etc/hostname").write_text("p3-stream-box\n", encoding="utf-8")
+
+            enc_buf = io.BytesIO()
+            pm_backup_stream.stream_backup_export(enc_buf, include_images=False, root_dir=root, passphrase=pass_ok)
+            enc_blob = enc_buf.getvalue()
+            plain_buf = io.BytesIO()
+            pm_backup_stream.stream_backup_export(plain_buf, include_images=False, root_dir=root)
+            plain_blob = plain_buf.getvalue()
+            # Both bundles must exceed the patched 64-byte threshold so the
+            # large-streaming branch (not the buffered one) is exercised.
+            self.assertGreater(len(enc_blob), 64)
+            self.assertGreater(len(plain_blob), 64)
+
+            usb = Path(td) / "usb"
+            (usb / "v2").mkdir(parents=True)
+            sentinel = b"SENTINEL-PRE-EXISTING-STATE"
+            (usb / "v2/state.tar.gz").write_bytes(sentinel)
+
+            @contextlib.contextmanager
+            def _fake_mount(_mode="rw"):
+                yield usb, "/dev/fakeusb"
+
+            @contextlib.contextmanager
+            def _fake_lock():
+                yield
+
+            def _import(blob, pw=""):
+                with mock.patch.object(pm_backup_stream, "STREAM_RESTORE_THRESHOLD", 64), \
+                     mock.patch.object(persistence_mgr, "mount_persistence", side_effect=_fake_mount), \
+                     mock.patch.object(persistence_mgr, "appliance_lock", side_effect=_fake_lock), \
+                     mock.patch.object(persistence_mgr, "MANIFEST_FILE", Path(td) / "no-manifest"), \
+                     mock.patch.object(persistence_mgr, "RAM_VM_DIR", Path(td) / "ramvm"):
+                    return pm_backup_stream.import_backup_stream(io.BytesIO(blob), len(blob), passphrase=pw)
+
+            # 1. Encrypted large stream + wrong passphrase -> decryption error,
+            #    nothing written or rewritten on the target.
+            with self.assertRaises(ValueError) as cm:
+                _import(enc_blob, pw=pass_bad)
+            msg = str(cm.exception)
+            self.assertIn("Decryption failed", msg)
+            self.assertIn("wrong passphrase", msg)
+            self.assertNotIn("gzip", msg)
+            self.assertEqual((usb / "v2/state.tar.gz").read_bytes(), sentinel)
+            self.assertEqual(sorted(pp.name for pp in (usb / "v2").iterdir()), ["state.tar.gz"])
+
+            # 2. Encrypted large stream + corrupted ciphertext (magic intact) ->
+            #    same decryption error, target directory stays clean.
+            corrupted = backup_crypto.MAGIC + bytes(b ^ 0x5A for b in enc_blob[len(backup_crypto.MAGIC):])
+            with self.assertRaises(ValueError) as cm:
+                _import(corrupted, pw=pass_ok)
+            self.assertIn("Decryption failed", str(cm.exception))
+            self.assertEqual((usb / "v2/state.tar.gz").read_bytes(), sentinel)
+            self.assertEqual(sorted(pp.name for pp in (usb / "v2").iterdir()), ["state.tar.gz"])
+
+            # 3. Encrypted large stream + correct passphrase -> successful restore.
+            res = _import(enc_blob, pw=pass_ok)
+            self.assertTrue(res["ok"])
+            self.assertGreaterEqual(res["file_count"], 1)
+            with tarfile.open(fileobj=io.BytesIO((usb / "v2/state.tar.gz").read_bytes()), mode="r:gz") as stf:
+                self.assertIn("etc/hostname", stf.getnames())
+
+            # 4. Unencrypted large stream -> _PrefixedReader must re-attach the
+            #    consumed head (no lost first 8 bytes).
+            res = _import(plain_blob)
+            self.assertTrue(res["ok"])
+            self.assertGreaterEqual(res["file_count"], 1)
+            with tarfile.open(fileobj=io.BytesIO((usb / "v2/state.tar.gz").read_bytes()), mode="r:gz") as stf:
+                names = stf.getnames()
+            self.assertIn("etc/hostname", names)
+            self.assertIn("manifest.json", names)
+
     # ---- E-08: remote backup config surface -------------------------------
     def test_remote_backup_encrypt_config_fields(self):
         d = remote_backup_mgr._default_config()
@@ -5060,60 +4836,6 @@ class TestExternalAuditFixes(unittest.TestCase):
         with self.assertRaises(ValueError):
             remote_backup_mgr._validate_provider_fields(
                 {"provider": "webdav", "webdav_url": "https://x.example/d/", "encrypt": True, "encryption_passphrase": ""})
-
-    # ---- E-05: dropped-rule warnings & engine-switch preview --------------
-    def test_split_expand_warnings_and_switch_preview(self):
-        prof = {"engine": "sing-box", "nodes": [
-            {"tag": "node-a", "name": "A", "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "x"},
-        ]}
-        cfg = {"rules": [
-            {"id": "r1", "name": "good", "enabled": True, "match": {"domain_suffix": ["example.com"]}, "target": "node-a"},
-            {"id": "r2", "name": "ghost", "enabled": True, "match": {"domain_suffix": ["gone.example"]}, "target": "missing-node"},
-        ]}
-        with tempfile.TemporaryDirectory() as td:
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", Path(td) / "split-rules.json"):
-                (Path(td) / "split-rules.json").write_text(json.dumps(cfg))
-                entries, dropped = gw_splitrules.expand_split_rules_with_warnings(prof)
-                self.assertEqual([e["outbound"] for e in entries], ["node-a"])
-                self.assertEqual(len(dropped), 1)
-                self.assertIn("ghost", dropped[0])
-
-                # compile_gateway_profile folds the warnings into its result
-                with mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof), \
-                     mock.patch.object(gw_binaries, "get_binary_info", return_value={"version": "1.11.0"}), \
-                     mock.patch.object(gw_ssshare, "load_ss_share_config", return_value={"enabled": False}), \
-                     mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", Path(td) / "split-rules.json"):
-                    res = gw_profile.compile_gateway_profile(prof, engine="sing-box")
-                self.assertTrue(any("ghost" in w for w in res["warnings"]), res["warnings"])
-
-                # preview: sing-box -> mirage-rs drops nothing here (node-a is
-                # mirage-compatible); preview against a nonexistent target engine
-                # must still be safe (fail-open, no exception).
-                with mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"), \
-                     mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof), \
-                     mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", Path(td) / "split-rules.json"):
-                    prev = gw_splitrules.preview_engine_switch("mirage-rs")
-                self.assertEqual(prev["count"], 0)
-                self.assertIsInstance(prev["warnings"], list)
-
-    def test_split_switch_preview_flags_incompatible_targets(self):
-        # sing-box node (shadowsocks is mirage-compatible) vs a sing-box-only
-        # type (vless) — switching to mirage-rs must flag it.
-        prof = {"engine": "sing-box", "nodes": [
-            {"tag": "node-v", "name": "V", "type": "vless", "server": "10.0.0.2", "server_port": 443,
-             "uuid": "11111111-1111-1111-1111-111111111111", "flow": "xtls-rprx-vision", "tls": {"server_name": "a.example", "enabled": True}},
-        ]}
-        cfg = {"rules": [
-            {"id": "r1", "name": "via-vless", "enabled": True, "match": {"domain_suffix": ["x.com"]}, "target": "node-v"},
-        ]}
-        with tempfile.TemporaryDirectory() as td:
-            with mock.patch.object(gw_splitrules, "SPLIT_RULES_PATH", Path(td) / "split-rules.json"):
-                (Path(td) / "split-rules.json").write_text(json.dumps(cfg))
-                with mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"), \
-                     mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof):
-                    prev = gw_splitrules.preview_engine_switch("mirage-rs")
-                self.assertEqual(prev["count"], 1)
-                self.assertEqual(prev["affected"][0]["target"], "node-v")
 
     # ---- E-10: OTA status TTL cache & read-only confirm -------------------
     def test_ota_status_cache_invalidated_on_writes(self):
@@ -5286,8 +5008,8 @@ class TestPhase2ConcurrencyAndFinal(unittest.TestCase):
 
     def test_phase2_wiring(self):
         sbin_src = (SBIN_DIR / "appliance-web").read_text()
-        js = (TestSplitRules.WEB_SHARE / "app.js").read_text()
-        html = (TestSplitRules.WEB_SHARE / "index.html").read_text()
+        js = (TestGatewayProfileAndUi.WEB_SHARE / "app.js").read_text()
+        html = (TestGatewayProfileAndUi.WEB_SHARE / "index.html").read_text()
         # sbin: apply route forwards revision + catches the conflict as 409
         self.assertIn('data.get("revision", "")', sbin_src)
         self.assertIn("gw_profile.ProfileRevisionConflict", sbin_src)
@@ -5298,6 +5020,2289 @@ class TestPhase2ConcurrencyAndFinal(unittest.TestCase):
         # group editor has the final field, save/load wired
         self.assertIn('id="gwGrpFinal"', html)
         self.assertIn('final: ($("gwGrpFinal")', js)
+
+
+class TestSimpleRoutingMode(unittest.TestCase):
+    """Simple Routing (简洁分流): presets, dual-engine compilation, apply API, UI/i18n wiring."""
+
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
+    @staticmethod
+    def _sample_nodes():
+        return [
+            {
+                "tag": "n-hk", "name": "HK 01", "enabled": True, "in_urltest": True,
+                "type": "shadowsocks", "server": "10.10.0.1", "server_port": 8388,
+                "method": "aes-256-gcm", "password": "secret",
+            },
+            {
+                "tag": "n-us", "name": "US 01", "enabled": True, "in_urltest": True,
+                "type": "shadowsocks", "server": "10.10.0.2", "server_port": 8388,
+                "method": "aes-256-gcm", "password": "secret",
+            },
+            {
+                "tag": "n-jp", "name": "JP 01", "enabled": True, "in_urltest": True,
+                "type": "shadowsocks", "server": "10.10.0.3", "server_port": 8388,
+                "method": "aes-256-gcm", "password": "secret",
+            },
+        ]
+
+    def test_default_simple_routing_disabled_preserves_legacy_compile(self):
+        prof = sb_profile.default_gateway_profile("sing-box")
+        sr = prof["simple_routing"]
+        self.assertFalse(sr["enabled"])
+        self.assertEqual(
+            [r["id"] for r in sr["rules"]],
+            ["sr-cn-direct", "sr-ai", "sr-streaming", "sr-telegram"],
+        )
+        catalog = sb_profile.list_simple_builtin_sets()
+        self.assertGreaterEqual(len(catalog), 20)
+        self.assertIn("openai", {c["key"] for c in catalog})
+
+        prof["nodes"] = self._sample_nodes()
+        sb_cfg, _ = sb_compile.compile_to_singbox(prof, version_str="1.14.0")
+        sb_ob_tags = [o["tag"] for o in sb_cfg["outbounds"]]
+        self.assertNotIn("sr-default-auto", sb_ob_tags)
+        self.assertFalse(any(t.startswith("sr-fb-") or t.startswith("sr-detour-") for t in sb_ob_tags))
+
+        m_cfg, _ = sb_compile.compile_to_mirage(prof)
+        m_ob_tags = [o["tag"] for o in m_cfg["outbounds"]]
+        self.assertNotIn("sr-default-auto", m_ob_tags)
+
+    def test_simple_routing_singbox_compile_order_failover_fakedns_mirror_detour(self):
+        prof = sb_profile.default_gateway_profile("sing-box")
+        prof["nodes"] = self._sample_nodes()
+        prof["dns"]["fakeip_enabled"] = True
+        prof["simple_routing"] = {
+            "enabled": True,
+            "default_outbound": "n-hk",
+            "fallback_outbounds": ["n-us", "n-jp"],
+            "ruleset_mirror": "https://gh-proxy.test/",
+            "health_url": "https://www.gstatic.com/generate_204",
+            "health_interval": "3m",
+            "health_tolerance": 80,
+            "rules": [
+                {
+                    "id": "sr-cn-direct",
+                    "name": "CN Direct",
+                    "enabled": True,
+                    "target": "direct",
+                    "fallback": "",
+                    "fakedns": False,
+                    "builtin_sets": ["private", "geolocation-cn", "cn", "geoip-cn"],
+                    "custom_ruleset_urls": [],
+                    "domains": [],
+                    "ips": [],
+                },
+                {
+                    "id": "sr-ai",
+                    "name": "AI",
+                    "enabled": True,
+                    "target": "n-us",
+                    "fallback": "n-jp",
+                    "fakedns": True,
+                    "builtin_sets": ["openai"],
+                    "custom_ruleset_urls": [
+                        "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-anthropic.srs",
+                    ],
+                    "domains": ["full:api.openai.com", "keyword:claude", r"regexp:^gemini\..*$", "chatgpt.com"],
+                    "ips": ["198.51.100.0/24"],
+                },
+                {
+                    "id": "sr-ai-block-fb",
+                    "name": "Block Fallback Ignored",
+                    "enabled": True,
+                    "target": "n-us",
+                    "fallback": "block",
+                    "fakedns": False,
+                    "domains": ["fb-ignore.example"],
+                },
+                {
+                    "id": "sr-detour",
+                    "name": "Chain Detour",
+                    "enabled": True,
+                    "target": "n-jp",
+                    "detour": "n-hk",
+                    "fakedns": False,
+                    "domains": ["example.org"],
+                },
+                {
+                    "id": "sr-disabled",
+                    "name": "Disabled Rule",
+                    "enabled": False,
+                    "target": "block",
+                    "domains": ["disabled-should-not-exist.example"],
+                },
+            ],
+        }
+        cfg, warnings = sb_compile.compile_to_singbox(prof, version_str="1.14.0")
+        ob_map = {o["tag"]: o for o in cfg["outbounds"]}
+
+        self.assertIn("sr-default-auto", ob_map)
+        self.assertEqual(ob_map["sr-default-auto"]["type"], "urltest")
+        self.assertEqual(ob_map["sr-default-auto"]["outbounds"], ["n-hk", "n-us", "n-jp"])
+        self.assertEqual(cfg["route"]["final"], "sr-default-auto")
+
+        self.assertIn("sr-fb-sr-ai", ob_map)
+        self.assertEqual(ob_map["sr-fb-sr-ai"]["outbounds"], ["n-us", "n-jp"])
+        self.assertNotIn("sr-fb-sr-ai-block-fb", ob_map)
+
+        self.assertIn("sr-detour-sr-detour", ob_map)
+        self.assertEqual(ob_map["sr-detour-sr-detour"]["detour"], "n-hk")
+
+        r_rules = cfg["route"]["rules"]
+        idx_cn = next(i for i, r in enumerate(r_rules) if r.get("ip_is_private") is True and r.get("outbound") == "direct")
+        idx_ai = next(i for i, r in enumerate(r_rules) if r.get("outbound") == "sr-fb-sr-ai")
+        idx_det = next(i for i, r in enumerate(r_rules) if r.get("outbound") == "sr-detour-sr-detour")
+        self.assertLess(idx_cn, idx_ai)
+        self.assertLess(idx_ai, idx_det)
+
+        ai_rule = r_rules[idx_ai]
+        self.assertEqual(ai_rule["domain"], "api.openai.com")
+        self.assertEqual(ai_rule["domain_keyword"], "claude")
+        self.assertEqual(ai_rule["domain_regex"], r"^gemini\..*$")
+        self.assertIn("chatgpt.com", ai_rule["domain_suffix"])
+        self.assertIn("openai.com", ai_rule["domain_suffix"])
+        self.assertEqual(ai_rule["ip_cidr"], "198.51.100.0/24")
+
+        all_json = json.dumps(cfg)
+        self.assertNotIn("disabled-should-not-exist.example", all_json)
+
+        rs_list = cfg["route"]["rule_set"]
+        rs_urls = [rs["url"] for rs in rs_list]
+        self.assertEqual(len(rs_urls), len(set(rs_urls)), "rule_set entries must be deduplicated")
+        self.assertTrue(all(u.startswith("https://gh-proxy.test/https://raw.githubusercontent.com/") for u in rs_urls))
+
+        dns_rules = cfg["dns"]["rules"]
+        self.assertTrue(any(r.get("server") == "dns-fakeip" and r.get("domain") == "api.openai.com" for r in dns_rules))
+        self.assertTrue(any(r.get("server") == "dns-remote" and r.get("domain_suffix") == "example.org" for r in dns_rules))
+        self.assertTrue(any(r.get("server") == "dns-local" and r.get("rule_set") for r in dns_rules))
+
+    def test_simple_routing_mirage_compile_and_warnings(self):
+        prof = sb_profile.default_gateway_profile("mirage-rs")
+        prof["nodes"] = self._sample_nodes()
+        prof["simple_routing"] = {
+            "enabled": True,
+            "default_outbound": "n-hk",
+            "fallback_outbounds": ["n-us"],
+            "rules": [
+                {
+                    "id": "sr-cn", "name": "CN Direct", "enabled": True,
+                    "target": "direct", "builtin_sets": ["private", "cn", "geoip-cn"],
+                },
+                {
+                    "id": "sr-ai", "name": "AI", "enabled": True,
+                    "target": "n-us", "fallback": "n-jp", "detour": "n-hk",
+                    "builtin_sets": ["category-ai-!cn", "openai"],
+                    "custom_ruleset_urls": ["https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-openai.srs"],
+                    "domains": ["claude.ai", "keyword:perplexity"],
+                    "ips": ["198.51.100.0/24"],
+                },
+            ],
+        }
+        cfg, warnings = sb_compile.compile_to_mirage(prof)
+        ob_map = {o["tag"]: o for o in cfg["outbounds"]}
+        self.assertIn("sr-default-auto", ob_map)
+        self.assertEqual(cfg["routing"]["default_outbound"], "sr-default-auto")
+        self.assertIn("sr-fb-sr-ai", ob_map)
+        rules = cfg["routing"]["rules"]
+        self.assertEqual(rules[0]["outbound"], "direct")
+        self.assertIn("cn", rules[0]["geosite"])
+        self.assertIn("cn", rules[0]["geoip"])
+        self.assertEqual(rules[1]["outbound"], "sr-fb-sr-ai")
+        self.assertIn("category-ai-!cn", rules[1]["geosite"])
+        self.assertIn("openai.com", rules[1]["domain_suffix"])
+        self.assertIn("claude.ai", rules[1]["domain_suffix"])
+        self.assertIn("perplexity", rules[1]["domain_keyword"])
+        self.assertIn("198.51.100.0/24", rules[1]["ip_cidr"])
+        self.assertTrue(any(".srs/.json" in w for w in warnings))
+        self.assertTrue(any("pre-proxy detour" in w for w in warnings))
+
+    def test_simple_routing_apply_and_http_route(self):
+        with tempfile.TemporaryDirectory() as td:
+            prof_p = Path(td) / "profile.json"
+            mir_prof_p = Path(td) / "mirage-profile.json"
+            sb_conf_p = Path(td) / "sb-config.json"
+            mir_conf_p = Path(td) / "mirage-config.json"
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_prof_p), \
+                 mock.patch.object(gw_proxy, "SINGBOX_CONF", sb_conf_p), \
+                 mock.patch.object(gw_proxy, "MIRAGE_CONF", mir_conf_p), \
+                 mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"), \
+                 mock.patch.object(gw_profile, "_reconcile_live_proxy_firewall", return_value=""), \
+                 mock.patch.object(gw_binaries, "get_binary_info", return_value={"installed": False, "version": "1.14.0"}):
+                init_prof = sb_profile.default_gateway_profile("sing-box")
+                init_prof["nodes"] = self._sample_nodes()
+                gw_profile.save_gateway_profile(init_prof, "sing-box")
+                ov = gw_profile.get_gateway_profile_overview("sing-box")
+                rev1 = ov["revision"]
+                self.assertIn("simple_builtin_sets", ov)
+
+                res = gw_profile.apply_simple_routing(
+                    {
+                        "engine": "sing-box",
+                        "simple_routing": {
+                            "enabled": True,
+                            "default_outbound": "n-hk",
+                            "fallback_outbounds": ["n-us"],
+                            "rules": [
+                                {"id": "sr-custom", "name": "Custom", "enabled": True, "target": "n-us", "domains": ["openai.com"]},
+                            ],
+                        },
+                    },
+                    engine="sing-box",
+                    activate=False,
+                    expected_revision=rev1,
+                )
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["profile"]["simple_routing"]["enabled"])
+                self.assertRegex(res["revision"], r"^[0-9a-f]{16}$")
+                self.assertNotEqual(res["revision"], rev1)
+                self.assertTrue(sb_conf_p.is_file())
+                self.assertIn("sr-default-auto", res["compiled_content"])
+
+                with self.assertRaises(gw_profile.ProfileRevisionConflict) as ctx:
+                    gw_profile.apply_simple_routing(
+                        {"simple_routing": {"enabled": False}},
+                        engine="sing-box", activate=False, expected_revision=rev1,
+                    )
+                self.assertEqual(ctx.exception.revision, res["revision"])
+
+                res_reset = gw_profile.apply_simple_routing(
+                    {"action": "reset_presets"},
+                    engine="sing-box", activate=False, expected_revision=res["revision"],
+                )
+                self.assertEqual(
+                    [r["id"] for r in res_reset["profile"]["simple_routing"]["rules"]],
+                    ["sr-cn-direct", "sr-ai", "sr-streaming", "sr-telegram"],
+                )
+
+        sbin_src = (SBIN_DIR / "appliance-web").read_text(encoding="utf-8")
+        idx = sbin_src.find('if path == "/api/proxy/simple-routing/apply":')
+        self.assertNotEqual(idx, -1)
+        block = sbin_src[idx:idx + 600]
+        self.assertIn("gw_profile.apply_simple_routing", block)
+        self.assertIn("gw_profile.ProfileRevisionConflict", block)
+        self.assertIn("_send_json(409", block)
+        # Ensure it lives inside the authenticated POST branch (never _require_preinit_or_auth)
+        pre_slice = sbin_src[max(0, idx - 600):idx]
+        self.assertNotIn("_require_preinit_or_auth", pre_slice[-250:])
+
+    def test_simple_routing_apply_with_urltest_groups(self):
+        """Quick-Add URLTest groups: apply_simple_routing must accept a
+        `urltest_groups` payload list, persist it, and both engines must
+        compile cleanly when simple-routing rules target those groups."""
+        ut_groups = [
+            {"tag": "auto-hk", "match_mode": "region", "pattern": "hk"},
+            {"tag": "auto-us", "match_mode": "region", "pattern": "us"},
+        ]
+        sr_cfg = {
+            "enabled": True,
+            "default_outbound": "auto-hk",
+            "fallback_outbounds": [],
+            "rules": [
+                {"id": "sr-ai", "name": "AI", "enabled": True, "target": "auto-us",
+                 "builtin_sets": ["openai"], "domains": ["openai.com"]},
+                {"id": "sr-streaming", "name": "Streaming", "enabled": True, "target": "auto-hk",
+                 "builtin_sets": ["youtube"], "domains": ["youtube.com"]},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            prof_p = Path(td) / "profile.json"
+            mir_prof_p = Path(td) / "mirage-profile.json"
+            sb_conf_p = Path(td) / "sb-config.json"
+            mir_conf_p = Path(td) / "mirage-config.json"
+            ss_conf_p = Path(td) / "ss-share.json"
+            lock_p = Path(td) / "appliance-config.lock"
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_prof_p), \
+                 mock.patch.object(gw_proxy, "SINGBOX_CONF", sb_conf_p), \
+                 mock.patch.object(gw_proxy, "MIRAGE_CONF", mir_conf_p), \
+                 mock.patch.object(gw_ssshare, "SS_SHARE_CONF", ss_conf_p), \
+                 mock.patch.object(persistence_mgr, "CONFIG_LOCK_FILE", lock_p), \
+                 mock.patch.object(gw_profile, "resolve_active_engine", return_value="sing-box"), \
+                 mock.patch.object(gw_profile, "_reconcile_live_proxy_firewall", return_value=""), \
+                 mock.patch.object(gw_binaries, "get_binary_info", return_value={"installed": False, "version": "1.14.0"}):
+                init_prof = sb_profile.default_gateway_profile("sing-box")
+                init_prof["nodes"] = self._sample_nodes()
+                gw_profile.save_gateway_profile(init_prof, "sing-box")
+
+                # Non-list urltest_groups must be rejected before any write.
+                with self.assertRaises(ValueError):
+                    gw_profile.apply_simple_routing({"urltest_groups": "not-a-list"}, engine="sing-box", activate=False)
+
+                # --- sing-box engine ---
+                res = gw_profile.apply_simple_routing(
+                    {"engine": "sing-box", "urltest_groups": ut_groups, "simple_routing": sr_cfg},
+                    engine="sing-box", activate=False,
+                )
+                self.assertTrue(res["ok"])
+                self.assertEqual({g["tag"] for g in res["profile"]["urltest_groups"]}, {"auto-hk", "auto-us"})
+                cfg = json.loads(res["compiled_content"])
+                ob_map = {o["tag"]: o for o in cfg["outbounds"]}
+                self.assertEqual(ob_map["auto-hk"]["type"], "urltest")
+                self.assertEqual(ob_map["auto-hk"]["outbounds"], ["n-hk"])
+                self.assertEqual(ob_map["auto-us"]["type"], "urltest")
+                self.assertEqual(ob_map["auto-us"]["outbounds"], ["n-us"])
+                r_outs = {r.get("outbound") for r in cfg["route"]["rules"]}
+                self.assertIn("auto-us", r_outs)
+                self.assertIn("auto-hk", r_outs)
+                self.assertTrue(sb_conf_p.is_file())
+
+                # --- mirage-rs engine ---
+                with mock.patch.object(gw_profile, "resolve_active_engine", return_value="mirage-rs"):
+                    init_m = sb_profile.default_mirage_profile()
+                    init_m["nodes"] = self._sample_nodes()
+                    gw_profile.save_gateway_profile(init_m, "mirage-rs")
+                    res_m = gw_profile.apply_simple_routing(
+                        {"engine": "mirage-rs", "urltest_groups": ut_groups, "simple_routing": sr_cfg},
+                        engine="mirage-rs", activate=False,
+                    )
+                    self.assertTrue(res_m["ok"])
+                    self.assertEqual({g["tag"] for g in res_m["profile"]["urltest_groups"]}, {"auto-hk", "auto-us"})
+                    m_cfg = json.loads(res_m["compiled_content"])
+                    m_ob = {o["tag"]: o for o in m_cfg["outbounds"]}
+                    self.assertEqual(m_ob["auto-hk"]["type"], "urltest")
+                    self.assertEqual(m_ob["auto-hk"]["outbounds"], ["n-hk"])
+                    self.assertEqual(m_ob["auto-us"]["outbounds"], ["n-us"])
+                    m_rule_outs = {r.get("outbound") for r in m_cfg["routing"]["rules"]}
+                    self.assertIn("auto-us", m_rule_outs)
+                    self.assertIn("auto-hk", m_rule_outs)
+                    self.assertTrue(mir_conf_p.is_file())
+
+    def test_simple_routing_ui_and_i18n_wiring(self):
+        import re
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
+
+        for token in ('data-sub="gw-simple"', 'id="sub-gw-simple"', 'id="modalSrRule"', 'id="srRulesBody"', 'id="btnSrSaveApply"'):
+            self.assertIn(token, html)
+        for token in ('id="srGroupsCard"', 'id="btnSrAddGroup"', 'id="srQuickRegBar"',
+                      'id="srGroupsList"', 'id="btnSrEditQuickGroup"'):
+            self.assertIn(token, html, f"index.html missing {token}")
+
+        for token in ('"gw-simple"', "loadSimpleRouting", "saveSimpleRouting", '"modalSrRule"', "/api/proxy/simple-routing/apply"):
+            self.assertIn(token, js)
+        for token in ("renderSrGroupsSection", "gwGroupAfterSaveCb", "btnSrEditQuickGroup"):
+            self.assertIn(token, js, f"app.js missing {token}")
+
+        css = (self.WEB_SHARE / "app.css").read_text(encoding="utf-8")
+        for token in (".sr-groups-grid", ".sr-group-item", ".sr-quick-reg-bar", ".sr-target-row"):
+            self.assertIn(token, css, f"app.css missing {token}")
+
+        m_zh = re.search(r"\bzh\s*:\s*\{", i18n)
+        m_en = re.search(r"\ben\s*:\s*\{", i18n)
+        self.assertTrue(m_zh and m_en)
+        a, b = sorted([m_zh.start(), m_en.start()])
+        key_re = re.compile(r"^\s*[\"']?([A-Za-z0-9_]+)[\"']?\s*:", re.M)
+        k1 = set(key_re.findall(i18n[a:b])) - {"en", "zh"}
+        k2 = set(key_re.findall(i18n[b:])) - {"en", "zh"}
+        self.assertEqual(k1 ^ k2, set())
+        for k in ("sub_gw_simple", "sr_btn_enable_apply", "sr_btn_save_apply", "sr_modal_title", "sr_adv_fakedns",
+                  "sr_groups_title", "sr_btn_add_group", "sr_grp_test", "sr_grp_edit", "sr_grp_del", "sr_grp_nodes_unit"):
+            self.assertIn(k, k1, f"en locale missing {k}")
+            self.assertIn(k, k2, f"zh locale missing {k}")
+
+
+class TestSmartSelectCore(unittest.TestCase):
+    """Stage 1: Smart Select (智能优选) schema, clean-pool filter, dual-engine compile & decision engine."""
+
+    @staticmethod
+    def _node(tag, ntype="shadowsocks", enabled=True, **extra):
+        n = {
+            "type": ntype,
+            "tag": tag,
+            "server": f"{tag.lower().replace(' ', '-')}.example.com",
+            "server_port": 8388,
+            "method": "aes-256-gcm",
+            "password": "pw123",
+            "enabled": enabled,
+        }
+        n.update(extra)
+        return n
+
+    @staticmethod
+    def _profile(nodes, engine="sing-box", **ss):
+        prof = sb_profile.default_gateway_profile(engine)
+        prof["nodes"] = nodes
+        smart = sb_profile.default_smart_select()
+        smart.update(ss)
+        prof["smart_select"] = smart
+        return prof
+
+    # ------------------------------------------------------------------ schema
+    def test_default_and_normalize_smart_select(self):
+        base = sb_profile.default_smart_select()
+        self.assertFalse(base["enabled"])
+        self.assertEqual(base["strategy"], "latency_failover")
+        self.assertEqual(base["comfort_ms"], 130)
+        self.assertIn("smart_select", sb_profile.default_gateway_profile())
+        # Missing block -> defaults survive normalization
+        norm0 = sb_profile.normalize_gateway_profile({"nodes": []})
+        self.assertEqual(norm0["smart_select"], sb_profile.default_smart_select())
+        # Bounds clamping & safe coercion
+        norm = sb_profile.normalize_gateway_profile({"nodes": [], "smart_select": {
+            "enabled": True,
+            "strategy": "bogus",
+            "pool_scope": "weird",
+            "baseline_node": "  HK-01  ",
+            "takeover_default": False,
+            "health_interval_sec": 9999,
+            "fail_threshold": "0",
+            "comfort_ms": None,
+            "high_bw_kbps": -5,
+            "optimize_interval_sec": "abc",
+            "improve_percent": 150,
+            "improve_ms": 1,
+            "consecutive_wins": 99,
+            "failback_stable_rounds": -3,
+            "probe_timeout_ms": 50,
+            "probe_url": "ftp://nope",
+            "custom_nodes": ["a", "a", "b"],
+        }})
+        ss = norm["smart_select"]
+        self.assertTrue(ss["enabled"])
+        self.assertEqual(ss["strategy"], "latency_failover")
+        self.assertEqual(ss["pool_scope"], "all")
+        self.assertEqual(ss["baseline_node"], "HK-01")
+        self.assertFalse(ss["takeover_default"])
+        self.assertEqual(ss["health_interval_sec"], 300)
+        self.assertEqual(ss["fail_threshold"], 1)
+        self.assertEqual(ss["comfort_ms"], 130)
+        self.assertEqual(ss["high_bw_kbps"], 0)
+        self.assertEqual(ss["optimize_interval_sec"], 600)
+        self.assertEqual(ss["improve_percent"], 90)
+        self.assertEqual(ss["improve_ms"], 10)
+        self.assertEqual(ss["consecutive_wins"], 10)
+        self.assertEqual(ss["failback_stable_rounds"], 1)
+        self.assertEqual(ss["probe_timeout_ms"], 1000)
+        self.assertEqual(ss["probe_url"], "https://www.gstatic.com/generate_204")
+        self.assertEqual(ss["custom_nodes"], ["a", "b"])
+        # Garbage input falls back to defaults entirely
+        self.assertEqual(sb_profile._normalize_smart_select("nonsense"), sb_profile.default_smart_select())
+
+    # ------------------------------------------------------------------ filters
+    def test_info_regex_edge_cases(self):
+        for tag in ("剩余流量查询", "套餐到期提醒", "官网失联", "最新地址发布", "群组频道",
+                    "官方公告维护", "客服教程", "节点重置", "余额不足", "JP-Expire-01",
+                    "SG-Traffic-Reset", "US-Website-Info", "Notice-Channel", "billing support"):
+            self.assertTrue(sb_profile.SMART_SELECT_INFO_RE.search(tag), tag)
+        for tag in ("HK-01", "SG-Launch", "US-Game-01", "TW-Native", "Deep-Learning-Node", "IEPL-02"):
+            self.assertIsNone(sb_profile.SMART_SELECT_INFO_RE.search(tag), tag)
+
+    def test_high_multiplier_regex_edge_cases(self):
+        for tag in ("HK 1.5x", "2x Speed", "3× Turbo", "5倍加速", "高倍率专线", "10x Premium",
+                    "2.5x Large", "12倍", "专线 倍率 "):
+            self.assertTrue(sb_profile.SMART_SELECT_HIGH_MULT_RE.search(tag), tag)
+        self.assertTrue(sb_profile.SMART_SELECT_HIGH_MULT_RE.search("倍率"))
+        for tag in ("1x", "1.0x", "0.5x", "100Mbps", "192.168.100.1:8443", "HK-01",
+                    "1x-HK", "node-0.5x", "2000Mbps-TW"):
+            self.assertIsNone(sb_profile.SMART_SELECT_HIGH_MULT_RE.search(tag), tag)
+
+    def test_filter_candidates_scope_info_multiplier_and_baseline_pin(self):
+        nodes = [
+            self._node("HK-01"),
+            self._node("剩余流量"),
+            self._node("官网发布"),
+            self._node("2x-HK"),
+            self._node("JP-3×"),
+            self._node("US-5倍"),
+            self._node("1x-SG"),
+            self._node("100Mbps-TW"),
+            self._node("高倍率-IEPL"),
+            self._node("STLS-Underlay", ntype="shadowtls"),
+            self._node("Disabled-01", enabled=False),
+        ]
+        cfg = sb_profile.default_smart_select()
+        res = sb_profile.filter_smart_select_candidates(cfg, nodes)
+        self.assertEqual(res["candidates"], ["HK-01", "1x-SG", "100Mbps-TW"])
+        self.assertEqual(res["baseline"], "HK-01")
+        self.assertEqual(res["total_compat"], 9)  # 11 nodes - shadowtls - disabled
+        reasons = {e["tag"]: e["reason"] for e in res["excluded"]}
+        self.assertEqual(reasons["剩余流量"], "info")
+        self.assertEqual(reasons["官网发布"], "info")
+        self.assertEqual(reasons["2x-HK"], "multiplier")
+        self.assertEqual(reasons["JP-3×"], "multiplier")
+        self.assertEqual(reasons["US-5倍"], "multiplier")
+        self.assertEqual(reasons["高倍率-IEPL"], "multiplier")
+        self.assertNotIn("STLS-Underlay", reasons)
+        self.assertNotIn("Disabled-01", reasons)
+        self.assertFalse(res["baseline_pinned"])
+
+        # custom scope: only listed nodes pass; baseline pinned even when regex-filtered
+        cfg2 = dict(cfg)
+        cfg2["pool_scope"] = "custom"
+        cfg2["custom_nodes"] = ["HK-01", "官网发布"]
+        cfg2["baseline_node"] = "官网发布"
+        res2 = sb_profile.filter_smart_select_candidates(cfg2, nodes)
+        self.assertEqual(res2["candidates"][0], "官网发布")
+        self.assertIn("HK-01", res2["candidates"])
+        self.assertEqual(res2["baseline"], "官网发布")
+        self.assertTrue(res2["baseline_pinned"])
+        self.assertNotIn("官网发布", {e["tag"] for e in res2["excluded"]})
+        scope_excluded = {e["tag"] for e in res2["excluded"] if e["reason"] == "scope"}
+        self.assertIn("剩余流量", scope_excluded)
+        self.assertIn("1x-SG", scope_excluded)
+        self.assertNotIn("HK-01", scope_excluded)
+
+        # baseline already a clean candidate -> moved to index 0, not 'pinned'
+        cfg3 = dict(cfg)
+        cfg3["baseline_node"] = "1x-SG"
+        res3 = sb_profile.filter_smart_select_candidates(cfg3, nodes)
+        self.assertEqual(res3["candidates"][0], "1x-SG")
+        self.assertEqual(res3["baseline"], "1x-SG")
+        self.assertFalse(res3["baseline_pinned"])
+
+        # unknown baseline node -> falls back to first candidate
+        cfg4 = dict(cfg)
+        cfg4["baseline_node"] = "Ghost-Node"
+        res4 = sb_profile.filter_smart_select_candidates(cfg4, nodes)
+        self.assertEqual(res4["baseline"], "HK-01")
+        self.assertEqual(res4["candidates"][0], "HK-01")
+
+        # empty pool
+        res5 = sb_profile.filter_smart_select_candidates(cfg, [self._node("公告节点")])
+        self.assertEqual(res5["candidates"], [])
+        self.assertEqual(res5["baseline"], "")
+
+    # ------------------------------------------------------------------ compile
+    def test_compile_singbox_smart_select_takeover(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+
+        # (a) simple_routing disabled + takeover on -> route.final switches to smart-select
+        prof = self._profile(nodes, enabled=True)
+        prof["simple_routing"]["enabled"] = False
+        cfg, warns = sb_compile.compile_to_singbox(prof, version_str="1.14.4")
+        self.assertEqual(warns, [])
+        ss_ob = next(o for o in cfg["outbounds"] if o.get("tag") == "smart-select")
+        self.assertEqual(ss_ob["type"], "selector")
+        self.assertEqual(ss_ob["outbounds"], ["HK-01", "SG-02", "JP-03"])
+        self.assertEqual(ss_ob["default"], "HK-01")
+        sel = next(o for o in cfg["outbounds"] if o.get("type") == "selector" and o.get("tag") == "proxy")
+        self.assertEqual(sel["outbounds"][0], "smart-select")
+        self.assertIn("HK-01", sel["outbounds"])
+        self.assertEqual(cfg["route"]["final"], "smart-select")
+
+        # (b) simple_routing enabled + takeover on -> default-target rules use the pool,
+        #     no redundant sr-default-auto urltest even with fallback_outbounds configured
+        prof2 = self._profile(nodes, enabled=True)
+        prof2["simple_routing"]["enabled"] = True
+        prof2["simple_routing"]["default_outbound"] = "proxy"
+        prof2["simple_routing"]["fallback_outbounds"] = ["SG-02"]
+        cfg2, warns2 = sb_compile.compile_to_singbox(prof2, version_str="1.14.4")
+        self.assertEqual(warns2, [])
+        self.assertNotIn("sr-default-auto", [o["tag"] for o in cfg2["outbounds"]])
+        self.assertEqual(cfg2["route"]["final"], "smart-select")
+        # Exactly the three target="default" rules (AI / streaming / Telegram) move to the pool
+        smart_rules = [r for r in cfg2["route"]["rules"] if r.get("outbound") == "smart-select"]
+        self.assertEqual(len(smart_rules), 3)
+        cn_rule = next(r for r in cfg2["route"]["rules"] if r.get("ip_is_private"))
+        self.assertEqual(cn_rule["outbound"], "direct")  # explicit direct untouched
+        ai_rule = next(r for r in cfg2["route"]["rules"]
+                       if any(str(d).endswith("openai.com") for d in (r.get("domain_suffix") or [])))
+        self.assertEqual(ai_rule["outbound"], "smart-select")
+        ss_ob2 = next(o for o in cfg2["outbounds"] if o.get("tag") == "smart-select")
+        self.assertEqual(ss_ob2["default"], "HK-01")
+
+        # (c) simple_routing enabled + takeover off -> legacy behaviour preserved
+        prof3 = self._profile(nodes, enabled=True, takeover_default=False)
+        prof3["simple_routing"]["enabled"] = True
+        prof3["simple_routing"]["fallback_outbounds"] = ["SG-02"]
+        cfg3, _ = sb_compile.compile_to_singbox(prof3, version_str="1.14.4")
+        self.assertIn("sr-default-auto", [o["tag"] for o in cfg3["outbounds"]])
+        # Legacy behaviour untouched: the sr-default-auto failover chain stays the default
+        self.assertEqual(cfg3["route"]["final"], "sr-default-auto")
+        ss_ob3 = next(o for o in cfg3["outbounds"] if o.get("tag") == "smart-select")
+        self.assertEqual(ss_ob3["outbounds"], ["HK-01", "SG-02", "JP-03"])
+        sel3 = next(o for o in cfg3["outbounds"] if o.get("type") == "selector" and o.get("tag") == "proxy")
+        self.assertEqual(sel3["outbounds"][0], "smart-select")
+
+        # (d) takeover off + simple_routing disabled -> final stays proxy, pool still exposed
+        prof4 = self._profile(nodes, enabled=True, takeover_default=False)
+        cfg4, _ = sb_compile.compile_to_singbox(prof4, version_str="1.14.4")
+        self.assertEqual(cfg4["route"]["final"], "proxy")
+        self.assertIn("smart-select", [o["tag"] for o in cfg4["outbounds"]])
+
+        # (e) empty filtered pool -> warning, no smart-select outbound
+        prof5 = self._profile([self._node("官网发布节点"), self._node("2x-加速")], enabled=True)
+        cfg5, warns5 = sb_compile.compile_to_singbox(prof5, version_str="1.14.4")
+        self.assertIn("Smart Select enabled but 0 compatible candidate nodes matched after filtering; skipped.", warns5)
+        self.assertNotIn("smart-select", [o["tag"] for o in cfg5["outbounds"]])
+        self.assertEqual(cfg5["route"]["final"], "proxy")
+
+        # (f) disabled smart select -> nothing changes
+        prof6 = self._profile(nodes)
+        cfg6, warns6 = sb_compile.compile_to_singbox(prof6, version_str="1.14.4")
+        self.assertEqual(warns6, [])
+        self.assertNotIn("smart-select", [o["tag"] for o in cfg6["outbounds"]])
+
+    def test_compile_mirage_smart_select_takeover(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+
+        # (a) simple_routing disabled + takeover on
+        prof = self._profile(nodes, engine="mirage-rs", enabled=True)
+        cfg, warns = sb_compile.compile_to_mirage(prof)
+        self.assertEqual(warns, [])
+        ss_ob = next(o for o in cfg["outbounds"] if o.get("tag") == "smart-select")
+        self.assertEqual(ss_ob["type"], "selector")
+        self.assertEqual(ss_ob["outbounds"], ["HK-01", "SG-02", "JP-03"])
+        sel = next(o for o in cfg["outbounds"] if o.get("type") == "selector" and o.get("tag") == "proxy")
+        self.assertEqual(sel["outbounds"][0], "smart-select")
+        self.assertEqual(cfg["routing"]["default_outbound"], "smart-select")
+
+        # (b) simple_routing enabled + takeover on -> no sr-default-auto, default_outbound = pool
+        prof2 = self._profile(nodes, engine="mirage-rs", enabled=True)
+        prof2["simple_routing"]["enabled"] = True
+        prof2["simple_routing"]["default_outbound"] = "proxy"
+        prof2["simple_routing"]["fallback_outbounds"] = ["SG-02"]
+        cfg2, warns2 = sb_compile.compile_to_mirage(prof2)
+        self.assertEqual(warns2, [])
+        self.assertNotIn("sr-default-auto", [o["tag"] for o in cfg2["outbounds"]])
+        self.assertEqual(cfg2["routing"]["default_outbound"], "smart-select")
+        cn_rule = next(r for r in cfg2["routing"]["rules"] if r.get("ip_cidr"))
+        self.assertEqual(cn_rule["outbound"], "direct")  # explicit direct untouched
+        ai_rule = next(r for r in cfg2["routing"]["rules"]
+                       if any(str(d).endswith("openai.com") for d in (r.get("domain_suffix") or [])))
+        self.assertEqual(ai_rule["outbound"], "smart-select")
+
+        # (c) takeover off -> legacy defaults preserved, pool still exposed
+        prof3 = self._profile(nodes, engine="mirage-rs", enabled=True, takeover_default=False)
+        prof3["simple_routing"]["enabled"] = True
+        prof3["simple_routing"]["fallback_outbounds"] = ["SG-02"]
+        cfg3, _ = sb_compile.compile_to_mirage(prof3)
+        self.assertIn("sr-default-auto", [o["tag"] for o in cfg3["outbounds"]])
+        # Legacy behaviour untouched: the sr-default-auto failover chain stays the default
+        self.assertEqual(cfg3["routing"]["default_outbound"], "sr-default-auto")
+        self.assertIn("smart-select", [o["tag"] for o in cfg3["outbounds"]])
+
+        prof4 = self._profile(nodes, engine="mirage-rs", enabled=True, takeover_default=False)
+        cfg4, _ = sb_compile.compile_to_mirage(prof4)
+        self.assertEqual(cfg4["routing"]["default_outbound"], "proxy")
+
+        # (d) empty filtered pool -> warning, no selector
+        prof5 = self._profile([self._node("最新地址")], engine="mirage-rs", enabled=True)
+        cfg5, warns5 = sb_compile.compile_to_mirage(prof5)
+        self.assertIn("Smart Select enabled but 0 compatible candidate nodes matched after filtering; skipped.", warns5)
+        self.assertNotIn("smart-select", [o["tag"] for o in cfg5["outbounds"]])
+        self.assertEqual(cfg5["routing"]["default_outbound"], "proxy")
+
+    # ------------------------------------------------------------------ controller
+    class _FakeAdapter:
+        def __init__(self, snap=None, probe_results=None):
+            self.snap = snap if snap is not None else {"active_node": "HK-01", "total_bytes": 0, "nodes": {}}
+            self.probe_results = probe_results or {}
+            self.switch_calls = []
+            self.probe_pool_calls = 0
+            self.probe_node_calls = []
+
+        def read_runtime_snapshot(self, engine, api_base, group_tag):
+            return dict(self.snap)
+
+        def probe_node(self, engine, api_base, node_obj, probe_url, timeout_ms, snap_nodes=None, force_active=False):
+            tag = str((node_obj or {}).get("tag") or "")
+            self.probe_node_calls.append(tag)
+            return self.probe_results.get(tag, (None, "clash_http"))
+
+        def probe_pool(self, engine, api_base, candidate_nodes, probe_url, timeout_ms, snap_nodes=None, force_active=False, on_progress=None):
+            self.probe_pool_calls += 1
+            out = {}
+            tags = []
+            for n in candidate_nodes or []:
+                tag = n if isinstance(n, str) else str((n or {}).get("tag") or "")
+                tags.append(tag)
+                out[tag] = self.probe_results.get(tag, (None, None))
+            if callable(on_progress):
+                for i, tag in enumerate(tags, 1):
+                    ms, method = out[tag]
+                    on_progress(i, len(tags), tag, ms, method)
+            return out
+
+        def switch_node(self, engine, api_base, group_tag, node_tag):
+            self.switch_calls.append((group_tag, node_tag))
+            self.snap["active_node"] = node_tag  # live API would reflect this immediately
+
+    def _controller(self, nodes, clock, adapter=None, **ss):
+        ss.setdefault("enabled", True)
+        prof = self._profile(nodes, **ss)
+        ctl = gw_smartselect.SmartSelectController(
+            adapter=adapter or self._FakeAdapter(),
+            time_fn=lambda: clock[0],
+        )
+        return prof, ctl
+
+    def test_controller_failover_after_threshold_and_no_profile_write(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+        clock = [1000.0]
+        adapter = self._FakeAdapter(probe_results={
+            "HK-01": (None, "clash_http"),
+            "SG-02": (100, "clash_http"),
+            "JP-03": (80, "clash_http"),
+        })
+        prof, ctl = self._controller(nodes, clock, adapter=adapter)
+        with mock.patch.object(gw_profile, "save_gateway_profile") as m_save:
+            # Step 1: first failure below threshold -> retry, no switch yet
+            snap = ctl.step(prof, "sing-box", True, now_ts=1000.0)
+            self.assertEqual(snap["state_mode"], "probing_retry")
+            self.assertEqual(snap["fail_streak"], 1)
+            self.assertEqual(adapter.switch_calls, [])
+            # Step 2: threshold reached -> failover to fastest healthy standby
+            snap = ctl.step(prof, "sing-box", True, now_ts=1030.0)
+            self.assertEqual(snap["state_mode"], "running")
+            self.assertEqual(snap["current_node"], "JP-03")
+            self.assertEqual(snap["current_delay_ms"], 80)
+            self.assertEqual(snap["fail_streak"], 0)
+            self.assertEqual(adapter.switch_calls, [("smart-select", "JP-03")])
+            self.assertEqual(snap["logs"][-1]["event"], "failover")
+            # Decision engine must never rewrite the gateway profile
+            self.assertEqual(m_save.call_count, 0)
+
+    def test_controller_comfort_zone_silence(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+        clock = [1000.0]
+        adapter = self._FakeAdapter(probe_results={"HK-01": (100, "clash_http"), "SG-02": (30, "clash_http"), "JP-03": (40, "clash_http")})
+        prof, ctl = self._controller(nodes, clock, adapter=adapter)
+        for i, ts in enumerate((1000.0, 1060.0, 1120.0)):
+            snap = ctl.step(prof, "sing-box", True, now_ts=ts)
+            self.assertEqual(snap["state_mode"], "comfort_silent", f"step {i}")
+            self.assertEqual(snap["current_node"], "HK-01")
+        # Comfort zone (<= 130 ms) must never probe the pool
+        self.assertEqual(adapter.probe_pool_calls, 0)
+        self.assertEqual(adapter.switch_calls, [])
+
+    def test_controller_high_bandwidth_silence(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+        clock = [1000.0]
+        adapter = self._FakeAdapter(probe_results={"HK-01": (250, "clash_http"), "SG-02": (30, "clash_http"), "JP-03": (40, "clash_http")})
+        prof, ctl = self._controller(nodes, clock, adapter=adapter)
+        # Step 1: seed traffic counter (comfort-silent, 100 ms)
+        adapter.probe_results["HK-01"] = (100, "clash_http")
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0)
+        self.assertEqual(snap["state_mode"], "comfort_silent")
+        # Step 2: 10 MiB in 10 s = 1024 KB/s >= 512 KB/s threshold, even at 250 ms delay
+        adapter.probe_results["HK-01"] = (250, "clash_http")
+        adapter.snap["total_bytes"] = 10 * 1024 * 1024
+        snap = ctl.step(prof, "sing-box", True, now_ts=1010.0)
+        self.assertEqual(snap["state_mode"], "bw_silent")
+        self.assertGreaterEqual(snap["bw_kbps"], 512)
+        self.assertEqual(adapter.probe_pool_calls, 0)
+        self.assertEqual(adapter.switch_calls, [])
+        self.assertEqual(snap["win_streak"], 0)
+        self.assertEqual(snap["win_candidate"], "")
+        # Rate-limited info log: at most one per 60 s
+        info_logs = [e for e in snap["logs"] if e["event"] == "info"]
+        self.assertEqual(len(info_logs), 1)
+        adapter.snap["total_bytes"] = 20 * 1024 * 1024  # keep ~1024 KB/s flowing
+        snap = ctl.step(prof, "sing-box", True, now_ts=1020.0)
+        self.assertEqual(snap["state_mode"], "bw_silent")
+        self.assertEqual(len([e for e in snap["logs"] if e["event"] == "info"]), 1)
+        self.assertEqual(adapter.probe_pool_calls, 0)
+
+    def test_controller_latency_hysteresis_dual_threshold(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+
+        def mk(hk_ms, sg_ms, jp_ms):
+            adapter = self._FakeAdapter(probe_results={
+                "HK-01": (hk_ms, "clash_http"),
+                "SG-02": (sg_ms, "clash_http"),
+                "JP-03": (jp_ms, "clash_http"),
+            })
+            prof, ctl = self._controller(nodes, [1000.0], adapter=adapter, optimize_interval_sec=60)
+            return prof, ctl, adapter
+
+        # Qualifying: 250 -> 150 ms = -100 ms (-40%) meets both >=60ms and >=35%;
+        # 2 consecutive wins required.
+        prof, ctl, adapter = mk(250, 150, 200)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True)
+        self.assertEqual(snap["state_mode"], "optimizing")
+        self.assertEqual(snap["win_candidate"], "SG-02")
+        self.assertEqual(snap["win_streak"], 1)
+        self.assertEqual(adapter.switch_calls, [])  # hold at 1st win
+        self.assertEqual(snap["logs"][-1]["event"], "hysteresis_hold")
+        snap = ctl.step(prof, "sing-box", True, now_ts=1120.0, force_optimize=True)
+        self.assertEqual(snap["state_mode"], "running")
+        self.assertEqual(adapter.switch_calls, [("smart-select", "SG-02")])
+        self.assertEqual(snap["current_node"], "SG-02")
+        self.assertEqual(snap["logs"][-1]["event"], "optimize_switch")
+
+        # Reject: absolute gain 40 ms < improve_ms 60
+        prof, ctl, adapter = mk(100, 60, 80)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True)
+        self.assertEqual(snap["state_mode"], "running")
+        self.assertEqual(snap["win_candidate"], "")
+        self.assertEqual(snap["win_streak"], 0)
+        self.assertEqual(adapter.switch_calls, [])
+
+        # Reject: relative gain 30% < improve_percent 35 (absolute gain 300 ms would pass alone)
+        prof, ctl, adapter = mk(1000, 700, 900)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True)
+        self.assertEqual(snap["state_mode"], "running")
+        self.assertEqual(adapter.switch_calls, [])
+
+        # A single qualifying win then a disqualifying one resets the streak
+        prof, ctl, adapter = mk(250, 150, 200)
+        ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True)
+        self.assertEqual(ctl.win_streak, 1)
+        adapter.probe_results["SG-02"] = (230, "clash_http")  # best becomes JP-03 200 ms: -50 ms < 60
+        snap = ctl.step(prof, "sing-box", True, now_ts=1120.0, force_optimize=True)
+        self.assertEqual(snap["win_candidate"], "")
+        self.assertEqual(snap["win_streak"], 0)
+        self.assertEqual(adapter.switch_calls, [])
+
+    def test_controller_failover_sticky_strategy(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+        clock = [1000.0]
+        adapter = self._FakeAdapter(probe_results={
+            "HK-01": (200, "clash_http"),
+            "SG-02": (100, "clash_http"),
+            "JP-03": (90, "clash_http"),
+        })
+        prof, ctl = self._controller(nodes, clock, adapter=adapter, strategy="failover_sticky",
+                                     health_interval_sec=30, failback_stable_rounds=3)
+        # Baseline is the slow node but sticky mode never abandons it for a faster standby
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0)
+        self.assertEqual(snap["state_mode"], "comfort_silent")
+        self.assertEqual(snap["current_node"], "HK-01")
+        self.assertEqual(adapter.probe_pool_calls, 0)
+        self.assertEqual(adapter.switch_calls, [])
+
+        # Outage: baseline dies -> failover to fastest standby after fail_threshold
+        adapter.probe_results["HK-01"] = (None, "clash_http")
+        snap = ctl.step(prof, "sing-box", True, now_ts=1030.0)
+        self.assertEqual(snap["state_mode"], "probing_retry")
+        snap = ctl.step(prof, "sing-box", True, now_ts=1060.0)
+        self.assertEqual(snap["current_node"], "JP-03")
+        self.assertEqual(adapter.switch_calls[-1], ("smart-select", "JP-03"))
+        self.assertEqual(snap["logs"][-1]["event"], "failover")
+
+        # Standby active while baseline health is re-checked every health_interval_sec
+        adapter.probe_results["HK-01"] = (200, "clash_http")  # healthy but slower
+        for ts in (1090.0, 1120.0):
+            snap = ctl.step(prof, "sing-box", True, now_ts=ts)
+            self.assertEqual(snap["state_mode"], "standby_active")
+            self.assertEqual(snap["current_node"], "JP-03")
+        self.assertEqual(len(adapter.switch_calls), 1)
+
+        # 3rd healthy baseline round (failback_stable_rounds=3) -> fail back to baseline
+        snap = ctl.step(prof, "sing-box", True, now_ts=1150.0)
+        self.assertEqual(snap["state_mode"], "comfort_silent")
+        self.assertEqual(snap["current_node"], "HK-01")
+        self.assertEqual(snap["failback_streak"], 0)
+        self.assertEqual(adapter.switch_calls[-1], ("smart-select", "HK-01"))
+        self.assertEqual(snap["logs"][-1]["event"], "failback")
+
+        # Unhealthy baseline resets the failback streak
+        adapter.probe_results["HK-01"] = (None, "clash_http")
+        adapter.snap["active_node"] = "JP-03"
+        snap = ctl.step(prof, "sing-box", True, now_ts=1180.0)
+        self.assertEqual(snap["state_mode"], "standby_active")
+        self.assertEqual(snap["failback_streak"], 0)
+
+    def test_controller_gate_states(self):
+        nodes = [self._node("HK-01"), self._node("SG-02")]
+        clock = [1000.0]
+        adapter = self._FakeAdapter()
+        prof, ctl = self._controller(nodes, clock, adapter=adapter, enabled=False)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0)
+        self.assertEqual(snap["state_mode"], "disabled")
+        prof["smart_select"]["enabled"] = True
+        snap = ctl.step(prof, "sing-box", False, now_ts=1000.0)
+        self.assertEqual(snap["state_mode"], "stopped")
+        prof["nodes"] = [self._node("官网发布")]
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0)
+        self.assertEqual(snap["state_mode"], "no_candidates")
+        self.assertEqual(adapter.probe_node_calls, [])
+        self.assertEqual(adapter.probe_pool_calls, 0)
+        self.assertEqual(adapter.switch_calls, [])
+
+    def test_controller_step_records_delays_streams_progress_and_summarizes(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+        adapter = self._FakeAdapter(probe_results={
+            "HK-01": (200, "clash_http"),
+            "SG-02": (250, "clash_http"),
+            "JP-03": (300, "clash_http"),
+        })
+        prof, ctl = self._controller(nodes, [1000.0], adapter=adapter)
+        seen = []
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True,
+                        on_progress=lambda s: seen.append((s["probing"]["active"], s["probing"]["done"])))
+        # Step 4: the active-node probe result is ALWAYS recorded in node_delays
+        self.assertEqual(ctl.node_delays["HK-01"], {"delay_ms": 200, "method": "clash_http", "ts": 1000.0})
+        # Progress streams: starts at (active, 0), climbs 1..3, all while active
+        self.assertEqual([d for a, d in seen], [0, 1, 2, 3])
+        self.assertTrue(all(a for a, d in seen))
+        # Returned snapshot always shows probing finished (active reset before return)
+        self.assertFalse(snap["probing"]["active"])
+        self.assertEqual(snap["probing"]["done"], 3)
+        self.assertEqual(snap["probing"]["total"], 3)
+        # Current node is the fastest -> probe_summary says so; nothing switched
+        summaries = [e for e in snap["logs"] if e["event"] == "probe_summary"]
+        self.assertEqual(len(summaries), 1)
+        self.assertIn("3/3 reachable", summaries[0]["message"])
+        self.assertIn("current node is fastest", summaries[0]["message"])
+        self.assertEqual(snap["current_node"], "HK-01")
+        self.assertEqual(adapter.switch_calls, [])
+
+    def test_controller_latency_probe_summary_and_suppression(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+
+        # (a) gain below both thresholds -> probe_summary explains the hold
+        adapter = self._FakeAdapter(probe_results={
+            "HK-01": (250, "clash_http"), "SG-02": (200, "clash_http"), "JP-03": (None, "clash_http"),
+        })
+        prof, ctl = self._controller(nodes, [1000.0], adapter=adapter)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True)
+        summaries = [e for e in snap["logs"] if e["event"] == "probe_summary"]
+        self.assertEqual(len(summaries), 1)
+        self.assertIn("2/3 reachable", summaries[0]["message"])
+        self.assertIn("'HK-01' (250 ms)", summaries[0]["message"])
+        self.assertIn("'SG-02' (200 ms)", summaries[0]["message"])
+        self.assertIn("gain 50 ms / 20% below threshold 60 ms / 35%", summaries[0]["message"])
+        self.assertEqual(snap["state_mode"], "running")
+
+        # (b) qualifying winner -> hysteresis_hold logged; probe_summary suppressed
+        adapter = self._FakeAdapter(probe_results={
+            "HK-01": (250, "clash_http"), "SG-02": (150, "clash_http"), "JP-03": (300, "clash_http"),
+        })
+        prof, ctl = self._controller(nodes, [1000.0], adapter=adapter, optimize_interval_sec=60)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True)
+        events = [e["event"] for e in snap["logs"]]
+        self.assertIn("hysteresis_hold", events)
+        self.assertNotIn("probe_summary", events)
+        # (c) second qualifying round switches -> optimize_switch logged; summary suppressed
+        snap = ctl.step(prof, "sing-box", True, now_ts=1120.0, force_optimize=True)
+        events = [e["event"] for e in snap["logs"]]
+        self.assertIn("optimize_switch", events)
+        self.assertNotIn("probe_summary", events)
+        self.assertEqual(adapter.switch_calls, [("smart-select", "SG-02")])
+
+    def test_controller_sticky_force_optimize_pool_check(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+
+        # Without force_optimize the baseline stays put and the pool is untouched
+        adapter = self._FakeAdapter(probe_results={"HK-01": (200, "c"), "SG-02": (120, "c"), "JP-03": (90, "c")})
+        prof, ctl = self._controller(nodes, [1000.0], adapter=adapter, strategy="failover_sticky")
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0)
+        self.assertEqual(snap["state_mode"], "comfort_silent")
+        self.assertEqual(adapter.probe_pool_calls, 0)
+        self.assertNotIn("probe_summary", [e["event"] for e in snap["logs"]])
+
+        # force_optimize: pool re-probed (streaming progress), current node pinned on baseline
+        seen = []
+        snap = ctl.step(prof, "sing-box", True, now_ts=1060.0, force_optimize=True,
+                        on_progress=lambda s: seen.append(s["probing"]["done"]))
+        self.assertEqual(adapter.probe_pool_calls, 1)
+        self.assertEqual(snap["state_mode"], "comfort_silent")
+        self.assertEqual(snap["current_node"], "HK-01")
+        self.assertEqual(adapter.switch_calls, [])
+        self.assertEqual(set(ctl.node_delays), {"HK-01", "SG-02", "JP-03"})
+        self.assertIn(0, seen)  # progress streamed from 0 up to total
+        summaries = [e for e in snap["logs"] if e["event"] == "probe_summary"]
+        self.assertEqual(len(summaries), 1)
+        self.assertIn("Sticky check: baseline 'HK-01' healthy (200 ms)", summaries[0]["message"])
+        self.assertIn("3/3 reachable, fastest 'JP-03' (90 ms)", summaries[0]["message"])
+
+        # 0 reachable pool -> summary stays clean, baseline still pinned
+        class _DeadPoolAdapter(self._FakeAdapter):
+            def probe_pool(self, engine, api_base, candidate_nodes, probe_url, timeout_ms,
+                           snap_nodes=None, force_active=False, on_progress=None):
+                self.probe_pool_calls += 1
+                out = {}
+                tags = []
+                for n in candidate_nodes or []:
+                    tag = n if isinstance(n, str) else str((n or {}).get("tag") or "")
+                    tags.append(tag)
+                    out[tag] = (None, "clash_http")
+                if callable(on_progress):
+                    for i, tag in enumerate(tags, 1):
+                        on_progress(i, len(tags), tag, None, "clash_http")
+                return out
+
+        adapter = _DeadPoolAdapter(probe_results={"HK-01": (200, "c")})
+        prof, ctl = self._controller(nodes, [1000.0], adapter=adapter, strategy="failover_sticky")
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True)
+        summaries = [e for e in snap["logs"] if e["event"] == "probe_summary"]
+        self.assertEqual(len(summaries), 1)
+        self.assertIn("0/3 reachable", summaries[0]["message"])
+        self.assertEqual(snap["current_node"], "HK-01")
+        self.assertEqual(snap["state_mode"], "comfort_silent")
+
+    def test_controller_switch_failures_mirrored_into_logs(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+
+        class _SwitchFailAdapter(self._FakeAdapter):
+            def __init__(self, *a, **kw):
+                super().__init__(*a, **kw)
+                self.fail_tags = set()
+            def switch_node(self, engine, api_base, group_tag, node_tag):
+                if node_tag in self.fail_tags:
+                    raise RuntimeError("engine api down")
+                super().switch_node(engine, api_base, group_tag, node_tag)
+
+        # (a) failover switch failure -> warn log + probing_retry
+        adapter = _SwitchFailAdapter(probe_results={"HK-01": (None, "c"), "SG-02": (100, "c"), "JP-03": (80, "c")})
+        adapter.fail_tags.add("JP-03")
+        prof, ctl = self._controller(nodes, [1000.0], adapter=adapter)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True)
+        warns = [e for e in snap["logs"] if e["event"] == "warn"]
+        self.assertTrue(any("Failover switch to 'JP-03' failed" in e["message"] for e in warns))
+        self.assertEqual(snap["state_mode"], "probing_retry")
+
+        # (b) no healthy standby -> warn log
+        adapter = _SwitchFailAdapter(probe_results={t: (None, "c") for t in ("HK-01", "SG-02", "JP-03")})
+        prof, ctl = self._controller(nodes, [1000.0], adapter=adapter)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True)
+        warns = [e for e in snap["logs"] if e["event"] == "warn"]
+        self.assertTrue(any("no healthy standby found" in e["message"] for e in warns))
+
+        # (c) optimize switch failure -> warn log after 2 qualifying wins
+        adapter = _SwitchFailAdapter(probe_results={"HK-01": (250, "c"), "SG-02": (150, "c"), "JP-03": (300, "c")})
+        adapter.fail_tags.add("SG-02")
+        prof, ctl = self._controller(nodes, [1000.0], adapter=adapter, optimize_interval_sec=60)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True)
+        self.assertEqual(ctl.win_streak, 1)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1120.0, force_optimize=True)
+        warns = [e for e in snap["logs"] if e["event"] == "warn"]
+        self.assertTrue(any("Optimize switch to 'SG-02' failed" in e["message"] for e in warns))
+        self.assertEqual(snap["state_mode"], "optimizing")
+
+        # (d) failback switch failure -> warn log + standby_active
+        adapter = _SwitchFailAdapter(probe_results={"HK-01": (100, "c"), "JP-03": (90, "c")})
+        adapter.fail_tags.add("HK-01")
+        adapter.snap["active_node"] = "JP-03"
+        prof, ctl = self._controller(nodes, [1000.0], adapter=adapter, strategy="failover_sticky",
+                                     failback_stable_rounds=1)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0)
+        warns = [e for e in snap["logs"] if e["event"] == "warn"]
+        self.assertTrue(any("Failback switch to 'HK-01' failed" in e["message"] for e in warns))
+        self.assertEqual(snap["state_mode"], "standby_active")
+
+    def test_controller_logs_bounded(self):
+        import logging
+        ctl = gw_smartselect.SmartSelectController(adapter=self._FakeAdapter())
+        lg = logging.getLogger("appliance.gw_smartselect")
+        old_level = lg.level
+        lg.setLevel(logging.ERROR)  # keep 200 synthetic entries out of the test log
+        try:
+            for i in range(200):
+                ctl._log("tick", f"entry {i}", now=1000.0 + i)
+        finally:
+            lg.setLevel(old_level)
+        self.assertEqual(len(ctl.logs), gw_smartselect.MAX_LOG_ENTRIES)
+        self.assertEqual(ctl.logs[-1]["event"], "tick")
+        self.assertEqual(ctl.logs[0]["event"], "tick")  # deque evicted oldest first
+
+    # ------------------------------------------------------------------ adapter
+    def test_mirage_adapter_snapshot_probe_and_switch(self):
+        calls = []
+
+        def fake_http(url, method="GET", body=None, timeout=4.0):
+            calls.append((url, method, body))
+            if url.endswith("/api/proxies"):
+                return {"groups": [{
+                    "tag": "smart-select",
+                    "now": "m-hk",
+                    "members": [
+                        {"tag": "m-hk", "healthy": True, "rtt_ms": 45},
+                        {"tag": "m-sg", "healthy": False, "rtt_ms": None},
+                        {"tag": "m-jp", "healthy": True, "delay_ms": 77},
+                    ],
+                }]}
+            if url.endswith("/api/overview"):
+                return {"tx_bytes": 1000, "rx_bytes": 2000}
+            raise AssertionError(f"unexpected url {url}")
+
+        adapter = gw_smartselect.SmartSelectAdapter()
+        with mock.patch.object(gw_telemetry, "_http_json", side_effect=fake_http):
+            snap = adapter.read_runtime_snapshot("mirage-rs", "http://127.0.0.1:9090", "smart-select")
+        self.assertEqual(snap["active_node"], "m-hk")
+        self.assertEqual(snap["total_bytes"], 3000)
+        self.assertEqual(snap["nodes"]["m-hk"], {"alive": True, "delay_ms": 45})
+        self.assertEqual(snap["nodes"]["m-sg"], {"alive": False, "delay_ms": None})
+        self.assertEqual(snap["nodes"]["m-jp"], {"alive": True, "delay_ms": 77})
+
+        # upload/download fallback field names
+        with mock.patch.object(gw_telemetry, "_http_json", side_effect=lambda url, **kw: (
+            {"groups": []} if url.endswith("/api/proxies") else {"upload_bytes": 5, "download_bytes": 7}
+        )):
+            snap2 = adapter.read_runtime_snapshot("mirage-rs", "http://x", "smart-select")
+        self.assertEqual(snap2["total_bytes"], 12)
+
+        # Healthy snapshot RTT reuse -> no probe call at all
+        with mock.patch.object(gw_telemetry, "_probe_via_ephemeral_mirage") as m_eph, \
+             mock.patch.object(gw_telemetry, "_tcping_ms") as m_tcp:
+            res = adapter.probe_node("mirage-rs", "http://x", {"type": "mirage", "tag": "m-hk"},
+                                     "https://www.gstatic.com/generate_204", 4000,
+                                     snap_nodes={"m-hk": {"alive": True, "delay_ms": 42}})
+        self.assertEqual(res, (42, "mirage_api"))
+        m_eph.assert_not_called()
+        m_tcp.assert_not_called()
+
+        # Unhealthy/missing snapshot -> native mirage ephemeral probe
+        with mock.patch.object(gw_telemetry, "_probe_via_ephemeral_mirage", return_value={"m-x": 123}) as m_eph:
+            res = adapter.probe_node("mirage-rs", "http://x", {"type": "mirage", "tag": "m-x"},
+                                     "https://www.gstatic.com/generate_204", 4000, snap_nodes={})
+        self.assertEqual(res, (123, "mirage_test"))
+        m_eph.assert_called_once()
+        # force_active bypasses healthy RTT reuse
+        with mock.patch.object(gw_telemetry, "_probe_via_ephemeral_mirage", return_value={"m-hk": 31}):
+            res = adapter.probe_node("mirage-rs", "http://x", {"type": "mirage", "tag": "m-hk"},
+                                     "https://www.gstatic.com/generate_204", 4000,
+                                     snap_nodes={"m-hk": {"alive": True, "delay_ms": 42}}, force_active=True)
+        self.assertEqual(res, (31, "mirage_test"))
+
+        # Non-mirage type -> TCPing fallback
+        with mock.patch.object(gw_telemetry, "_tcping_ms", return_value=55) as m_tcp:
+            res = adapter.probe_node("mirage-rs", "http://x", {"type": "shadowsocks", "tag": "ss-1", "server": "1.2.3.4", "server_port": 8388},
+                                     "https://www.gstatic.com/generate_204", 4000, snap_nodes={})
+        self.assertEqual(res, (55, "tcping"))
+        m_tcp.assert_called_once()
+
+        # probe_pool reuses healthy RTTs and caps active probes (2 workers)
+        with mock.patch.object(gw_telemetry, "_probe_via_ephemeral_mirage", return_value={}) as m_eph:
+            out = adapter.probe_pool("mirage-rs", "http://x", [
+                {"type": "mirage", "tag": "m-hk"},
+                {"type": "mirage", "tag": "m-sg"},
+            ], "https://www.gstatic.com/generate_204", 4000,
+                snap_nodes={"m-hk": {"alive": True, "delay_ms": 42}, "m-sg": {"alive": False}})
+        self.assertEqual(out["m-hk"], (42, "mirage_api"))
+        self.assertEqual(m_eph.call_count, 1)  # only the unhealthy one probed
+
+        # sing-box engine path uses the live Clash API delay test (detail variant)
+        with mock.patch.object(gw_telemetry, "_probe_clash_delay_detail", return_value=(88, "")) as m_cd:
+            res = adapter.probe_node("sing-box", "http://x", {"type": "shadowsocks", "tag": "HK-01"},
+                                     "https://www.gstatic.com/generate_204", 4000)
+        self.assertEqual(res, (88, "clash_http"))
+        m_cd.assert_called_once()
+        # Failure reasons other than timeout/bad_delay must be mirrored as warnings
+        with mock.patch.object(gw_telemetry, "_probe_clash_delay_detail", return_value=(None, "http_502")), \
+             self.assertLogs("appliance.gw_smartselect", level="WARNING") as cm:
+            res = adapter.probe_node("sing-box", "http://x", {"type": "shadowsocks", "tag": "HK-01"},
+                                     "https://www.gstatic.com/generate_204", 4000)
+        self.assertEqual(res, (None, "clash_http"))
+        self.assertTrue(any("http_502" in m for m in cm.output))
+        # timeout / bad_delay are benign: no warning, result still (None, "clash_http")
+        with mock.patch.object(gw_telemetry, "_probe_clash_delay_detail", return_value=(None, "timeout")), \
+             self.assertNoLogs("appliance.gw_smartselect", level="WARNING"):
+            res = adapter.probe_node("sing-box", "http://x", {"type": "shadowsocks", "tag": "HK-01"},
+                                     "https://www.gstatic.com/generate_204", 4000)
+        self.assertEqual(res, (None, "clash_http"))
+
+        # Hot-switch APIs (runtime only — never touches profile.json)
+        with mock.patch.object(gw_telemetry, "_http_json") as m_http, \
+             mock.patch.object(gw_profile, "save_gateway_profile") as m_save:
+            adapter.switch_node("sing-box", "http://127.0.0.1:9090", "smart select", "HK 01")
+            url, method, body = m_http.call_args[0][0], m_http.call_args[1]["method"], m_http.call_args[1]["body"]
+            self.assertEqual(url, "http://127.0.0.1:9090/proxies/smart%20select")
+            self.assertEqual(method, "PUT")
+            self.assertEqual(body, {"name": "HK 01"})
+            adapter.switch_node("mirage-rs", "http://127.0.0.1:9090", "smart-select", "m-hk")
+            url, method, body = m_http.call_args[0][0], m_http.call_args[1]["method"], m_http.call_args[1]["body"]
+            self.assertEqual(url, "http://127.0.0.1:9090/api/proxies/select")
+            self.assertEqual(method, "POST")
+            self.assertEqual(body, {"group": "smart-select", "selected": "m-hk"})
+            self.assertEqual(m_save.call_count, 0)
+
+    # ------------------------------------------------------------------ probe detail & progress
+    def test_probe_clash_delay_detail_reasons(self):
+        import urllib.error as _ue
+
+        def run(side):
+            with mock.patch.object(gw_telemetry, "_http_json", side_effect=side):
+                return gw_telemetry._probe_clash_delay_detail("http://127.0.0.1:9090", "HK-01",
+                                                              "http://x/generate_204", 4000)
+
+        # valid positive delay -> (ms, "")
+        self.assertEqual(run(lambda *a, **k: {"delay": 123.7}), (123, ""))
+        # HTTP 404 vs other HTTP errors
+        self.assertEqual(run(_ue.HTTPError("http://x", 404, "Not Found", {}, None)), (None, "http_404"))
+        self.assertEqual(run(_ue.HTTPError("http://x", 502, "Bad Gateway", {}, None)), (None, "http_502"))
+        self.assertEqual(run(_ue.HTTPError("http://x", 504, "Gateway Timeout", {}, None)), (None, "http_504"))
+        # connection refused (URLError-wrapped)
+        self.assertEqual(run(_ue.URLError(ConnectionRefusedError(111, "Connection refused"))), (None, "conn_refused"))
+        # timeouts (raw + URLError-wrapped)
+        self.assertEqual(run(TimeoutError("timed out")), (None, "timeout"))
+        self.assertEqual(run(_ue.URLError(TimeoutError("timed out"))), (None, "timeout"))
+        # 200 OK but no positive numeric delay
+        self.assertEqual(run(lambda *a, **k: {"delay": 0}), (None, "bad_delay"))
+        self.assertEqual(run(lambda *a, **k: {"delay": "abc"}), (None, "bad_delay"))
+        self.assertEqual(run(lambda *a, **k: {}), (None, "bad_delay"))
+        # anything else
+        self.assertEqual(run(ValueError("boom")), (None, "error"))
+        # legacy wrapper keeps the int|None contract
+        with mock.patch.object(gw_telemetry, "_probe_clash_delay_detail", return_value=(55, "")) as m_d:
+            self.assertEqual(gw_telemetry._probe_clash_delay("http://x", "t", "u", 1000), 55)
+            m_d.assert_called_once_with("http://x", "t", "u", 1000)
+        with mock.patch.object(gw_telemetry, "_probe_clash_delay_detail", return_value=(None, "timeout")):
+            self.assertIsNone(gw_telemetry._probe_clash_delay("http://x", "t", "u", 1000))
+
+    def test_probe_pool_streams_on_progress(self):
+        adapter = gw_smartselect.SmartSelectAdapter()
+        nodes = [{"type": "shadowsocks", "tag": t, "server": "10.0.0.1", "server_port": 8388}
+                 for t in ("HK-01", "SG-02", "JP-03")]
+        delays = {"HK-01": 120, "SG-02": 80, "JP-03": None}
+        seen = []
+
+        def fake_detail(base, tag, test_url, timeout_ms):
+            ms = delays[tag]
+            return (ms, "" if ms is not None else "timeout")
+
+        with mock.patch.object(gw_telemetry, "_probe_clash_delay_detail", side_effect=fake_detail):
+            res = adapter.probe_pool("sing-box", "http://127.0.0.1:9090", nodes, "http://x/g204", 4000,
+                                     on_progress=lambda d, t, tag, ms, m: seen.append((d, t, tag, ms, m)))
+        self.assertEqual(res["HK-01"], (120, "clash_http"))
+        self.assertEqual(res["JP-03"], (None, "clash_http"))
+        self.assertEqual(len(seen), 3)
+        # done climbs 1..3 against the FULL candidate count, one event per tag
+        # (as_completed order is nondeterministic -> compare as sets)
+        self.assertEqual(sorted(d for d, t, tag, ms, m in seen), [1, 2, 3])
+        self.assertEqual({tag for d, t, tag, ms, m in seen}, {"HK-01", "SG-02", "JP-03"})
+        self.assertTrue(all(t == 3 for d, t, tag, ms, m in seen))
+        self.assertTrue(all(m == "clash_http" for d, t, tag, ms, m in seen))
+
+        # mirage-rs: cached healthy RTTs ALSO stream progress alongside live probes
+        seen2 = []
+        with mock.patch.object(gw_telemetry, "_probe_via_ephemeral_mirage", return_value={"m-sg": 66}):
+            res2 = adapter.probe_pool("mirage-rs", "http://x",
+                                      [{"type": "mirage", "tag": "m-hk"}, {"type": "mirage", "tag": "m-sg"}],
+                                      "http://x/g204", 4000,
+                                      snap_nodes={"m-hk": {"alive": True, "delay_ms": 42}, "m-sg": {"alive": False}},
+                                      on_progress=lambda d, t, tag, ms, m: seen2.append((d, t, tag, ms, m)))
+        self.assertEqual(res2["m-hk"], (42, "mirage_api"))
+        self.assertEqual(res2["m-sg"], (66, "mirage_test"))
+        self.assertEqual(len(seen2), 2)
+        # cached RTT fires first (done=1), then the live probe (done=2); total=2
+        self.assertEqual([(d, tag, ms) for d, t, tag, ms, m in seen2], [(1, "m-hk", 42), (2, "m-sg", 66)])
+        self.assertEqual({m for d, t, tag, ms, m in seen2}, {"mirage_api", "mirage_test"})
+
+    def test_probe_via_ephemeral_singbox_on_progress(self):
+        """Ephemeral sing-box probing streams on_progress(done, total, tag, ms, 'http_ephemeral')."""
+
+        class _FakeProc:
+            def __init__(self):
+                self.stderr = None
+                self._rc = None
+            def poll(self):
+                return self._rc
+            def terminate(self):
+                self._rc = 0
+            def wait(self, timeout=None):
+                return 0
+            def kill(self):
+                self._rc = -9
+
+        def fake_http_json(url, method="GET", body=None, timeout=4.0):
+            # /proxies/<tag>/delay -> deterministic delays per tag
+            import urllib.parse as _up
+            tag = _up.unquote(url.split("/proxies/")[1].split("/")[0])
+            return {"delay": {"HK-01": 120, "SG-02": 80}.get(tag, 50)}
+
+        seen = []
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "sing-box"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            with mock.patch.object(gw_binaries, "SINGBOX_LOCAL_BIN", fake_bin), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LEGACY_BIN", fake_bin), \
+                 mock.patch.object(gw_binaries, "get_binary_info", return_value={"installed": True, "version": "1.14.0"}), \
+                 mock.patch.object(gw_telemetry, "_http_json", side_effect=fake_http_json), \
+                 mock.patch.object(gw_telemetry, "_alloc_free_loopback_port", return_value=39999), \
+                 mock.patch.object(gw_telemetry.socket, "create_connection") as m_conn, \
+                 mock.patch.object(gw_telemetry.subprocess, "Popen", return_value=_FakeProc()):
+                # readiness loop: first create_connection succeeds -> Clash API "up"
+                # (the loop uses it as a context manager, so return a MagicMock)
+                m_conn.side_effect = [mock.MagicMock()] + [OSError("x")] * 50
+                res, err = gw_telemetry._probe_via_ephemeral_singbox(
+                    [{"type": "shadowsocks", "tag": "HK-01", "server": "10.0.0.1", "server_port": 8388},
+                     {"type": "shadowsocks", "tag": "SG-02", "server": "10.0.0.2", "server_port": 8388}],
+                    [], "http://x/g204", 4000,
+                    on_progress=lambda d, t, tag, ms, m: seen.append((d, t, tag, ms, m)))
+        self.assertEqual(err, "")
+        self.assertEqual(res, {"HK-01": 120, "SG-02": 80})
+        self.assertEqual(len(seen), 2)
+        self.assertEqual({(d, tag) for d, t, tag, ms, m in seen}, {(1, "HK-01"), (2, "SG-02")})
+        self.assertTrue(all(t == 2 for d, t, tag, ms, m in seen))
+        self.assertTrue(all(m == "http_ephemeral" for d, t, tag, ms, m in seen))
+
+    # ------------------------------------------------------------------ preview probe pool
+    def test_probe_preview_pool_offline_singbox_ephemeral(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+        prof = self._profile(nodes)
+        adapter = gw_smartselect.SmartSelectAdapter()
+        seen = []
+        delays = {"HK-01": 120, "SG-02": 80, "JP-03": 200}
+
+        def fake_ephem(probe_nodes, all_nodes, test_url, timeout_ms, on_progress=None):
+            out = {}
+            for i, n in enumerate(probe_nodes, 1):
+                tag = str(n.get("tag"))
+                out[tag] = delays[tag]
+                if callable(on_progress):
+                    on_progress(i, len(probe_nodes), tag, out[tag], "http_ephemeral")
+            return out, ""
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "sing-box"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            with mock.patch.object(gw_binaries, "SINGBOX_LOCAL_BIN", fake_bin), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LEGACY_BIN", fake_bin), \
+                 mock.patch.object(gw_telemetry, "_probe_via_ephemeral_singbox", side_effect=fake_ephem) as m_eph:
+                res = adapter.probe_preview_pool("sing-box", prof, ["HK-01", "SG-02", "JP-03"],
+                                                 "http://x/g204", 4000, False,
+                                                 on_progress=lambda d, t, tag, ms, m: seen.append((d, t, tag, ms, m)))
+        self.assertEqual(res, {"HK-01": (120, "http_ephemeral"), "SG-02": (80, "http_ephemeral"),
+                               "JP-03": (200, "http_ephemeral")})
+        m_eph.assert_called_once()
+        # offline engine: the ephemeral probe receives the profile's full node list for detours
+        self.assertEqual([n["tag"] for n in m_eph.call_args[0][0]], ["HK-01", "SG-02", "JP-03"])
+        self.assertEqual([n["tag"] for n in m_eph.call_args[0][1]], ["HK-01", "SG-02", "JP-03"])
+        # cumulative progress 1..3 against total 3, method http_ephemeral
+        self.assertEqual([d for d, t, tag, ms, m in seen], [1, 2, 3])
+        self.assertTrue(all(t == 3 for d, t, tag, ms, m in seen))
+        self.assertTrue(all(m == "http_ephemeral" for d, t, tag, ms, m in seen))
+
+    def test_probe_preview_pool_offline_singbox_no_binary_tcping(self):
+        nodes = [self._node("HK-01"), self._node("SG-02")]
+        prof = self._profile(nodes)
+        adapter = gw_smartselect.SmartSelectAdapter()
+        seen = []
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "no-sing-box"
+            with mock.patch.object(gw_binaries, "SINGBOX_LOCAL_BIN", missing), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LEGACY_BIN", missing), \
+                 mock.patch.object(gw_telemetry, "_tcping_ms",
+                                   side_effect=lambda h, p, timeout_s=3.0: 33 if h.endswith("hk-01.example.com") else 44):
+                res = adapter.probe_preview_pool("sing-box", prof, ["HK-01", "SG-02"],
+                                                 "http://x/g204", 4000, False,
+                                                 on_progress=lambda d, t, tag, ms, m: seen.append((d, tag, ms, m)))
+        self.assertEqual(res["HK-01"], (33, "tcping"))
+        self.assertEqual(res["SG-02"], (44, "tcping"))
+        self.assertEqual([d for d, tag, ms, m in seen], [1, 2])
+        self.assertTrue(all(m == "tcping" for d, tag, ms, m in seen))
+
+    def test_probe_preview_pool_offline_mirage(self):
+        mr_nodes = [
+            {"type": "mirage", "tag": "m-hk", "server": "hk.m.example", "server_port": 8443, "password": "x"},
+            {"type": "shadowsocks", "tag": "ss-fallback", "server": "10.9.0.9", "server_port": 8388,
+             "method": "aes-256-gcm", "password": "s"},
+        ]
+        prof = self._profile(mr_nodes, engine="mirage-rs")
+        adapter = gw_smartselect.SmartSelectAdapter()
+        seen = []
+        with tempfile.TemporaryDirectory() as td:
+            fake_mr = Path(td) / "mirage-rs"
+            fake_mr.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            with mock.patch.object(gw_binaries, "MIRAGE_BIN", fake_mr), \
+                 mock.patch.object(gw_telemetry, "_probe_via_ephemeral_mirage",
+                                   return_value={"m-hk": 55}) as m_eph, \
+                 mock.patch.object(gw_telemetry, "_tcping_ms", return_value=33):
+                res = adapter.probe_preview_pool("mirage-rs", prof, ["m-hk", "ss-fallback"],
+                                                 "http://x/g204", 4000, False,
+                                                 on_progress=lambda d, t, tag, ms, m: seen.append((d, tag, ms, m)))
+        self.assertEqual(res["m-hk"], (55, "mirage_test"))
+        self.assertEqual(res["ss-fallback"], (33, "tcping"))
+        m_eph.assert_called_once()
+        # mirage nodes are probed one-by-one through the ephemeral mirage runner
+        self.assertEqual(m_eph.call_args[0][0][0]["tag"], "m-hk")
+        self.assertEqual([d for d, tag, ms, m in seen], [1, 2])
+        self.assertEqual({m for d, tag, ms, m in seen}, {"mirage_test", "tcping"})
+
+    def test_probe_preview_pool_running_live_and_extra_split(self):
+        nodes = [self._node("HK-01"), self._node("SG-02"), self._node("JP-03")]
+        prof = self._profile(nodes)
+        adapter = gw_smartselect.SmartSelectAdapter()
+        seen = []
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "sing-box"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+
+            def fake_ephem(probe_nodes, all_nodes, test_url, timeout_ms, on_progress=None):
+                out = {}
+                for i, n in enumerate(probe_nodes, 1):
+                    tag = str(n.get("tag"))
+                    out[tag] = 80
+                    if callable(on_progress):
+                        on_progress(i, len(probe_nodes), tag, out[tag], "http_ephemeral")
+                return out, ""
+
+            with mock.patch.object(gw_binaries, "SINGBOX_LOCAL_BIN", fake_bin), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LEGACY_BIN", fake_bin), \
+                 mock.patch.object(adapter, "_snapshot_singbox",
+                                   return_value={"nodes": {"HK-01": {"alive": True, "delay_ms": 120}}}), \
+                 mock.patch.object(gw_telemetry, "_probe_clash_delay_detail", return_value=(120, "")), \
+                 mock.patch.object(gw_telemetry, "_probe_via_ephemeral_singbox", side_effect=fake_ephem):
+                res = adapter.probe_preview_pool("sing-box", prof, ["HK-01", "SG-02", "JP-03"],
+                                                 "http://x/g204", 4000, True,
+                                                 on_progress=lambda d, t, tag, ms, m: seen.append((d, tag, ms, m)))
+        # HK-01 is live-loaded -> Clash API; SG-02/JP-03 extra -> ephemeral sing-box
+        self.assertEqual(res["HK-01"], (120, "clash_http"))
+        self.assertEqual(res["SG-02"], (80, "http_ephemeral"))
+        self.assertEqual(res["JP-03"], (80, "http_ephemeral"))
+        # cumulative progress spans BOTH sub-pools: done climbs 1..3 against total 3
+        self.assertEqual([d for d, tag, ms, m in seen], [1, 2, 3])
+        self.assertEqual(sorted(tag for d, tag, ms, m in seen), ["HK-01", "JP-03", "SG-02"])
+
+    # ------------------------------------------------------------------ state io
+    def test_state_snapshot_write_read_roundtrip(self):
+        import contextlib
+        with tempfile.TemporaryDirectory() as td:
+            state_path = Path(td) / "state.json"
+            with mock.patch.object(gw_smartselect, "STATE_FILE", state_path), \
+                 mock.patch.object(gw_common, "_config_lock", side_effect=lambda: contextlib.nullcontext()):
+                gw_smartselect.write_state_snapshot({"state_mode": "running", "current_node": "HK-01"})
+                self.assertTrue(state_path.is_file())
+                self.assertEqual(state_path.stat().st_mode & 0o777, 0o644)
+                raw = json.loads(state_path.read_text(encoding="utf-8"))
+                self.assertEqual(raw["state_mode"], "running")
+                snap = gw_smartselect.read_state_snapshot()
+                self.assertEqual(snap["current_node"], "HK-01")
+                # Corrupt / missing file -> safe defaults
+                state_path.write_text("{not json", encoding="utf-8")
+                safe = gw_smartselect.read_state_snapshot()
+                self.assertEqual(safe["state_mode"], "idle")
+                state_path.unlink()
+                safe2 = gw_smartselect.read_state_snapshot()
+                self.assertEqual(safe2["candidates"], [])
+
+
+class TestSmartSelectApiAndService(unittest.TestCase):
+    """Stage 2: smart-select daemon script, systemd unit + wants symlink,
+    authenticated Web API routes, and the notify/apply/probe-now API helpers."""
+
+    SYSTEMD_DIR = REPO_ROOT / "config/includes.chroot/etc/systemd/system"
+
+    # ------------------------------------------------------------------ daemon
+    def test_daemon_script_present_executable_and_parses(self):
+        daemon = SBIN_DIR / "appliance-smart-select"
+        self.assertTrue(daemon.is_file())
+        self.assertTrue(os.access(str(daemon), os.X_OK))
+        src = daemon.read_text(encoding="utf-8")
+        self.assertNotIn("\r", src, "daemon script must be pure LF")
+        self.assertTrue(src.startswith("#!/usr/bin/python3"))
+        tree = ast.parse(src)  # syntax gate, never executed here
+        # sys.path bootstrap for the appliance-web library
+        self.assertIn('LIB_DIR = "/usr/local/lib/appliance-web"', src)
+        self.assertIn("sys.path.insert(0, LIB_DIR)", src)
+        # PID lifecycle: publish on startup, remove in finally only when own PID
+        self.assertIn("gw_smartselect.PID_FILE", src)
+        self.assertIn("_write_pid()", src)
+        self.assertIn("_remove_pid()", src)
+        self.assertIn("holder != os.getpid()", src)
+        # All four signals wired to dedicated events
+        for sig in ("SIGTERM", "SIGINT", "SIGHUP", "SIGUSR1"):
+            self.assertIn(sig, src)
+        self.assertIn("stop_event.set()", src)
+        self.assertIn("reload_event.set()", src)
+        self.assertIn("probe_now_event.set()", src)
+        # Loop: engine resolution, decision step, snapshot persistence, force probe
+        self.assertIn("metrics_logs_mgr.read_proxy_status()", src)
+        self.assertIn("sb_profile.SUPPORTED_ENGINES", src)
+        self.assertIn("gw_profile.resolve_active_engine(\"\")", src)
+        self.assertIn("gw_profile.load_gateway_profile(prof_eng)", src)
+        self.assertIn("controller.step(prof, engine=eng, running=running, force_optimize=force_now", src)
+        # Live probe progress is streamed into the persisted state snapshot
+        self.assertIn("on_progress=gw_smartselect.write_state_snapshot", src)
+        self.assertIn("gw_smartselect.write_state_snapshot(snap)", src)
+        self.assertIn("max(10, int(smart_cfg.get(\"health_interval_sec\") or 30))", src)
+        calls = {n.func.attr for n in ast.walk(tree)
+                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)}
+        self.assertIn("step", calls)
+        self.assertIn("write_state_snapshot", calls)
+
+    def test_service_unit_and_wants_symlink(self):
+        unit = self.SYSTEMD_DIR / "appliance-smart-select.service"
+        self.assertTrue(unit.is_file())
+        text = unit.read_text(encoding="utf-8")
+        self.assertNotIn("\r", text, "unit file must be pure LF")
+        self.assertIn("[Unit]", text)
+        self.assertIn("[Service]", text)
+        self.assertIn("[Install]", text)
+        self.assertIn("After=network-online.target appliance-web.service sing-box.service mirage-rs.service", text)
+        self.assertIn("Wants=network-online.target", text)
+        self.assertIn("Type=simple", text)
+        self.assertIn("ExecStart=/usr/bin/python3 -B /usr/local/sbin/appliance-smart-select", text)
+        self.assertIn("ExecReload=/bin/kill -HUP $MAINPID", text)
+        self.assertIn("MemoryHigh=48M", text)
+        self.assertIn("MemoryMax=64M", text)
+        self.assertIn("Restart=on-failure", text)
+        self.assertIn("RestartSec=5s", text)
+        self.assertIn("PrivateTmp=yes", text)
+        self.assertIn("WantedBy=multi-user.target", text)
+        link = self.SYSTEMD_DIR / "multi-user.target.wants" / "appliance-smart-select.service"
+        self.assertTrue(link.is_symlink())
+        self.assertEqual(os.readlink(str(link)), "/etc/systemd/system/appliance-smart-select.service")
+
+    # ------------------------------------------------------------------ web api
+    def test_smart_select_routes_are_authenticated(self):
+        src = (SBIN_DIR / "appliance-web").read_text(encoding="utf-8")
+        self.assertIn("import gw_smartselect", src)
+        # GET /api/proxy/smart-select/status: self-guarded, right after telemetry
+        t_idx = src.find('if path == "/api/proxy/telemetry":')
+        g_idx = src.find('if path == "/api/proxy/smart-select/status":')
+        self.assertNotEqual(t_idx, -1)
+        self.assertGreater(g_idx, t_idx)
+        g_block = src[g_idx:g_idx + 400]
+        self.assertIn("self._require_auth()", g_block)
+        self.assertIn("gw_smartselect.get_smart_select_status", g_block)
+        self.assertIn("qs.get(\"engine\")", g_block)
+        self.assertNotIn("_require_preinit_or_auth", g_block)
+        # POST routes: behind the global auth gate (Audit E-11), never whitelisted,
+        # never routed through _require_preinit_or_auth
+        gate = src.find('if path not in ("/api/first-boot", "/api/auth/login")')
+        self.assertNotEqual(gate, -1)
+        self.assertNotIn("smart-select", src[gate:gate + 300])
+        for route, fn in (("/api/proxy/smart-select/apply", "apply_smart_select"),
+                          ("/api/proxy/smart-select/probe-now", "trigger_probe_now")):
+            idx = src.find(f'if path == "{route}":')
+            self.assertGreater(idx, gate, route)
+            block = src[idx:idx + 900]
+            self.assertIn(f"gw_smartselect.{fn}", block)
+            self.assertNotIn("_require_preinit_or_auth", block)
+            if route.endswith("/apply"):
+                self.assertIn("gw_profile.ProfileRevisionConflict", block)
+                self.assertIn("_send_json(409", block)
+                self.assertIn("_send_json(400", block)
+                self.assertIn("_send_json(500", block)
+
+    # ------------------------------------------------------------------ helpers
+    def test_apply_smart_select_conflict_merge_and_daemon_notify(self):
+        import contextlib
+        nodes = [
+            {"tag": "n-hk", "name": "HK 01", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+            {"tag": "n-us", "name": "US 01", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.2", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            prof_p = Path(td) / "profile.json"
+            mir_p = Path(td) / "mirage-profile.json"
+            sb_conf_p = Path(td) / "sb-config.json"
+            mir_conf_p = Path(td) / "mirage-config.json"
+            state_p = Path(td) / "ss-state.json"
+            probe_p = Path(td) / "ss-probe.json"
+            pid_p = Path(td) / "ss.pid"
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_p), \
+                 mock.patch.object(gw_proxy, "SINGBOX_CONF", sb_conf_p), \
+                 mock.patch.object(gw_proxy, "MIRAGE_CONF", mir_conf_p), \
+                 mock.patch.object(gw_smartselect, "STATE_FILE", state_p), \
+                 mock.patch.object(gw_smartselect, "PROBE_FILE", probe_p), \
+                 mock.patch.object(gw_smartselect, "PID_FILE", pid_p), \
+                 mock.patch.object(gw_common, "_config_lock", side_effect=lambda: contextlib.nullcontext()), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"running": False, "active_engine": "none"}), \
+                 mock.patch.object(gw_binaries, "get_binary_info",
+                                   return_value={"installed": False, "version": "1.14.0"}), \
+                 mock.patch.object(gw_smartselect, "notify_daemon", return_value=True) as m_notify:
+                init_prof = sb_profile.default_gateway_profile("sing-box")
+                init_prof["nodes"] = nodes
+                gw_profile.save_gateway_profile(init_prof, "sing-box")
+                rev = gw_profile._profile_revision("sing-box")
+
+                # Stale revision -> ProfileRevisionConflict (409 at the API layer)
+                with self.assertRaises(gw_profile.ProfileRevisionConflict):
+                    gw_smartselect.apply_smart_select(
+                        {"smart_select": {"enabled": True}},
+                        engine="sing-box", activate=False, expected_revision="deadbeef00000000")
+
+                # Non-object smart_select -> ValueError (400 at the API layer)
+                with self.assertRaises(ValueError):
+                    gw_smartselect.apply_smart_select(
+                        {"smart_select": "on"}, engine="sing-box", activate=False)
+
+                # Valid apply: merged into the existing block, compiled with the
+                # smart-select pool, daemon pinged with ensure_started following state
+                res = gw_smartselect.apply_smart_select(
+                    {"smart_select": {"enabled": True, "comfort_ms": 90}},
+                    engine="sing-box", activate=False, expected_revision=rev)
+                self.assertTrue(res["ok"])
+                ss = res["profile"]["smart_select"]
+                self.assertTrue(ss["enabled"])
+                self.assertEqual(ss["comfort_ms"], 90)
+                self.assertEqual(ss["strategy"], "latency_failover")  # preserved from defaults
+                self.assertIn('"tag": "smart-select"', res["compiled_content"])
+                self.assertTrue(sb_conf_p.is_file())
+                m_notify.assert_called()
+                self.assertEqual(m_notify.call_args[0][0], "HUP")
+                self.assertTrue(m_notify.call_args[1].get("ensure_started"))
+                self.assertIn("smart_select_status", res)
+                self.assertTrue(res["smart_select_status"]["enabled"])
+
+                # Disabling again -> ensure_started=False on the next apply
+                m_notify.reset_mock()
+                res2 = gw_smartselect.apply_smart_select(
+                    {"smart_select": {"enabled": False}},
+                    engine="sing-box", activate=False, expected_revision=res["revision"])
+                self.assertFalse(res2["profile"]["smart_select"]["enabled"])
+                self.assertFalse(m_notify.call_args[1].get("ensure_started"))
+
+    def test_trigger_probe_now_daemon_and_inline_modes(self):
+        import contextlib
+        nodes = [
+            {"tag": "HK-01", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+            {"tag": "SG-02", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.2", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            state_p = Path(td) / "ss-state.json"
+            probe_p = Path(td) / "ss-probe.json"
+            pid_p = Path(td) / "ss.pid"
+            prof_p = Path(td) / "profile.json"
+            mir_p = Path(td) / "mirage-profile.json"
+            with mock.patch.object(gw_smartselect, "STATE_FILE", state_p), \
+                 mock.patch.object(gw_smartselect, "PROBE_FILE", probe_p), \
+                 mock.patch.object(gw_smartselect, "PID_FILE", pid_p), \
+                 mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_p), \
+                 mock.patch.object(gw_common, "_config_lock", side_effect=lambda: contextlib.nullcontext()), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"running": True, "active_engine": "sing-box"}):
+                init_prof = sb_profile.default_gateway_profile("sing-box")
+                init_prof["nodes"] = nodes
+                init_prof["smart_select"]["enabled"] = True
+                gw_profile.save_gateway_profile(init_prof, "sing-box")
+
+                # (a) live daemon mode: saved config enabled + engine running + live PID
+                #     -> delegate via SIGUSR1, no inline state write
+                pid_p.write_text("4242\n", encoding="utf-8")
+                with mock.patch.object(os, "kill") as m_kill:
+                    res = gw_smartselect.trigger_probe_now()
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["mode"], "live")
+                self.assertEqual(res["triggered"], "daemon")
+                m_kill.assert_any_call(4242, signal.SIGUSR1)
+                self.assertFalse(state_p.exists())
+                self.assertEqual(res["status"]["daemon_pid"], 4242)
+                self.assertTrue(res["status"]["daemon_alive"])
+
+                # (b) inline live fallback: no daemon -> force-optimize cycle persists a snapshot
+                pid_p.unlink()
+                with mock.patch.object(os, "kill", side_effect=ProcessLookupError), \
+                     mock.patch.object(gw_telemetry, "_http_json",
+                                       side_effect=ConnectionRefusedError("no engine")), \
+                     mock.patch.object(gw_telemetry, "_probe_clash_delay_detail",
+                                       return_value=(None, "conn_refused")):
+                    res2 = gw_smartselect.trigger_probe_now(sync=True)
+                self.assertTrue(res2["ok"])
+                self.assertEqual(res2["mode"], "live")
+                self.assertEqual(res2["triggered"], "inline")
+                self.assertTrue(state_p.is_file())
+                snap = json.loads(state_p.read_text(encoding="utf-8"))
+                self.assertEqual(snap["engine"], "sing-box")
+                self.assertEqual(snap["state_mode"], "probing_retry")
+                self.assertFalse(snap["probing"]["active"])
+                # The active-node probe result is always recorded, even on failure
+                self.assertIn("HK-01", snap["node_delays"])
+                self.assertIsNone(snap["node_delays"]["HK-01"]["delay_ms"])
+
+    def test_trigger_probe_now_preview_disabled_running(self):
+        """Preview dry-run with saved config disabled + engine running: streams
+        done/total progress to PROBE_FILE, computes best_node & median_delay_ms,
+        and NEVER hot-switches or rewrites profile.json."""
+        import contextlib
+        import time as _time
+        nodes = [
+            {"tag": "HK-01", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+            {"tag": "SG-02", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.2", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+            {"tag": "JP-03", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.3", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+        ]
+        recorded = []
+        real_write = gw_smartselect.write_probe_snapshot
+
+        def _rec(data):
+            recorded.append(json.loads(json.dumps(data)))
+            real_write(data)
+
+        def fake_ephem(probe_nodes, all_nodes, test_url, timeout_ms, on_progress=None):
+            out = {}
+            delays = {"HK-01": 120, "SG-02": 80, "JP-03": 200}
+            for i, n in enumerate(probe_nodes, 1):
+                tag = str(n.get("tag"))
+                out[tag] = delays[tag]
+                if callable(on_progress):
+                    on_progress(i, len(probe_nodes), tag, out[tag], "http_ephemeral")
+            return out, ""
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "sing-box"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            state_p = Path(td) / "ss-state.json"
+            probe_p = Path(td) / "ss-probe.json"
+            pid_p = Path(td) / "ss.pid"
+            prof_p = Path(td) / "profile.json"
+            mir_p = Path(td) / "mirage-profile.json"
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_p), \
+                 mock.patch.object(gw_smartselect, "STATE_FILE", state_p), \
+                 mock.patch.object(gw_smartselect, "PROBE_FILE", probe_p), \
+                 mock.patch.object(gw_smartselect, "PID_FILE", pid_p), \
+                 mock.patch.object(gw_common, "_config_lock", side_effect=lambda: contextlib.nullcontext()), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LOCAL_BIN", fake_bin), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LEGACY_BIN", fake_bin), \
+                 mock.patch.object(gw_smartselect, "write_probe_snapshot", side_effect=_rec), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"running": True, "active_engine": "sing-box"}), \
+                 mock.patch.object(gw_telemetry, "_http_json",
+                                   side_effect=ConnectionRefusedError("engine api down")), \
+                 mock.patch.object(gw_telemetry, "_probe_via_ephemeral_singbox",
+                                   side_effect=fake_ephem) as m_eph:
+                init_prof = sb_profile.default_gateway_profile("sing-box")
+                init_prof["nodes"] = nodes
+                gw_profile.save_gateway_profile(init_prof, "sing-box")  # smart_select disabled by default
+                with mock.patch.object(gw_smartselect, "live_switch_selector") as m_switch, \
+                     mock.patch.object(gw_profile, "save_gateway_profile") as m_save:
+                    res = gw_smartselect.trigger_probe_now()  # async daemon-thread mode
+                    self.assertTrue(res["ok"])
+                    self.assertTrue(res["probed"])
+                    self.assertEqual(res["mode"], "preview")
+                    self.assertTrue(res["proxy_running"])
+                    # Wait for the worker thread to persist the final snapshot
+                    final = None
+                    deadline = _time.monotonic() + 15
+                    while _time.monotonic() < deadline:
+                        try:
+                            data = json.loads(probe_p.read_text(encoding="utf-8"))
+                            if not data.get("active"):
+                                final = data
+                                break
+                        except (OSError, ValueError):
+                            pass
+                        _time.sleep(0.05)
+                    self.assertIsNotNone(final, "preview worker did not finish in time")
+            self.assertEqual(m_switch.call_count, 0)
+            self.assertEqual(m_save.call_count, 0)
+            m_eph.assert_called_once()
+            # Initial + incremental + final snapshots all persisted (mode preview)
+            self.assertTrue(recorded)
+            self.assertTrue(all(r["mode"] == "preview" for r in recorded))
+            self.assertEqual(recorded[0]["active"], True)
+            self.assertEqual(recorded[0]["done"], 0)
+            self.assertEqual(recorded[0]["total"], 3)
+            self.assertEqual(sorted({r["done"] for r in recorded if r["active"]}), [0, 1, 2, 3])
+            self.assertFalse(final["active"])
+            self.assertEqual(final["done"], 3)
+            self.assertEqual(final["total"], 3)
+            self.assertEqual(final["reachable_count"], 3)
+            self.assertEqual(final["best_node"], "SG-02")
+            self.assertEqual(final["best_delay_ms"], 80)
+            self.assertEqual(final["median_delay_ms"], 120)
+            self.assertIn("3/3 reachable", final["summary"])
+            self.assertIn("active traffic untouched", final["summary"])
+            self.assertEqual(set(final["node_delays"]), {"HK-01", "SG-02", "JP-03"})
+            self.assertEqual(final["node_delays"]["SG-02"]["method"], "http_ephemeral")
+            self.assertEqual(final["candidates"], ["HK-01", "SG-02", "JP-03"])
+            # The file on disk matches the finished snapshot
+            self.assertEqual(json.loads(probe_p.read_text(encoding="utf-8"))["best_node"], "SG-02")
+
+    def test_trigger_probe_now_preview_with_unsaved_draft(self):
+        """An unsaved draft forces preview mode even when smart select is enabled:
+        the dry-run runs against the draft pool without touching live traffic."""
+        import contextlib
+        nodes = [
+            {"tag": "HK-01", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+            {"tag": "SG-02", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.2", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+            {"tag": "JP-03", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.3", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+        ]
+
+        def fake_ephem(probe_nodes, all_nodes, test_url, timeout_ms, on_progress=None):
+            out = {}
+            for i, n in enumerate(probe_nodes, 1):
+                tag = str(n.get("tag"))
+                out[tag] = 80
+                if callable(on_progress):
+                    on_progress(i, len(probe_nodes), tag, out[tag], "http_ephemeral")
+            return out, ""
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "sing-box"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            state_p = Path(td) / "ss-state.json"
+            probe_p = Path(td) / "ss-probe.json"
+            pid_p = Path(td) / "ss.pid"
+            prof_p = Path(td) / "profile.json"
+            mir_p = Path(td) / "mirage-profile.json"
+            init_prof = sb_profile.default_gateway_profile("sing-box")
+            init_prof["nodes"] = nodes
+            init_prof["smart_select"]["enabled"] = True  # would be LIVE mode without the draft
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_p), \
+                 mock.patch.object(gw_smartselect, "STATE_FILE", state_p), \
+                 mock.patch.object(gw_smartselect, "PROBE_FILE", probe_p), \
+                 mock.patch.object(gw_smartselect, "PID_FILE", pid_p), \
+                 mock.patch.object(gw_common, "_config_lock", side_effect=lambda: contextlib.nullcontext()), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LOCAL_BIN", fake_bin), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LEGACY_BIN", fake_bin), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"running": True, "active_engine": "sing-box"}), \
+                 mock.patch.object(gw_telemetry, "_http_json",
+                                   side_effect=ConnectionRefusedError("engine api down")), \
+                 mock.patch.object(gw_telemetry, "_probe_via_ephemeral_singbox", side_effect=fake_ephem):
+                gw_profile.save_gateway_profile(init_prof, "sing-box")
+                with mock.patch.object(gw_smartselect, "live_switch_selector") as m_switch, \
+                     mock.patch.object(gw_profile, "save_gateway_profile") as m_save:
+                    res = gw_smartselect.trigger_probe_now(
+                        mode="auto", draft={"pool_scope": "custom", "custom_nodes": ["SG-02"]}, sync=True)
+                # Saved profile untouched: still the original all-scope config
+                saved = gw_profile.load_gateway_profile("sing-box")
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mode"], "preview")  # draft present -> dry-run, never live
+            self.assertEqual(m_switch.call_count, 0)
+            self.assertEqual(m_save.call_count, 0)
+            final = json.loads(probe_p.read_text(encoding="utf-8"))
+            self.assertEqual(final["candidates"], ["SG-02"])  # draft pool scope applied
+            self.assertEqual(final["total"], 1)
+            self.assertEqual(final["done"], 1)
+            self.assertEqual(final["best_node"], "SG-02")
+            self.assertEqual(final["best_delay_ms"], 80)
+            self.assertFalse(final["active"])
+            self.assertIn("active traffic untouched", final["summary"])
+            self.assertEqual(saved["smart_select"]["pool_scope"], "all")
+            self.assertTrue(saved["smart_select"]["enabled"])
+
+    def test_trigger_probe_now_preview_offline_singbox(self):
+        """Engine stopped -> preview still works: ephemeral sing-box probe for
+        supported nodes with cumulative progress; proxy_running recorded False."""
+        import contextlib
+        nodes = [
+            {"tag": "HK-01", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+            {"tag": "SG-02", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.2", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+        ]
+
+        def fake_ephem(probe_nodes, all_nodes, test_url, timeout_ms, on_progress=None):
+            out = {}
+            delays = {"HK-01": 90, "SG-02": 150}
+            for i, n in enumerate(probe_nodes, 1):
+                tag = str(n.get("tag"))
+                out[tag] = delays[tag]
+                if callable(on_progress):
+                    on_progress(i, len(probe_nodes), tag, out[tag], "http_ephemeral")
+            return out, ""
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "sing-box"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            state_p = Path(td) / "ss-state.json"
+            probe_p = Path(td) / "ss-probe.json"
+            pid_p = Path(td) / "ss.pid"
+            prof_p = Path(td) / "profile.json"
+            mir_p = Path(td) / "mirage-profile.json"
+            init_prof = sb_profile.default_gateway_profile("sing-box")
+            init_prof["nodes"] = nodes
+            init_prof["smart_select"]["enabled"] = True
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_p), \
+                 mock.patch.object(gw_smartselect, "STATE_FILE", state_p), \
+                 mock.patch.object(gw_smartselect, "PROBE_FILE", probe_p), \
+                 mock.patch.object(gw_smartselect, "PID_FILE", pid_p), \
+                 mock.patch.object(gw_common, "_config_lock", side_effect=lambda: contextlib.nullcontext()), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LOCAL_BIN", fake_bin), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LEGACY_BIN", fake_bin), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"running": False, "active_engine": "none"}), \
+                 mock.patch.object(gw_telemetry, "_http_json",
+                                   side_effect=ConnectionRefusedError("engine api down")), \
+                 mock.patch.object(gw_telemetry, "_probe_via_ephemeral_singbox",
+                                   side_effect=fake_ephem) as m_eph:
+                gw_profile.save_gateway_profile(init_prof, "sing-box")
+                with mock.patch.object(gw_smartselect, "live_switch_selector") as m_switch, \
+                     mock.patch.object(gw_profile, "save_gateway_profile") as m_save:
+                    res = gw_smartselect.trigger_probe_now(sync=True)
+            self.assertEqual(res["mode"], "preview")  # stopped engine -> preview even when enabled
+            self.assertFalse(res["proxy_running"])
+            self.assertEqual(m_switch.call_count, 0)
+            self.assertEqual(m_save.call_count, 0)
+            m_eph.assert_called_once()
+            final = json.loads(probe_p.read_text(encoding="utf-8"))
+            self.assertFalse(final["active"])
+            self.assertEqual(final["proxy_running"], False)
+            self.assertEqual(final["candidates"], ["HK-01", "SG-02"])
+            self.assertEqual(final["total"], 2)
+            self.assertEqual(final["done"], 2)
+            self.assertEqual(final["reachable_count"], 2)
+            self.assertEqual(final["best_node"], "HK-01")
+            self.assertEqual(final["best_delay_ms"], 90)
+            self.assertEqual(final["median_delay_ms"], 120)
+            self.assertEqual({r["method"] for r in final["node_delays"].values()}, {"http_ephemeral"})
+
+    def test_trigger_probe_now_preview_offline_singbox_no_binary(self):
+        """Offline preview WITHOUT the sing-box binary falls back to TCPing."""
+        import contextlib
+        nodes = [
+            {"tag": "HK-01", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+            {"tag": "SG-02", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.2", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            missing = Path(td) / "no-sing-box"
+            state_p = Path(td) / "ss-state.json"
+            probe_p = Path(td) / "ss-probe.json"
+            pid_p = Path(td) / "ss.pid"
+            prof_p = Path(td) / "profile.json"
+            mir_p = Path(td) / "mirage-profile.json"
+            init_prof = sb_profile.default_gateway_profile("sing-box")
+            init_prof["nodes"] = nodes
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_p), \
+                 mock.patch.object(gw_smartselect, "STATE_FILE", state_p), \
+                 mock.patch.object(gw_smartselect, "PROBE_FILE", probe_p), \
+                 mock.patch.object(gw_smartselect, "PID_FILE", pid_p), \
+                 mock.patch.object(gw_common, "_config_lock", side_effect=lambda: contextlib.nullcontext()), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LOCAL_BIN", missing), \
+                 mock.patch.object(gw_binaries, "SINGBOX_LEGACY_BIN", missing), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"running": False, "active_engine": "none"}), \
+                 mock.patch.object(gw_telemetry, "_tcping_ms", side_effect=lambda h, p, timeout_s=3.0:
+                                   33 if h == "10.10.0.1" else 44) as m_tcp, \
+                 mock.patch.object(gw_smartselect, "live_switch_selector") as m_switch:
+                gw_profile.save_gateway_profile(init_prof, "sing-box")
+                res = gw_smartselect.trigger_probe_now(sync=True)
+            self.assertEqual(res["mode"], "preview")
+            self.assertEqual(m_switch.call_count, 0)
+            self.assertEqual(m_tcp.call_count, 2)
+            final = json.loads(probe_p.read_text(encoding="utf-8"))
+            self.assertEqual(final["node_delays"]["HK-01"]["method"], "tcping")
+            self.assertEqual(final["node_delays"]["SG-02"]["method"], "tcping")
+            self.assertEqual(final["best_node"], "HK-01")
+            self.assertEqual(final["best_delay_ms"], 33)
+            self.assertEqual(final["done"], 2)
+
+    def test_trigger_probe_now_preview_offline_mirage(self):
+        """mirage-rs offline preview: mirage nodes via the ephemeral mirage runner,
+        other protocols via TCPing, cumulative progress via on_progress."""
+        import contextlib
+        nodes = [
+            {"tag": "m-hk", "enabled": True, "type": "mirage",
+             "server": "hk.m.example", "server_port": 8443, "password": "x"},
+            {"tag": "m-ss", "enabled": True, "type": "shadowsocks",
+             "server": "10.20.0.2", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            fake_mr = Path(td) / "mirage-rs"
+            fake_mr.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            state_p = Path(td) / "ss-state.json"
+            probe_p = Path(td) / "ss-probe.json"
+            pid_p = Path(td) / "ss.pid"
+            prof_p = Path(td) / "profile.json"
+            mir_p = Path(td) / "mirage-profile.json"
+            init_prof = sb_profile.default_gateway_profile("mirage-rs")
+            init_prof["nodes"] = nodes
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_p), \
+                 mock.patch.object(gw_smartselect, "STATE_FILE", state_p), \
+                 mock.patch.object(gw_smartselect, "PROBE_FILE", probe_p), \
+                 mock.patch.object(gw_smartselect, "PID_FILE", pid_p), \
+                 mock.patch.object(gw_common, "_config_lock", side_effect=lambda: contextlib.nullcontext()), \
+                 mock.patch.object(gw_binaries, "MIRAGE_BIN", fake_mr), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"running": False, "active_engine": "none"}), \
+                 mock.patch.object(gw_telemetry, "_http_json",
+                                   side_effect=ConnectionRefusedError("engine api down")), \
+                 mock.patch.object(gw_telemetry, "_probe_via_ephemeral_mirage",
+                                   return_value={"m-hk": 55}) as m_eph, \
+                 mock.patch.object(gw_telemetry, "_tcping_ms", return_value=33) as m_tcp, \
+                 mock.patch.object(gw_smartselect, "live_switch_selector") as m_switch:
+                gw_profile.save_gateway_profile(init_prof, "mirage-rs")
+                res = gw_smartselect.trigger_probe_now(engine="mirage-rs", sync=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["mode"], "preview")
+            self.assertFalse(res["proxy_running"])
+            self.assertEqual(m_switch.call_count, 0)
+            m_eph.assert_called_once()
+            self.assertEqual(m_tcp.call_count, 1)  # only the shadowsocks node
+            final = json.loads(probe_p.read_text(encoding="utf-8"))
+            self.assertEqual(final["candidates"], ["m-hk", "m-ss"])
+            self.assertEqual(final["total"], 2)
+            self.assertEqual(final["done"], 2)
+            self.assertEqual(final["reachable_count"], 2)
+            self.assertEqual(final["node_delays"]["m-hk"]["method"], "mirage_test")
+            self.assertEqual(final["node_delays"]["m-hk"]["delay_ms"], 55)
+            self.assertEqual(final["node_delays"]["m-ss"]["method"], "tcping")
+            self.assertEqual(final["node_delays"]["m-ss"]["delay_ms"], 33)
+            self.assertEqual(final["best_node"], "m-ss")  # fastest overall (33 < 55 ms)
+            self.assertEqual(final["best_delay_ms"], 33)
+            self.assertEqual(final["median_delay_ms"], 44)
+
+    def test_trigger_probe_now_preview_no_candidates(self):
+        """Empty filtered pool -> clean no_candidates preview result + PROBE_FILE."""
+        import contextlib
+        nodes = [
+            {"tag": "官网发布", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.9", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            probe_p = Path(td) / "ss-probe.json"
+            state_p = Path(td) / "ss-state.json"
+            prof_p = Path(td) / "profile.json"
+            mir_p = Path(td) / "mirage-profile.json"
+            init_prof = sb_profile.default_gateway_profile("sing-box")
+            init_prof["nodes"] = nodes
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_p), \
+                 mock.patch.object(gw_smartselect, "STATE_FILE", state_p), \
+                 mock.patch.object(gw_smartselect, "PROBE_FILE", probe_p), \
+                 mock.patch.object(gw_smartselect, "PID_FILE", Path(td) / "absent.pid"), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"running": True, "active_engine": "sing-box"}), \
+                 mock.patch.object(gw_telemetry, "_probe_via_ephemeral_singbox") as m_eph:
+                gw_profile.save_gateway_profile(init_prof, "sing-box")
+                res = gw_smartselect.trigger_probe_now(sync=True)
+            self.assertTrue(res["ok"])
+            self.assertFalse(res["probed"])
+            self.assertEqual(res["mode"], "preview")
+            self.assertEqual(res["reason"], "no_candidates")
+            m_eph.assert_not_called()
+            final = json.loads(probe_p.read_text(encoding="utf-8"))
+            self.assertFalse(final["active"])
+            self.assertEqual(final["reason"], "no_candidates")
+            self.assertEqual(final["candidates"], [])
+            self.assertEqual([e["tag"] for e in final["excluded"]], ["官网发布"])
+
+    def test_trigger_probe_now_preview_single_flight_guard(self):
+        """A second concurrent preview request is rejected without a second run."""
+        import contextlib
+        nodes = [
+            {"tag": "HK-01", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            probe_p = Path(td) / "ss-probe.json"
+            state_p = Path(td) / "ss-state.json"
+            prof_p = Path(td) / "profile.json"
+            mir_p = Path(td) / "mirage-profile.json"
+            init_prof = sb_profile.default_gateway_profile("sing-box")
+            init_prof["nodes"] = nodes
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_p), \
+                 mock.patch.object(gw_smartselect, "STATE_FILE", state_p), \
+                 mock.patch.object(gw_smartselect, "PROBE_FILE", probe_p), \
+                 mock.patch.object(gw_smartselect, "PID_FILE", Path(td) / "absent.pid"), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"running": True, "active_engine": "sing-box"}), \
+                 mock.patch.object(gw_telemetry, "_probe_via_ephemeral_singbox") as m_eph, \
+                 mock.patch.object(gw_smartselect, "_PREVIEW_ACTIVE", True):
+                gw_profile.save_gateway_profile(init_prof, "sing-box")
+                res = gw_smartselect.trigger_probe_now(sync=True)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["probed"])
+            self.assertEqual(res["mode"], "preview")
+            self.assertTrue(res["already_running"])
+            m_eph.assert_not_called()
+            self.assertFalse(probe_p.exists())  # guard short-circuits before any snapshot write
+
+    def test_status_merges_state_and_probe_node_delays(self):
+        """get_smart_select_status merges state + probe node delays (newest ts wins)
+        and exposes a unified probe_progress view."""
+        import contextlib
+        nodes = [
+            {"tag": "HK-01", "enabled": True, "type": "shadowsocks",
+             "server": "10.10.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            state_p = Path(td) / "ss-state.json"
+            probe_p = Path(td) / "ss-probe.json"
+            prof_p = Path(td) / "profile.json"
+            mir_p = Path(td) / "mirage-profile.json"
+            init_prof = sb_profile.default_gateway_profile("sing-box")
+            init_prof["nodes"] = nodes
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_p), \
+                 mock.patch.object(gw_smartselect, "STATE_FILE", state_p), \
+                 mock.patch.object(gw_smartselect, "PROBE_FILE", probe_p), \
+                 mock.patch.object(gw_smartselect, "PID_FILE", Path(td) / "absent.pid"), \
+                 mock.patch.object(gw_common, "_config_lock", side_effect=lambda: contextlib.nullcontext()), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"running": True, "active_engine": "sing-box"}):
+                gw_profile.save_gateway_profile(init_prof, "sing-box")
+                gw_smartselect.write_state_snapshot({
+                    **gw_smartselect._empty_state(),
+                    "engine": "sing-box",
+                    "node_delays": {
+                        "HK-01": {"delay_ms": 100, "method": "clash_http", "ts": 1000.0},
+                        "SG-02": {"delay_ms": 95, "method": "clash_http", "ts": 900.0},
+                    },
+                    "probing": {"active": False, "mode": "live", "done": 2, "total": 2, "started_at": 990.0},
+                })
+                gw_smartselect.write_probe_snapshot({
+                    **gw_smartselect._default_probe_snapshot(),
+                    "active": False,
+                    "mode": "preview",
+                    "done": 2,
+                    "total": 2,
+                    "started_at": 1900.0,
+                    "finished_at": 2100.0,
+                    "proxy_running": True,
+                    "candidates": ["HK-01", "SG-02"],
+                    "node_delays": {
+                        "HK-01": {"delay_ms": 50, "method": "http_ephemeral", "ts": 2000.0},
+                        "JP-03": {"delay_ms": 61, "method": "tcping", "ts": 500.0},
+                    },
+                    "reachable_count": 2,
+                    "best_node": "HK-01",
+                    "best_delay_ms": 50,
+                    "median_delay_ms": 55,
+                    "summary": "Preview probe complete (2/2 reachable).",
+                })
+                st = gw_smartselect.get_smart_select_status(engine="sing-box")
+                merged = st["merged_node_delays"]
+                self.assertEqual(merged["HK-01"]["delay_ms"], 50)   # probe ts newer -> wins
+                self.assertEqual(merged["HK-01"]["method"], "http_ephemeral")
+                self.assertEqual(merged["SG-02"]["delay_ms"], 95)   # state-only tag survives
+                self.assertEqual(merged["JP-03"]["delay_ms"], 61)   # probe-only tag survives
+                pp = st["probe_progress"]
+                self.assertFalse(pp["active"])
+                self.assertEqual(pp["mode"], "preview")
+                self.assertEqual(pp["best_node"], "HK-01")
+                self.assertEqual(pp["best_delay_ms"], 50)
+                self.assertEqual(pp["reachable_count"], 2)
+                self.assertEqual(pp["median_delay_ms"], 55)
+                self.assertTrue(pp["proxy_running"])
+
+                # An ACTIVE state probing run takes precedence over a finished probe file
+                state2 = gw_smartselect.read_state_snapshot()
+                state2["probing"] = {"active": True, "mode": "live", "done": 1, "total": 3, "started_at": 5000.0}
+                gw_smartselect.write_state_snapshot(state2)
+                st2 = gw_smartselect.get_smart_select_status(engine="sing-box")
+                self.assertTrue(st2["probe_progress"]["active"])
+                self.assertEqual(st2["probe_progress"]["mode"], "live")
+                self.assertEqual(st2["probe_progress"]["done"], 1)
+                self.assertEqual(st2["probe_progress"]["total"], 3)
+
+                # A state node_delay with a newer ts than the probe file wins the merge
+                gw_smartselect.write_state_snapshot({
+                    **gw_smartselect._empty_state(),
+                    "engine": "sing-box",
+                    "node_delays": {"HK-01": {"delay_ms": 77, "method": "clash_http", "ts": 9000.0}},
+                })
+                st3 = gw_smartselect.get_smart_select_status(engine="sing-box")
+                self.assertEqual(st3["merged_node_delays"]["HK-01"]["delay_ms"], 77)
+
+    def test_status_payload_exposes_full_config_and_runtime(self):
+        """get_smart_select_status carries config + runtime state in one request."""
+        with tempfile.TemporaryDirectory() as td:
+            prof_p = Path(td) / "profile.json"
+            mir_p = Path(td) / "mirage-profile.json"
+            state_p = Path(td) / "ss-state.json"
+            probe_p = Path(td) / "ss-probe.json"
+            pid_p = Path(td) / "ss.pid"
+            with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+                 mock.patch.object(gw_profile, "MIRAGE_PROFILE_CONF", mir_p), \
+                 mock.patch.object(gw_smartselect, "STATE_FILE", state_p), \
+                 mock.patch.object(gw_smartselect, "PROBE_FILE", probe_p), \
+                 mock.patch.object(gw_smartselect, "PID_FILE", pid_p), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"running": True, "active_engine": "sing-box"}):
+                prof = sb_profile.default_gateway_profile("sing-box")
+                prof["nodes"] = [{"tag": "HK-01", "enabled": True, "type": "shadowsocks",
+                                  "server": "10.0.0.1", "server_port": 8388,
+                                  "method": "aes-256-gcm", "password": "s"}]
+                prof["smart_select"]["enabled"] = True
+                gw_profile.save_gateway_profile(prof, "sing-box")
+                st = gw_smartselect.get_smart_select_status(engine="sing-box")
+                self.assertTrue(st["smart_select"]["enabled"])
+                self.assertEqual(st["managed_entry"], "global")  # simple_routing disabled
+                self.assertTrue(st["takeover_active"])
+                self.assertEqual(st["managed_target"]["baseline"], "HK-01")
+                prof["simple_routing"]["enabled"] = True
+                gw_profile.save_gateway_profile(prof, "sing-box")
+                st2 = gw_smartselect.get_smart_select_status(engine="sing-box")
+                self.assertEqual(st2["managed_entry"], "simple_routing")
+
+    # ------------------------------------------------------------------ imports
+    def test_gateway_modules_import_without_circular_errors(self):
+        """gw_smartselect hooks in gw_proxy/gw_profile must stay deferred imports;
+        all four gateway modules import cleanly in any order (fresh interpreters)."""
+        for mod_name in ("gw_proxy.py", "gw_profile.py"):
+            tree = ast.parse((LIB_DIR / mod_name).read_text(encoding="utf-8"))
+            module_level = any(
+                isinstance(n, ast.Import) and any(a.name == "gw_smartselect" for a in n.names)
+                for n in tree.body
+            )
+            self.assertFalse(module_level, f"{mod_name}: gw_smartselect must NOT be a module-level import")
+            deferred = [n for n in ast.walk(tree)
+                        if isinstance(n, ast.Import) and any(a.name == "gw_smartselect" for a in n.names)]
+            self.assertTrue(deferred, f"{mod_name}: expected a deferred `import gw_smartselect` inside a function")
+        orders = [
+            ("gw_profile", "gw_proxy", "gw_telemetry", "gw_smartselect"),
+            ("gw_proxy", "gw_profile", "gw_smartselect", "gw_telemetry"),
+            ("gw_smartselect", "gw_proxy", "gw_profile", "gw_telemetry"),
+            ("gw_telemetry", "gw_smartselect", "gw_profile", "gw_proxy"),
+        ]
+        for order in orders:
+            code = (f"import sys; sys.path.insert(0, {str(LIB_DIR)!r}); "
+                    + "; ".join(f"import {m}" for m in order))
+            r = subprocess.run([sys.executable, "-B", "-c", code],
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, f"import order {order} failed: {r.stderr}")
+
+
+class TestSmartSelectUiAndI18n(unittest.TestCase):
+    """Stage 3: Smart Select (智能优选) Web UI wiring, bilingual i18n parity
+    and pure-LF hygiene for the appliance-web front-end assets."""
+
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
+    def test_smart_select_html_controls_present(self):
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("\r", html, "index.html must stay pure LF")
+        for token in ('data-sub="gw-smart"', 'id="sub-gw-smart"', 'id="btnSsSaveApply"',
+                      'id="btnSsProbeNow"', 'id="modalSsLogs"', 'id="ssStrategy"', 'id="ssComfortMs"',
+                      'id="ssProbeProgressWrap"', 'id="ssProbeProgressFill"', 'id="ssProbeProgressText"'):
+            self.assertIn(token, html, f"index.html missing {token}")
+
+    def test_smart_select_js_wiring(self):
+        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("\r", js, "app.js must stay pure LF")
+        for token in ('"gw-smart"', '"modalSsLogs"', "loadSmartSelectStatus", "saveSmartSelect",
+                      "triggerSmartSelectProbe", "/api/proxy/smart-select/status",
+                      "/api/proxy/smart-select/apply", "/api/proxy/smart-select/probe-now",
+                      "visibilitychange",
+                      # Stage 2 dual-mode Probe Now wiring
+                      "merged_node_delays", '"gw-smart-probe"', "ssIsPreviewMode",
+                      "ssProbeProgressWrap", "ssProbeFastActive", "ssProbeWaitUntilTs"):
+            self.assertIn(token, js, f"app.js missing {token}")
+
+    def test_smart_select_css_scope_styles(self):
+        css = (self.WEB_SHARE / "app.css").read_text(encoding="utf-8")
+        self.assertNotIn("\r", css, "app.css must stay pure LF")
+        for token in (".ss-kpi-grid", ".ss-kpi-card", ".ss-kpi-lbl", ".ss-kpi-val", ".ss-kpi-meta",
+                      ".ss-pool-drawer", ".ss-pool-chips", ".ss-pool-chip", ".ss-last-log",
+                      ".ss-custom-nodes", ".ss-log-list", ".ss-log-row", ".ss-log-lvl",
+                      ".sr-status-pill.is-running", ".sr-status-pill.is-silent",
+                      ".sr-status-pill.is-warning", ".sr-status-pill.is-disabled",
+                      # Stage 2 dual-mode Probe Now styles
+                      ".ss-probe-progress", ".ss-probe-head", ".ss-probe-bar", ".ss-probe-fill",
+                      ".is-probing", ".ss-pool-chip.is-best", ".ss-pool-chip.is-timeout"):
+            self.assertIn(token, css, f"app.css missing {token}")
+
+    def test_smart_select_i18n_parity_and_keys(self):
+        import re as _re
+        i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
+        self.assertNotIn("\r", i18n, "i18n.js must stay pure LF")
+        m_zh = _re.search(r"\bzh\s*:\s*\{", i18n)
+        m_en = _re.search(r"\ben\s*:\s*\{", i18n)
+        self.assertTrue(m_zh and m_en)
+        a, b = sorted([m_zh.start(), m_en.start()])
+        key_re = _re.compile(r"^\s*[\"']?([A-Za-z0-9_]+)[\"']?\s*:", _re.M)
+        k_first = set(key_re.findall(i18n[a:b])) - {"en", "zh"}
+        k_second = set(key_re.findall(i18n[b:])) - {"en", "zh"}
+        self.assertEqual(k_first ^ k_second, set(), "i18n EN/ZH key parity broken (zero missing keys in either locale)")
+        for k in ("sub_gw_smart", "ss_btn_save_apply", "ss_btn_probe", "ss_btn_logs", "ss_logs_title",
+                  # Stage 2 dual-mode Probe Now keys
+                  "ss_btn_probe_preview", "ss_btn_probing", "ss_status_probing_round",
+                  "ss_probe_mode_preview", "ss_probe_mode_offline", "ss_probe_mode_live",
+                  "ss_probe_timeout", "ss_probe_done_toast", "ss_probe_preview_empty",
+                  "ss_probe_started_preview", "ss_probe_started_live"):
+            self.assertIn(k, k_first, f"en locale missing {k}")
+            self.assertIn(k, k_second, f"zh locale missing {k}")
 
 
 if __name__ == "__main__":

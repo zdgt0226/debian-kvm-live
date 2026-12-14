@@ -165,7 +165,7 @@
           <div class="unsaved-popover hidden" id="unsavedPopover">
             <div class="unsaved-pop-head">
               <span class="unsaved-pop-title" data-i18n="unsaved_pop_title">Unsaved Changes</span>
-              <button type="button" class="btn btn-secondary btn-sm" id="btnUnsavedClose" aria-label="Close" style="padding:2px 7px; min-height:24px;">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnUnsavedClose" aria-label="Close">✕</button>
             </div>
             <div class="unsaved-pop-body" id="unsavedPopBody"></div>
             <div class="unsaved-pop-foot">
@@ -1207,6 +1207,8 @@
       <div id="tab-gateway" class="hidden">
         <div class="subtabs" data-group="gateway">
           <button type="button" class="subtab active" data-sub="gw-proxy" data-i18n="sub_gw_proxy">Proxy Engine &amp; Config</button>
+          <button type="button" class="subtab" data-sub="gw-simple" data-i18n="sub_gw_simple">Simple Routing</button>
+          <button type="button" class="subtab" data-sub="gw-smart" data-i18n="sub_gw_smart">Smart Select</button>
           <button type="button" class="subtab" data-sub="gw-ss" data-i18n="sub_gw_ss">Shadowsocks Share</button>
           <button type="button" class="subtab" data-sub="gw-bird" data-i18n="sub_gw_bird">BIRD 2 BGP</button>
         </div>
@@ -1215,7 +1217,7 @@
         <div id="sub-gw-proxy">
           <section class="nft-cmdbar gw-sticky-bar">
             <div class="nft-cmd-left">
-              <select id="gwEngineSel" style="width:auto; min-width:170px; height:32px; padding:4px 8px;">
+              <select id="gwEngineSel" class="ctrl-sm" style="width:auto; min-width:170px;">
                 <option value="sing-box">sing-box (TPROXY)</option>
                 <option value="sing-box-ebpf" data-i18n="gw_eng_sb_ebpf">sing-box (eBPF)</option>
                 <option value="mirage-rs">Mirage-rs (eBPF)</option>
@@ -1278,28 +1280,16 @@
               <div class="row" style="gap:14px; flex-wrap:wrap;">
                 <div class="row" style="gap:6px;">
                   <span class="muted" style="font-size:12px;">FakeIP CIDR</span>
-                  <input type="text" id="gwDnsFakeipRange" class="mono" style="width:140px; height:30px; padding:4px 8px;" placeholder="198.18.0.0/15">
+                  <input type="text" id="gwDnsFakeipRange" class="mono ctrl-sm" style="width:140px;" placeholder="198.18.0.0/15">
                 </div>
                 <div class="row" style="gap:6px;">
                   <span class="muted" style="font-size:12px;" data-i18n="gw_lan_iface_lbl">LAN Interface</span>
-                  <input type="text" id="gwLanIface" class="mono" style="width:100px; height:30px; padding:4px 8px;" value="br-lan">
+                  <input type="text" id="gwLanIface" class="mono ctrl-sm" style="width:100px;" value="br-lan">
                 </div>
                 <label class="check-row" id="gwDnsMirrorRouteWrap" style="margin:0;"><input type="checkbox" id="gwDnsMirrorRoute" checked><span data-i18n="gw_dns_mirror_route">DNS Mirrors Route Rules</span></label>
                 <label class="check-row" id="gwDnsAutoClsWrap" style="margin:0;"><input type="checkbox" id="gwDnsAutoCls" checked><span data-i18n="gw_dns_autocls">Auto-Classify (Mirage)</span></label>
                 <label class="check-row" style="margin:0;"><input type="checkbox" id="gwDnsCache" checked><span data-i18n="gw_dns_cache">DNS Cache</span></label>
               </div>
-            </div>
-          </section>
-
-          <!-- Split-Tunneling complement bar: 分流规则是路由/规则集的补充层，
-               目标可直接选用测速组/代理组（详见 gw-split 子页） -->
-          <section class="card" id="gwSplitComplement" style="padding:8px 14px; margin-bottom:12px;">
-            <div class="row-between" style="gap:10px; flex-wrap:wrap;">
-              <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center; min-width:0;">
-                <span class="badge" id="gwSplitBadge">split</span>
-                <span class="muted" id="gwSplitSummary" style="font-size:12px;"></span>
-              </div>
-              <button type="button" class="btn btn-secondary btn-sm" id="btnGwSplitManage" data-i18n="gw_split_complement_manage">Manage split rules</button>
             </div>
           </section>
 
@@ -1361,11 +1351,11 @@
             <!-- Node Filter, Batch Actions & Live Probe Toolbar -->
             <div class="row-between gw-node-toolbar" style="gap:8px; margin-bottom:10px; flex-wrap:wrap;">
               <div class="row" style="gap:8px; flex-wrap:wrap;">
-                <select id="gwNodeSubFilter" style="width:auto; min-width:140px; height:30px; padding:4px 8px;">
+                <select id="gwNodeSubFilter" style="width:auto; min-width:140px;">
                   <option value="all">All Sources</option>
                 </select>
-                <input type="text" id="gwNodeSearch" style="width:180px; height:30px; padding:4px 8px;" data-i18n-placeholder="gw_node_search_ph" placeholder="Filter nodes...">
-                <select id="gwNodeProtoFilter" style="width:auto; min-width:130px; height:30px; padding:4px 8px;" title="Protocol filter">
+                <input type="text" id="gwNodeSearch" style="width:180px;" data-i18n-placeholder="gw_node_search_ph" placeholder="Filter nodes...">
+                <select id="gwNodeProtoFilter" style="width:auto; min-width:130px;" title="Protocol filter">
                   <option value="all" data-i18n="gw_node_proto_all">All Protocols</option>
                 </select>
                 <span class="bento-pill" id="gwNodeResultCount" title=""></span>
@@ -1410,12 +1400,11 @@
                 <span class="bento-pill" id="gwRuleTotalPill">0</span>
               </div>
               <div class="row" style="gap:6px; flex-wrap:wrap;">
-                <select id="sbRouteFinal" style="width:auto; min-width:130px; height:30px; padding:4px 8px;" title="Default Outbound (final)"></select>
+                <select id="sbRouteFinal" style="width:auto; min-width:130px;" title="Default Outbound (final)"></select>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnGwPresetLan" data-i18n="gw_rule_lan">+ Private Direct</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnGwPresetCn" data-i18n="gw_rule_cn">+ CN Direct</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btnSbAddRule" data-i18n="sb_add_rule">+ Add Rule</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnSbAddRuleSet" data-i18n="sb_add_rs">+ Rule Set</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="btnGwSplitOpen" data-i18n="gw_split_open_btn">Split Rules · Advanced</button>
               </div>
             </div>
             <div class="table-wrap" style="margin-bottom:12px;">
@@ -1499,11 +1488,11 @@
 
               <div class="row-between gw-node-toolbar" style="gap:8px; margin-bottom:10px; flex-wrap:wrap;">
                 <div class="row" style="gap:8px; flex-wrap:wrap;">
-                  <select id="mrNodeSubFilter" style="width:auto; min-width:140px; height:30px; padding:4px 8px;">
+                  <select id="mrNodeSubFilter" style="width:auto; min-width:140px;">
                     <option value="all">All Sources</option>
                   </select>
-                  <input type="text" id="mrNodeSearch" style="width:180px; height:30px; padding:4px 8px;" data-i18n-placeholder="gw_node_search_ph" placeholder="Filter nodes...">
-                  <select id="mrNodeProtoFilter" style="width:auto; min-width:130px; height:30px; padding:4px 8px;" title="Protocol filter">
+                  <input type="text" id="mrNodeSearch" style="width:180px;" data-i18n-placeholder="gw_node_search_ph" placeholder="Filter nodes...">
+                  <select id="mrNodeProtoFilter" style="width:auto; min-width:130px;" title="Protocol filter">
                     <option value="all" data-i18n="gw_node_proto_all">All Protocols</option>
                   </select>
                   <span class="bento-pill" id="mrNodeResultCount" title=""></span>
@@ -1547,7 +1536,7 @@
                   <span class="bento-pill" id="mrRuleTotalPill">0</span>
                 </div>
                 <div class="row" style="gap:6px; flex-wrap:wrap;">
-                  <select id="mrRouteFinal" style="width:auto; min-width:130px; height:30px; padding:4px 8px;" title="Default Outbound"></select>
+                  <select id="mrRouteFinal" style="width:auto; min-width:130px;" title="Default Outbound"></select>
                   <button type="button" class="btn btn-secondary btn-sm" id="btnMrPresetLan" data-i18n="gw_rule_lan">+ Private Direct</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btnMrPresetCn" data-i18n="mr_rule_cn">+ CN Geo Direct</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btnMrPresetAds" data-i18n="mr_rule_ads">+ Block Ads</button>
@@ -1574,6 +1563,290 @@
               </div>
             </section>
           </div>
+        </div>
+
+        <!-- Sub 3E: PassWall-style Simple Routing (简洁分流) -->
+        <div id="sub-gw-simple" class="hidden">
+          <section class="card" id="srControlCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="sr_title">Simple Routing</h2>
+                <span class="bento-pill mono" id="srEngineBadge">sing-box</span>
+              </div>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-secondary btn-sm hidden" id="btnSrSwitchStandard" data-i18n="sr_switch_standard">Switch to Standard Mode</button>
+              </div>
+            </div>
+
+            <div class="sr-status-banner" id="srStatusBanner">
+              <div class="sr-status-main">
+                <div class="sr-status-pill" id="srStatusPill"><span class="dot"></span><span id="srStatusText" data-i18n="sr_status_inactive">Simple Routing Inactive</span></div>
+                <div class="sr-status-desc" id="srCurrentModeText"></div>
+              </div>
+              <div class="sr-status-actions">
+                <button type="button" class="btn btn-primary" id="btnSrSaveApply" data-i18n="sr_btn_enable_apply">Save &amp; Switch to Simple Routing</button>
+              </div>
+            </div>
+
+            <div class="sr-form-row">
+              <div class="sr-form-label" data-i18n="sr_default_outbound">Default Outbound</div>
+              <div class="sr-form-ctrl">
+                <select id="srDefaultOutbound"></select>
+                <div class="sr-form-hint" data-i18n="sr_default_outbound_hint">Default outbound when no rule below matches, and the target for rules using "Use Default Outbound".</div>
+                <div class="sr-primary-live is-idle" id="srActivePrimaryLine"></div>
+              </div>
+            </div>
+
+            <div class="sr-form-row">
+              <div class="sr-form-label" data-i18n="sr_fallback_outbounds">Fallback Outbounds</div>
+              <div class="sr-form-ctrl">
+                <div class="sr-fb-wrap">
+                  <div class="sr-fb-chips" id="srFallbackChips"></div>
+                  <select id="srFallbackAddSel"></select>
+                </div>
+                <div class="sr-form-hint" data-i18n="sr_fallback_hint">Ordered failover backup nodes when Default Outbound is a proxy target.</div>
+              </div>
+            </div>
+
+            <div class="sr-adv-row">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnSrToggleAdv" data-i18n="sr_adv_toggle">⚙ Advanced Routing &amp; Rule-Set Settings</button>
+              <span class="muted" style="font-size:12px;" data-i18n="sr_adv_summary">DNS hijacking, FakeDNS, health probe, and GitHub rule-set mirror (defaults work out of the box).</span>
+            </div>
+
+            <div id="srAdvPanel" class="sr-adv-panel hidden">
+              <div class="row" style="gap:16px; flex-wrap:wrap; margin-bottom:12px;">
+                <label class="check-row" style="margin:0;"><input type="checkbox" id="srAdvFakeip"><span data-i18n="sr_adv_fakedns">Enable Global FakeDNS (FakeIP)</span></label>
+                <label class="check-row" style="margin:0;"><input type="checkbox" id="srAdvLanDns"><span data-i18n="gw_lan_dns_toggle">LAN DNS Anti-Poisoning (53)</span></label>
+                <div class="row" style="gap:6px;">
+                  <span class="muted" style="font-size:12px;">FakeIP CIDR</span>
+                  <input type="text" id="srAdvFakeipRange" class="mono ctrl-sm" style="width:140px;" placeholder="198.18.0.0/15">
+                </div>
+              </div>
+              <div class="grid-3" style="margin-bottom:10px;">
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="gw_dns_direct">Domestic Direct DNS</label>
+                  <input type="text" id="srAdvDnsDirect" class="mono" placeholder="223.5.5.5, 114.114.114.114">
+                </div>
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="gw_dns_remote">Overseas Proxy DNS</label>
+                  <input type="text" id="srAdvDnsRemote" class="mono" placeholder="1.1.1.1">
+                </div>
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="gw_dns_rtype">Remote Protocol</label>
+                  <select id="srAdvDnsRtype">
+                    <option value="https">DoH (https)</option>
+                    <option value="tls">DoT (tls)</option>
+                    <option value="udp">UDP (53)</option>
+                    <option value="tcp">TCP (53)</option>
+                  </select>
+                </div>
+              </div>
+              <div class="grid-3" style="margin-bottom:10px;">
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="sr_health_url">Health Probe URL</label>
+                  <input type="text" id="srAdvHealthUrl" class="mono" placeholder="https://www.gstatic.com/generate_204">
+                </div>
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="sr_health_interval">Probe Interval</label>
+                  <input type="text" id="srAdvHealthInterval" class="mono" placeholder="5m">
+                </div>
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="sr_health_tol">Switch Tolerance (ms)</label>
+                  <input type="number" id="srAdvHealthTol" min="0" max="5000" value="50">
+                </div>
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="sr_ruleset_mirror">GitHub Rule-Set Mirror Prefix (Optional)</label>
+                <div class="row" style="gap:6px; flex-wrap:wrap;">
+                  <input type="text" id="srAdvMirror" class="mono" style="flex:1; min-width:220px;" placeholder="https://ghfast.top">
+                  <button type="button" class="btn btn-secondary btn-sm sr-mirror-chip" data-mirror="https://ghfast.top">ghfast.top</button>
+                  <button type="button" class="btn btn-secondary btn-sm sr-mirror-chip" data-mirror="https://gh-proxy.com">gh-proxy.com</button>
+                  <button type="button" class="btn btn-secondary btn-sm sr-mirror-chip" data-mirror="">Direct</button>
+                </div>
+              </div>
+            </div>
+          </section>
+
+          <section class="card" id="srGroupsCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="sr_groups_title">URLTest Speed Groups</h2>
+                <span class="bento-pill" id="srGroupCountPill">0</span>
+              </div>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-primary btn-sm" id="btnSrAddGroup" data-i18n="sr_btn_add_group">+ New Group</button>
+              </div>
+            </div>
+            <div id="srQuickRegBar" class="sr-quick-reg-bar"></div>
+            <div id="srGroupsList" class="sr-groups-grid"></div>
+          </section>
+
+          <section class="card" id="srRulesCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="sr_rules_title">Simple Routing Rules</h2>
+                <span class="bento-pill" id="srRuleCountPill">0</span>
+              </div>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnSrResetPresets" data-i18n="sr_btn_reset">Restore Defaults</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnSrAddRule" data-i18n="sr_btn_add">+ Add Rule</button>
+              </div>
+            </div>
+            <p class="muted" style="margin:0 0 10px;" data-i18n="sr_rules_desc">Rules match from top to bottom (drag ⠿ on the right to reorder). Click a rule name or "Edit" to configure built-in rule-sets, custom URLs, domains, IPs, and pre-proxy detour.</p>
+            <div id="srAlert" class="alert" style="margin-bottom:10px;"></div>
+            <div class="table-wrap">
+              <table class="sr-rules-table">
+                <thead>
+                  <tr>
+                    <th style="width:42px;" data-i18n="sr_col_on">On</th>
+                    <th data-i18n="sr_col_rule">Rule</th>
+                    <th style="width:220px;" data-i18n="sr_col_node">Outbound</th>
+                    <th style="width:190px;" data-i18n="sr_col_fallback">Fallback</th>
+                    <th style="width:82px;" class="sr-fakedns-col">FakeDNS</th>
+                    <th style="width:170px; text-align:right;" data-i18n="fw_col_actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="srRulesBody"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+
+        <!-- Sub 3A-2: Smart Select (智能优选) — autonomous node path optimizer -->
+        <div id="sub-gw-smart" class="hidden">
+          <section class="card" id="ssStatusCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <span class="sr-status-pill is-disabled" id="ssStatusPill"><span class="dot"></span><span id="ssStatusText" data-i18n="ss_status_disabled">Smart Select Disabled</span></span>
+                <span class="bento-pill" id="ssStrategyBadge">-</span>
+                <span class="bento-pill mono" id="ssEngineBadge">sing-box</span>
+                <span class="muted mono" id="ssEngineHint" style="font-size:11px;"></span>
+              </div>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <span class="bento-pill ss-unsaved-pill hidden" id="ssUnsavedPill"></span>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnSsProbeNow" data-i18n="ss_btn_probe">Probe Now</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnSsLogs" data-i18n="ss_btn_logs">Decision Logs</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnSsSaveApply" data-i18n="ss_btn_save_apply">Save &amp; Apply</button>
+              </div>
+            </div>
+            <div id="ssAlert" class="alert" style="margin-bottom:10px;"></div>
+            <div class="ss-kpi-grid">
+              <div class="ss-kpi-card">
+                <div class="ss-kpi-lbl" data-i18n="ss_kpi_baseline">Baseline Node</div>
+                <div class="ss-kpi-val mono" id="ssKpiBaseline">-</div>
+                <span class="bento-pill" id="ssKpiManagedTag">-</span>
+              </div>
+              <div class="ss-kpi-card">
+                <div class="ss-kpi-lbl" data-i18n="ss_kpi_active">Active Node</div>
+                <div class="ss-kpi-val mono" id="ssKpiActive">-</div>
+                <div class="ss-kpi-meta mono" id="ssKpiMetrics">-</div>
+              </div>
+              <div class="ss-kpi-card">
+                <div class="ss-kpi-lbl" data-i18n="ss_kpi_pool">Candidate Pool</div>
+                <div class="ss-kpi-val mono" id="ssKpiPoolCount">0</div>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnSsTogglePool" data-i18n="ss_btn_expand_pool">Expand Pool</button>
+              </div>
+            </div>
+            <div id="ssProbeProgressWrap" class="ss-probe-progress hidden">
+              <div class="ss-probe-head">
+                <span id="ssProbeProgressText" class="mono"></span>
+                <span id="ssProbeProgressPct" class="mono">0%</span>
+              </div>
+              <div class="ss-probe-bar"><div id="ssProbeProgressFill" class="ss-probe-fill" style="width:0%"></div></div>
+            </div>
+            <div id="ssPoolDrawer" class="ss-pool-drawer hidden">
+              <div class="ss-pool-chips" id="ssPoolChips"></div>
+              <div class="ss-pool-excluded" id="ssPoolExcluded"></div>
+            </div>
+            <div class="ss-last-log mono" id="ssLastLogLine"></div>
+          </section>
+
+          <section class="card" id="ssCardStrategy">
+            <div class="card-head">
+              <h2 data-i18n="ss_card_strategy">Strategy &amp; Candidate Pool</h2>
+            </div>
+            <div class="row" style="gap:18px; flex-wrap:wrap; margin-bottom:12px;">
+              <label class="sr-switch ss-toggle"><input type="checkbox" id="ssEnabled"><span class="sr-switch-track"></span><span class="ss-toggle-text" data-i18n="ss_enable">Enable Smart Select</span></label>
+              <label class="sr-switch ss-toggle"><input type="checkbox" id="ssTakeoverDefault"><span class="sr-switch-track"></span><span class="ss-toggle-text" data-i18n="ss_takeover">Auto-manage default outbound</span></label>
+            </div>
+            <div class="grid-2" style="margin-bottom:12px;">
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="ss_strategy">Strategy</label>
+                <select id="ssStrategy">
+                  <option value="latency_failover" data-i18n="ss_strat_latency">Latency Failover</option>
+                  <option value="failover_sticky" data-i18n="ss_strat_sticky">Sticky Failback</option>
+                </select>
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="ss_baseline_node">Baseline Node</label>
+                <select id="ssBaselineNode">
+                  <option value="" data-i18n="ss_baseline_auto">Auto (fastest healthy candidate)</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label class="lbl" data-i18n="ss_pool_scope">Candidate Pool Scope</label>
+              <select id="ssPoolScope">
+                <option value="all" data-i18n="ss_pool_all">All compatible nodes</option>
+                <option value="custom" data-i18n="ss_pool_custom">Custom selection</option>
+              </select>
+            </div>
+            <div id="ssCustomNodesWrap" class="ss-custom-nodes hidden">
+              <div id="ssCustomNodesList"></div>
+            </div>
+            <div class="row" style="gap:18px; flex-wrap:wrap; margin-top:12px;">
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="ssFilterInfo"><span data-i18n="ss_filter_info">Exclude info/announcement nodes</span></label>
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="ssExcludeMult"><span data-i18n="ss_exclude_mult">Exclude &gt;1x multiplier nodes</span></label>
+            </div>
+          </section>
+
+          <section class="card" id="ssCardTuning">
+            <div class="card-head">
+              <h2 data-i18n="ss_card_tuning">Hysteresis &amp; Probing</h2>
+            </div>
+            <div class="grid-3">
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="ss_health_interval">Health Interval (s)</label>
+                <input type="number" id="ssHealthInterval" min="10" max="300" step="1">
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="ss_fail_threshold">Fail Threshold</label>
+                <input type="number" id="ssFailThreshold" min="1" max="5" step="1">
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="ss_comfort_ms">Comfort Latency (ms)</label>
+                <input type="number" id="ssComfortMs" min="20" max="2000" step="1">
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="ss_high_bw_kbps">High-BW Silence (KB/s)</label>
+                <input type="number" id="ssHighBwKbps" min="0" max="1048576" step="1">
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="ss_optimize_interval">Optimize Interval (s)</label>
+                <input type="number" id="ssOptimizeInterval" min="60" max="86400" step="1">
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="ss_improve_pct">Min Improvement (%)</label>
+                <input type="number" id="ssImprovePct" min="5" max="90" step="1">
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="ss_improve_ms">Min Improvement (ms)</label>
+                <input type="number" id="ssImproveMs" min="10" max="2000" step="1">
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="ss_consecutive_wins">Consecutive Wins</label>
+                <input type="number" id="ssConsecutiveWins" min="1" max="10" step="1">
+              </div>
+              <div class="field hidden" style="margin:0;" id="ssFailbackRoundsWrap">
+                <label class="lbl" data-i18n="ss_failback_rounds">Failback Stable Rounds</label>
+                <input type="number" id="ssFailbackRounds" min="1" max="20" step="1">
+              </div>
+            </div>
+            <div class="field" style="margin:12px 0 0;">
+              <label class="lbl" data-i18n="ss_probe_url">Probe URL</label>
+              <input type="text" id="ssProbeUrl" class="mono" placeholder="https://www.gstatic.com/generate_204">
+            </div>
+          </section>
         </div>
 
         <!-- Sub 3B: BIRD 2 eBGP & Overseas Routes -->
@@ -1848,8 +2121,8 @@
                 <span class="bento-pill" id="ssBlCnt">0</span>
               </div>
               <div class="row" style="gap:6px; flex-wrap:wrap;">
-                <input type="text" id="ssBlIpInput" class="mono" style="width:165px; height:30px; padding:4px 8px;" placeholder="IP / CIDR (e.g. 1.2.3.4)">
-                <input type="text" id="ssBlReasonInput" style="width:150px; height:30px; padding:4px 8px;" data-i18n-placeholder="ss_bl_reason_ph" placeholder="Reason">
+                <input type="text" id="ssBlIpInput" class="mono" style="width:165px;" placeholder="IP / CIDR (e.g. 1.2.3.4)">
+                <input type="text" id="ssBlReasonInput" style="width:150px;" data-i18n-placeholder="ss_bl_reason_ph" placeholder="Reason">
                 <button type="button" class="btn btn-danger btn-sm" id="btnAddSsBl" data-i18n="ss_bl_add">+ Ban IP</button>
               </div>
             </div>
@@ -1896,7 +2169,7 @@
             <div class="sb-modal-head">
               <div class="row" style="gap:10px; flex-wrap:wrap;">
                 <h2 style="margin:0; font-size:15px;" data-i18n="gw_bin_title">Proxy Kernel Binary Manager</h2>
-                <select id="binEngineSwitch" style="width:auto; height:30px; padding:2px 8px;">
+                <select id="binEngineSwitch" style="width:auto;">
                   <option value="sing-box">sing-box</option>
                   <option value="mirage-rs">mirage-rs</option>
                 </select>
@@ -2018,7 +2291,7 @@
 
             <div class="sub-card hidden" id="gwGrpManualBox" style="margin-bottom:10px; padding:10px;">
               <div class="row-between" style="gap:8px; margin-bottom:8px; flex-wrap:wrap;">
-                <input type="text" id="gwGrpManualSearch" style="flex:1; min-width:160px; height:30px; padding:4px 8px;" data-i18n-placeholder="gw_grp_man_ph" placeholder="Search nodes to select...">
+                <input type="text" id="gwGrpManualSearch" class="ctrl-sm" style="flex:1; min-width:160px;" data-i18n-placeholder="gw_grp_man_ph" placeholder="Search nodes to select...">
                 <div class="row" style="gap:6px;">
                   <button type="button" class="btn btn-secondary btn-sm" id="btnGwGrpManAll" data-i18n="gw_grp_man_all">Select All</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btnGwGrpManNone" data-i18n="gw_grp_man_none">Clear</button>
@@ -2517,8 +2790,8 @@
               </div>
               <div class="row-between" style="gap:8px; margin-bottom:8px; flex-wrap:wrap;">
                 <div class="row" style="gap:6px; flex:1; min-width:200px;">
-                  <input type="text" id="sbRsSearch" style="flex:1; max-width:280px; height:30px; padding:4px 8px;" data-i18n-placeholder="rs_search_ph" placeholder="Search keyword (e.g. openai, cn, netflix, ads)...">
-                  <select id="sbRsFmtFilter" style="width:auto; height:30px; padding:4px 8px;">
+                  <input type="text" id="sbRsSearch" class="ctrl-sm" style="flex:1; max-width:280px;" data-i18n-placeholder="rs_search_ph" placeholder="Search keyword (e.g. openai, cn, netflix, ads)...">
+                  <select id="sbRsFmtFilter" class="ctrl-sm" style="width:auto;">
                     <option value="all">.srs + .json</option>
                     <option value="binary">.srs</option>
                     <option value="source">.json</option>
@@ -2542,9 +2815,9 @@
               </div>
               <div class="row-between" style="gap:8px; flex-wrap:wrap; padding-top:8px; border-top:1px solid var(--border);">
                 <div class="row" style="gap:8px; flex-wrap:wrap;">
-                  <input type="text" id="sbRsBatchDetour" class="mono" style="width:92px; height:30px; padding:4px 8px;" value="direct" title="Download Detour" placeholder="direct">
-                  <input type="text" id="sbRsBatchInterval" class="mono" style="width:62px; height:30px; padding:4px 8px;" value="1d" title="Update Interval" placeholder="1d">
-                  <select id="sbRsAutoRuleOut" style="width:auto; min-width:155px; height:30px; padding:4px 8px;"></select>
+                  <input type="text" id="sbRsBatchDetour" class="mono ctrl-sm" style="width:92px;" value="direct" title="Download Detour" placeholder="direct">
+                  <input type="text" id="sbRsBatchInterval" class="mono ctrl-sm" style="width:62px;" value="1d" title="Update Interval" placeholder="1d">
+                  <select id="sbRsAutoRuleOut" class="ctrl-sm" style="width:auto; min-width:155px;"></select>
                 </div>
                 <div class="row" style="gap:8px;">
                   <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
@@ -2574,61 +2847,70 @@
             </div>
           </div>
         </div>
-        <!-- Sub 3D: Split-Tunneling Rules (分流规则) — presets + custom rules with node targets -->
-        <div id="modalGwSplit" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-          <div class="modal-dialog modal-lg" style="max-width:1000px;">
+        <!-- Modal: Simple Routing Rule Editor -->
+        <div id="modalSrRule" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+          <div class="modal-dialog modal-lg" style="max-width:780px;">
             <div class="sb-modal-head">
-              <h2 style="margin:0; font-size:15px;" data-i18n="split_title">Split-Tunneling Rules</h2>
+              <h2 style="margin:0; font-size:15px;" id="srModalTitle" data-i18n="sr_modal_title">Edit Routing Rule</h2>
               <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
             </div>
             <div class="modal-body">
-          <section class="card">
-            <div class="card-head">
-              <div class="row" style="gap:8px; flex-wrap:wrap;">
-                <h2 data-i18n="split_title">Split-Tunneling Rules</h2>
-                <span class="badge" id="splitEngineBadge"></span>
-              </div>
-              <button type="button" class="btn btn-secondary btn-sm" id="btnSplitRefresh" data-i18n="split_refresh">Refresh</button>
-            </div>
-            <p class="muted" style="margin:0 0 10px;" data-i18n="split_desc">Pick a target for each preset or custom rule; changes are compiled into the gateway profile and applied immediately.</p>
-            <div id="splitPresetGrid" style="display:grid; grid-template-columns:repeat(auto-fill,minmax(250px,1fr)); gap:10px;"></div>
-          </section>
-          <section class="card">
-            <div class="card-head"><h2 data-i18n="split_rules_title">Custom Rules</h2></div>
-            <div id="splitRulesList"></div>
-            <div style="display:grid; grid-template-columns:repeat(auto-fill,minmax(220px,1fr)); gap:8px; margin-top:10px;">
-              <div class="field"><label class="lbl" data-i18n="split_rule_name">Rule name</label><input type="text" id="splitNewName" maxlength="80"></div>
-              <div class="field"><label class="lbl" data-i18n="split_rule_type">Match type</label>
-                <select id="splitNewType">
-                  <option value="domain_suffix" data-i18n="split_type_suffix">Domain suffix</option>
-                  <option value="domain" data-i18n="split_type_domain">Exact domain</option>
-                  <option value="domain_keyword" data-i18n="split_type_keyword">Domain keyword</option>
-                  <option value="ip_cidr" data-i18n="split_type_cidr">IP CIDR</option>
-                </select>
-              </div>
-              <div class="field"><label class="lbl" data-i18n="split_target">Target</label><select id="splitNewTarget"></select></div>
-            </div>
-            <!-- Advanced: quick-compose a speed-test group from checked nodes
-                 and adopt it as this rule's target. Split rules complement the
-                 routing/rule-set module and depend on the selector + custom
-                 urltest groups maintained by subscriptions & exit nodes. -->
-            <div id="splitQuickGroupWrap" style="margin-top:8px;">
-              <button type="button" class="btn btn-secondary btn-sm" id="btnSplitQuickGroupToggle" data-i18n="split_qg_toggle">Quick-create speed-test group ▾</button>
-              <div id="splitQuickGroupPanel" class="hidden" style="margin-top:8px; padding:10px; border:1px solid var(--border); border-radius:8px;">
-                <div class="field" style="margin-bottom:8px;"><label class="lbl" data-i18n="split_qg_name">Group name</label><input type="text" id="splitQuickGroupName" maxlength="80" placeholder="auto-hk"></div>
-                <div class="lbl" style="margin-bottom:4px;" data-i18n="split_qg_pick_nodes">Select nodes</div>
-                <div id="splitQuickGroupNodes" style="display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); gap:4px; max-height:160px; overflow:auto;"></div>
-                <div class="row" style="justify-content:flex-end; gap:8px; margin-top:8px;">
-                  <button type="button" class="btn btn-primary btn-sm" id="btnSplitQuickGroupCreate" data-i18n="split_qg_create">Create group &amp; use as target</button>
+              <div class="grid-2" style="margin-bottom:10px;">
+                <div class="field" style="margin:0;"><label class="lbl" data-i18n="sr_edit_name">Rule Name</label><input type="text" id="srEditName" maxlength="80"></div>
+                <div class="row" style="gap:16px; align-items:flex-end; padding-bottom:6px; flex-wrap:wrap;">
+                  <label class="check-row" style="margin:0;"><input type="checkbox" id="srEditEnabled" checked><span data-i18n="sr_col_on">Enabled</span></label>
+                  <label class="check-row" style="margin:0;"><input type="checkbox" id="srEditFakedns"><span style="color:var(--warn-text); font-weight:600;">FakeDNS</span></label>
                 </div>
               </div>
+              <div class="grid-3" style="margin-bottom:12px;">
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="sr_col_node">Outbound</label>
+                  <div class="sr-target-row">
+                    <select id="srEditTarget"></select>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btnSrEditQuickGroup" data-i18n-title="sr_btn_add_group" title="New URLTest Group">+</button>
+                  </div>
+                </div>
+                <div class="field" style="margin:0;"><label class="lbl" data-i18n="sr_col_fallback">Fallback</label><select id="srEditFallback"></select></div>
+                <div class="field" style="margin:0;"><label class="lbl" data-i18n="sr_edit_detour">Pre-Proxy Detour</label><select id="srEditDetour"></select></div>
+              </div>
+              <div class="field" style="margin-bottom:12px;">
+                <label class="lbl" data-i18n="sr_edit_builtins">Built-in Rule-Sets</label>
+                <div id="srEditBuiltinWrap"></div>
+              </div>
+              <div class="field" style="margin-bottom:10px;">
+                <label class="lbl" data-i18n="sr_edit_custom_urls">Custom Rule-Set URLs (.srs / .json, one per line)</label>
+                <textarea id="srEditCustomUrls" rows="2" class="mono" placeholder="https://raw.githubusercontent.com/.../rule.srs"></textarea>
+              </div>
+              <div class="grid-2" style="margin-bottom:12px;">
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="sr_edit_domains">Custom Domains (one per line; supports full: / keyword: / regexp:)</label>
+                  <textarea id="srEditDomains" rows="4" class="mono" placeholder="example.com&#10;full:exact.example.com&#10;keyword:openai"></textarea>
+                </div>
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="sr_edit_ips">Custom IP CIDRs (one per line)</label>
+                  <textarea id="srEditIps" rows="4" class="mono" placeholder="1.2.3.0/24&#10;8.8.8.8/32"></textarea>
+                </div>
+              </div>
+              <div class="row" style="justify-content:flex-end; gap:8px;">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnSrSaveModal" data-i18n="sr_modal_save">Save Rule</button>
+              </div>
             </div>
-            <div class="field" style="margin-top:8px;"><label class="lbl" data-i18n="split_rule_values">Values (one per line)</label><textarea id="splitNewValues" rows="4" class="mono"></textarea></div>
-            <div class="row" style="justify-content:flex-end; gap:8px; margin-top:10px;">
-              <button type="button" class="btn btn-secondary btn-sm hidden" id="btnSplitCancelEdit" data-i18n="split_edit_cancel">Cancel editing</button>
-              <button type="button" class="btn btn-primary btn-sm" id="btnSplitAdd" data-i18n="split_btn_add">Add rule</button>
+          </div>
+        </div>
+
+        <!-- Smart Select (智能优选) decision logs -->
+        <div id="modalSsLogs" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+          <div class="modal-dialog modal-lg" style="max-width:780px;">
+            <div class="sb-modal-head">
+              <h2 style="margin:0; font-size:15px;" id="ssLogsModalTitle" data-i18n="ss_logs_title">Smart Select Decision Logs</h2>
+              <div class="row" style="gap:6px;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnSsLogsRefresh" data-i18n="btn_refresh">Refresh</button>
+                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              </div>
             </div>
-          </section>
+            <div class="modal-body">
+              <div id="ssLogsBody" class="ss-log-list"></div>
             </div>
           </div>
         </div>
@@ -2868,7 +3150,7 @@
             <div class="card-head">
               <h2 data-i18n="term_title">Web Terminal &amp; VM Serial Console</h2>
               <div class="row">
-                <select id="termTargetSel" style="width:auto; min-width:190px; min-height:36px; padding:6px 10px;"></select>
+                <select id="termTargetSel" style="width:auto; min-width:190px;"></select>
                 <button type="button" class="btn btn-primary btn-sm" id="btnConnectTerm">Connect</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnDisconnectTerm">Disconnect</button>
               </div>
@@ -2896,7 +3178,7 @@
             <div class="card-head">
               <h2 data-i18n="logs_title">System Logs (journald)</h2>
               <div class="row">
-                <label class="check-row" style="min-height:36px;"><input type="checkbox" id="logLiveTail"><span>Live Tail (3s)</span></label>
+                <label class="check-row"><input type="checkbox" id="logLiveTail"><span>Live Tail (3s)</span></label>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshLogs" data-i18n="btn_refresh">Refresh</button>
                 <a class="btn btn-secondary btn-sm" id="btnDownloadLogs" href="/api/logs/download?unit=all&lines=1000">Download .log</a>
               </div>
@@ -3312,7 +3594,7 @@
             <div class="stat"><div class="k" data-i18n="usb_pm_k_time">Suspended Time</div><div class="v mono" id="usbPmSuspTime">-</div></div>
           </div>
           <div class="row" style="gap:8px; margin-bottom:10px; align-items:center;">
-            <select id="usbPmDelay" style="width:auto; min-width:130px; height:36px; min-height:36px; padding:4px 10px;">
+            <select id="usbPmDelay" style="width:auto; min-width:130px;">
               <option value="5000" data-i18n="usb_pm_d5">Idle 5s</option>
               <option value="10000" data-i18n="usb_pm_d10">Idle 10s</option>
               <option value="30000" data-i18n="usb_pm_d30">Idle 30s</option>
@@ -3436,12 +3718,14 @@
                 <input type="file" id="otaFileInput" accept=".img,.gz,.xz,.zst" style="flex:1; min-width:200px;">
                 <button type="button" class="btn btn-primary btn-full-xs" id="btnOtaUpload" data-i18n="ota_upload_btn">Upload &amp; Stage Upgrade</button>
               </div>
+              <label class="check-row" style="margin-top:8px; font-size:12px;"><input type="checkbox" id="otaAllowUnsigned"><span class="muted" data-i18n="ota_allow_unsigned">Allow unsigned firmware (local testing only)</span></label>
             </div>
             <div class="sub-card" style="margin-bottom:10px;">
               <div class="row">
                 <input type="text" id="otaUrlInput" class="mono" style="flex:1; min-width:200px;" placeholder="https://.../debian-kvm-&lt;version&gt;-amd64.img.gz">
                 <button type="button" class="btn btn-secondary btn-full-xs" id="btnOtaPullUrl" data-i18n="ota_url_btn">Fetch from URL</button>
               </div>
+              <label class="check-row" style="margin-top:8px; font-size:12px;"><input type="checkbox" id="otaAllowInsecureUrl"><span class="muted" data-i18n="ota_allow_insecure_url">Allow LAN HTTP / private sources</span></label>
             </div>
             <div id="otaProgWrap" class="hidden" style="margin-bottom:10px;">
               <div class="muted mono" id="otaProgText" style="margin-bottom:6px; font-size:12px;"></div>
