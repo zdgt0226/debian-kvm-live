@@ -10,6 +10,21 @@
 
 ---
 
+## 2026-12-15 (构建发布：v4.7.7 首个 Ed25519 签名固件镜像与 OTA 公钥入库)
+
+- **原因**：交付 P1-1 固件签名供应链：生成官方 Ed25519 OTA 签名密钥对，将公钥固化进只读 SquashFS 信任锚（`/usr/share/appliance/ota-pubkey.pem`），并以该密钥签名重建统一磁盘镜像，使 fail-closed OTA 策略下的设备可验证升级链。
+- **变更**：
+  - `tools/ota-keygen.sh` 生成密钥对：私钥仅存于仓库外 `/root/.config/debian-kvm-live/ota-signing.key`（mode 600，未入库）；公钥写入 `config/includes.chroot/usr/share/appliance/ota-pubkey.pem`（mode 644），`.gitignore` 新增 `!config/includes.chroot/usr/share/appliance/ota-pubkey.pem` 白名单放行。
+  - 公钥 SHA-256 (DER) 指纹：`0a99d4196bf79ac3dd431e28d1d998098aa77f4a5bf8a7c3c8d3620aabfe2bad`。
+  - `lb clean && lb config` 后全量 `lb build`（日志 `build-20261215-100935.log`，退出 0，"Build completed successfully"）；`OTA_SIGNING_KEY=... bash tools/build-disk-image.sh` 产出签名镜像：`signed: true`，`manifest.sha256.sig` 对内置公钥交叉验证 OK。
+- **关键文件**：`config/includes.chroot/usr/share/appliance/ota-pubkey.pem`、`.gitignore`、`docs/designs/CHANGELOG.md`。
+- **验证**：
+  - `binary/live/filesystem.squashfs` 214,396,928 字节（204 MiB ≤ 320 MiB 目标）；`unsquashfs -cat` MD5 与 `config/includes.chroot/` 源文件逐一比对全部 MATCH：`ota-pubkey.pem`、`appliance-web/app.css`、`app.js`、`logs_policy_mgr.py`、`gw_diag.py`（5/5）。
+  - `debian-kvm-v4.7.7-amd64.img.gz` 270,833,173 字节（≈258.3 MiB），SHA-256 `9f1871ee70b5424ce06449e8f9c2bf79c15de8d0c5116623928d6ba3a5a82e47`（`.sha256` 同步生成）。
+  - `tools/verify-release.sh` 全部门禁通过（ALL RELEASE GATES PASSED，退出 0）：零 `.pyc`/`__pycache__`、脚本 LF/shebang/shell+node 语法、版本硬编码扫描、pyflakes 50 文件、Python 单测 214/214 OK、构建产物与 `config/` 同步、squashfs/initrd 尺寸、镜像新于 squashfs、package-lists↔chroot dpkg 交叉核对。
+
+---
+
 ## 2026-12-15 (文档：确立 Web UI 设计原则「以布局自解释，减少冗余标签」)
 
 - **原因**：梳理 `AGENTS.md` 时误删了末尾的 UI 设计理念句（`Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.`）；该理念对 Web 面板 UI 打磨仍有指导价值，应作为正式设计原则沉淀。

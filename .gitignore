@@ -38,4 +38,5 @@ __pycache__/
 *.key
 *.pem
 !config/includes.chroot/etc/appliance/ota-pubkey.pem
+!config/includes.chroot/usr/share/appliance/ota-pubkey.pem
 *.shadow
