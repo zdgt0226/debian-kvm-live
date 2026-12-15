@@ -761,8 +761,14 @@ def _validate_image_name(name: str) -> str:
         raise ValueError(f"Unsupported image extension (allowed: {', '.join(sorted(persistence_mgr.ALLOWED_IMAGE_EXTS))})")
     return clean
 
-def stream_image_upload(name: str, rfile, content_length: int) -> dict:
-    """Stream large Tier 3 VM disk directly from HTTP socket to USB /v2/images/<name> (zero /run tmpfs buffer)."""
+def stream_image_upload(name: str, rfile, content_length: int, overwrite: bool = False) -> dict:
+    """Stream large Tier 3 VM disk directly from HTTP socket to USB /v2/images/<name> (zero /run tmpfs buffer).
+
+    Duplicate-safety (UI overwrite confirmation): by default an existing image
+    name is rejected with FileExistsError (HTTP 409 IMAGE_EXISTS) before a single
+    payload byte is read. Callers passing overwrite=True may replace it —
+    _rotate_tmp_into_place() atomically rotates the previous file to .prev.
+    """
     clean = _validate_image_name(name)
     if content_length <= 0:
         raise ValueError("Content-Length header must be > 0 for image upload")
@@ -777,6 +783,10 @@ def stream_image_upload(name: str, rfile, content_length: int) -> dict:
             img_dir = mnt / "v2" / "images"
             img_dir.mkdir(parents=True, exist_ok=True)
             dst = img_dir / clean
+            # Fail-closed duplicate guard: reject before reading rfile or creating
+            # tmp, so a plain re-upload can never silently clobber an existing image.
+            if dst.exists() and not overwrite:
+                raise FileExistsError(f"VM image '{clean}' already exists; pass overwrite=1 to replace it.")
             tmp = img_dir / f".{clean}.tmp"
             h = hashlib.sha256()
             remaining = content_length

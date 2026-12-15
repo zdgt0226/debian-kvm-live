@@ -10,6 +10,56 @@
 
 ---
 
+## 2026-12-15 (UI 优化：移动端顶栏未保存状态双行对称网格布局，消除斜向错位换行)
+
+- **原因**：在手机端（`<=640px`），顶栏存在未保存变更时，`.topbar-left` 内的标题 + `HTTP` + `未保存 (N) ▾` 与 `.topbar-actions` 内的按钮总宽超出屏宽，`flex-wrap: wrap` + `margin-left: auto` 将整个右侧操作区挤到第二行右端，形成左上+右下的斜向错位，且未同步增高 `--topbar-h` 导致弹窗/Toast 遮挡第二行。
+- **变更**：
+  - `app.css`：`<=768px` 隐藏冗余的 `#topProtoBadge`（协议由浏览器地址栏指示）；`<=640px` 隐藏 `#topBadge`/`#btnQuickTerm`/`#btnLogoutTop`（均已在底部导航「更多」面板提供），常规态保持单行不换行；当存在未保存变更（`.topbar:has(#unsavedWrap:not(.hidden))`）时自动切换为对称 2 行 CSS Grid（第 1 行：左标题 + 右主题/语言切换；第 2 行：左 `未保存 (N) ▾` 与右 `保存到 U 盘` 等高 36px 对齐，且按钮跨列严格对齐上方主题+语言宽度），并同步上调 `--topbar-h: 96px` 防止弹出层重叠。
+  - `tests/test_v4_appliance.py`：在 `test_stable_width_vm_action_grid_toast_feedback_and_overwrite_keys` 补充移动端顶栏双行网格与 `--topbar-h: 96px` 回归断言。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/app.css`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
+- **验证**：回归单测通过，纯 LF 与 CSS 花括号配平校验通过。
+
+---
+
+## 2026-12-15 (UX 批次：镜像上传覆盖确认 + 409 防护、标签切换零宽度跳动、桌面 VM 操作三列网格、统一 2 秒 Toast 反馈)
+
+- **原因**：四项用户体验与后端安全缺陷：① VM 镜像重名上传会静默覆写 `/v2/images/` 既有镜像（仅事后 `.prev` 兜底），无确认交互也无后端拦截；② 侧边栏在短页签（无滚动条）与长页签（有滚动条）间切换时，滚动条出现/消失导致 `.app-shell`/`.content` 横向宽度跳动；③ 桌面端 `.vm-actions` 为左对齐 flex 换行，按钮参差拥挤，不如移动端 3 列网格整齐；④ `showAlert` 内联横幅与 Toast 双轨并行且默认停留 4.2–6.5 秒，操作反馈拖沓且残留常驻横幅。
+- **变更**：
+  - **镜像覆盖确认（后端）**：`pm_backup_stream.stream_image_upload()` 新增 `overwrite: bool = False` 参数，在 `mount_persistence("rw")` 内解析 `dst` 后、读取请求体/创建 tmp 前检查重名，未授权覆写时抛出 `FileExistsError`（零字节读取、无 tmp 残留）；`appliance-web._handle_image_upload()` 解析 `overwrite` 查询参数（`1/true/yes`）并透传，捕获 `FileExistsError` 返回 `409 {"code": "IMAGE_EXISTS"}`（不再落入 500）。
+  - **镜像覆盖确认（前端）**：`uploadVmImage()` 改为 `async`，上传前经 `/api/vms/list` 尽力查询 `templates` 重名镜像：命中则弹 `confirmAction` 危险确认（EN/ZH i18n 文案含镜像名/大小、运行中 VM 挂载提示、`.prev` 轮转说明），确认后追加 `&overwrite=1`，取消则中止；`xhr.onload` 新增 409 分支显示本地化冲突提示。`i18n.js` 新增 5 个 EN/ZH 对称键（`img_upload_dup_title`/`img_upload_dup_confirm`/`img_upload_dup_inuse`/`img_upload_dup_replace_btn`/`img_upload_conflict`，占位符 `{name}/{size}/{vms}` 双语文一致）。
+  - **零宽度跳动**：`app.css` `html` 新增 `scrollbar-gutter: stable` + `@supports not` 回落 `overflow-y: scroll`；`.content` 锁定 `min-width: 0; overflow-x: clip`；新增 `.content > [id^="tab-"] { width: 100%; min-width: 0; }` 钉死页签面板宽度，页签切换不再挤压/拉伸内容轨道。
+  - **桌面 VM 操作网格**：桌面 `.vm-actions` 由 flex 换行升级为等宽 3 列网格（`repeat(3, minmax(68px, 1fr))`，`min-width: 214px; max-width: 264px`），`.vm-actions > .btn-ok:first-child` 整行 spanning 使停止态 VM 呈现「全宽启动 + 2×3」、运行态呈现整齐 3×3；移动端 `<=960px` 保持全宽 3 列（补 `min-width: 0; max-width: none` 覆盖桌面约束）。
+  - **统一 2 秒 Toast**：`showToast` 默认 TTL 改为 2000ms，按消息文本去重（重复消息原地刷新计时/重播入场动画而非堆叠），自动消失增加 `.toast-item.is-leaving` 160ms 淡出过渡（点击关闭仍即时移除）；`showAlert(id, type, text, opts)` 重构：仅持久/进行中状态保留内联 `.alert`（`opts.inline === true`、`⏳` 前缀后台任务、`vmListMsg` 的 libvirtd 未运行通告），其余瞬时反馈一律 `hideAlert(id)` + 2 秒 Toast，后台任务完成后自动清除旧内联横幅并以 Toast 呈现结果；`#toastStack`（`z-index: 160`）在登录/首启界面与模态框之上均可见。
+  - **测试**：`tests/test_v4_appliance.py` 新增 3 个回归测试——`TestPersistenceMgr.test_image_upload_duplicate_guard_and_overwrite_rotation`（重名 `FileExistsError` 零读取 + `overwrite=True` 替换并轮转 `.prev`/`.sha256`）、`TestApplianceWebGuards.test_image_upload_http_409_guard_and_overwrite_200`（HTTP 200/409 IMAGE_EXISTS/200+`.prev` 全链路）、`TestGatewayProfileAndUi.test_stable_width_vm_action_grid_toast_feedback_and_overwrite_keys`（scrollbar-gutter/`.content` 锁宽/页签钉宽、桌面 3 列网格与移动端覆盖、2000ms TTL/去重/淡出/showAlert 路由、5 个覆盖确认 i18n 键双语对称与占位符一致）。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/pm_backup_stream.py`、`config/includes.chroot/usr/local/sbin/appliance-web`、`config/includes.chroot/usr/local/share/appliance-web/app.js`、`config/includes.chroot/usr/local/share/appliance-web/app.css`、`config/includes.chroot/usr/local/share/appliance-web/i18n.js`、`tests/test_v4_appliance.py`。
+- **验证**：`bash tools/verify-release.sh --pre-build` 全部门禁通过（纯 LF、shebang/`+x`、`sh -n`/`bash -n`、`node --check`、无硬编码版本、pyflakes、全量 unittest、零 `.pyc`）。
+
+---
+
+## 2026-12-15 (远端备份列表：移除 rsync 冗余警告横幅并结构化 i18n 本地化剩余提示)
+
+- **原因**：`list_remote_backups()` 在 rsync 成功列举时附带固定警告文案（retention pruning 提示），与 rsync 卡片既有说明（`rb_rsync_note`）重复，且 `#btnRbList` 直接渲染英文 `message` 无法本地化；剩余两条提示（rsync 远端目录未创建、自定义 HTTP 不支持列举）同样为硬编码英文。
+- **变更**：
+  - `remote_backup_mgr.py`：rsync 成功返回精简为 `{"ok", "provider", "items"}`（与 webdav/s3 对齐，不再输出 `message`）；rsync 目录未创建分支新增 `message_key="rb_list_dir_missing"` + `params={"target": ...}`；自定义 HTTP 分支新增 `message_key="rb_list_http_unsupported"` + `params={}`；两处均保留旧英文 `message` 向后兼容。
+  - `i18n.js`：新增 EN/ZH 对称键 `rb_list_dir_missing`（含 `{target}` 占位符）与 `rb_list_http_unsupported`；`app.js` `#btnRbList` 处理器优先经 `i18nKeyExists`/`tf` 渲染 `message_key`（回落 `message`），仅在消息非空时 `showAlert("rbMsg", "warn", ...)`。
+  - `tests/test_v4_appliance.py`：扩展 rsync 列举断言（成功返回不含 `message`/`message_key`；目录缺失分支校验 `message_key`/`params`/legacy `message`；http 分支校验 `rb_list_http_unsupported`），并在 i18n 键计数检查中追加两个新键的 EN/ZH 双存在性与 `{target}` 占位符断言。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/remote_backup_mgr.py`、`config/includes.chroot/usr/local/share/appliance-web/i18n.js`、`config/includes.chroot/usr/local/share/appliance-web/app.js`、`tests/test_v4_appliance.py`。
+- **验证**：`bash tools/verify-release.sh --pre-build` 全部门禁通过（纯 LF、shebang/`+x`、`sh -n`/`bash -n`、`node --check`、pyflakes、全量 unittest、零 `.pyc`）。
+
+---
+
+## 2026-12-15 (UI 修复：rsync 面板 SSH 私钥路径输入框被 `.btn-sm` 压缩，高度与标准控件不一致)
+
+- **原因**：「远程备份」→ `rsync (SSH / Daemon)` 面板（`#rbPaneRsync`）中 `#rbRsyncSshKey` 与 `.btn-sm` 按钮 `#btnRbGenKey` 同处一个 `.row`，触发 `app.css` 紧凑对齐规则 `.row:has(> .btn-sm) > input[type=text]:not(.ctrl-md)`，输入框被压缩为 `--ctrl-h-sm`（32px），明显小于 `#rbRsyncSshPort`/`#rbRsyncTarget` 等标准 `--ctrl-h`（38px）兄弟控件；且该输入框 `flex:1` 无 `min-width:0`，在等三分栏 `.grid-3` 中与极窄的 SSH Port 列同排，路径输入框被横向挤压。Shadowsocks 共享卡片存在同类问题：`#ssSharePubHost`/`#ssShareUri` 与标准 `--ctrl-h` 输入框 `#ssShareRemark` 同排却被相邻 `.btn-sm` 按钮压缩。
+- **变更**：
+  - `index.html`：`#btnRbGenKey`、`#btnDetectSsPubIp`、`#btnCopySsUri` 移除 `.btn-sm`（恢复标准 `.btn` 高度，紧凑对齐规则不再触发）；`#rbRsyncSshKey`、`#ssShareUri` 补 `min-width:0` 正确 flex 收缩；rsync 面板三栏行改用 `grid-3 rb-rsync-grid`，Compress 字段移除内联 `align-items:flex-end`（基线对齐改由 CSS 统一处理）。
+  - `app.css`：新增 `.rb-rsync-grid` 比例网格（Port `minmax(150px,1fr)` | 密钥路径 `minmax(0,2.2fr)` | Compress `auto`）与字段拉伸基线对齐规则（`margin-top:auto`，消除标签换行导致的高度错位）；`<=768px` 媒体块新增 `.grid-3.rb-rsync-grid` 单列堆叠（双类选择器优先于 `<=960px` 的 `.grid-3` 两列规则），`<=960px` 沿用既有 `.grid-3` 两列 + Compress 整行行为；工具栏/卡片头紧凑行均未改动。
+  - `tests/test_v4_appliance.py`：新增 `TestGatewayProfileAndUi.test_rsync_pane_ssh_key_standard_ctrl_height` 回归断言（`#btnRbGenKey` 无 `.btn-sm`、`#rbRsyncSshKey` 具备 `min-width:0`、`.rb-rsync-grid` 接线与移动端单列堆叠规则存在）。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/index.html`、`config/includes.chroot/usr/local/share/appliance-web/app.css`、`tests/test_v4_appliance.py`。
+- **验证**：`bash tools/verify-release.sh --pre-build` 全部门禁通过（纯 LF、shebang/`+x`、shell/JS/Python 语法、pyflakes、全量 unittest、零 `.pyc`）；CSS 花括号配平与新回归断言单独复核通过。
+
+---
+
 ## 2026-12-15 (文档治理：重构规范 `AGENTS.md` 开发准则并同步 `COLLABORATION_DESIGN.md`)
 
 - **原因**：原 `AGENTS.md` 侧重架构摘要，缺少与 `v4.7.7` 现网能力对齐的条目（Fail-Closed Ed25519 OTA 签名、Smart Select/诊断观测、全内存 `LogNamespace` 日志策略）以及可执行的后端/Shell/前端/测试门禁与测试宿主机安全准则；`docs/COLLABORATION_DESIGN.md` 仍停留在 `v4.7.6` 且缺少新增模块与 Fail-Closed 验签描述。

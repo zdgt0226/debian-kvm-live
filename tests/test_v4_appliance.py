@@ -188,6 +188,46 @@ class TestPersistenceMgr(unittest.TestCase):
             self.assertTrue(res["ok"])
             self.assertTrue((v2 / ".factory-reset").is_file())
 
+    def test_image_upload_duplicate_guard_and_overwrite_rotation(self):
+        """UI overwrite-confirmation backend contract: a duplicate upload without
+        overwrite=True is rejected with FileExistsError BEFORE a single payload
+        byte is read (no tmp file left behind); overwrite=True replaces the image
+        and atomically rotates the previous copy to .prev (sidecar .sha256
+        updated in lockstep)."""
+        payload_a = b"A" * 1024
+        payload_b = b"B" * 1024
+        with mock.patch.object(persistence_mgr, "RAM_VM_DIR", self.run_vm), \
+             mock.patch.object(persistence_mgr, "appliance_lock"), \
+             mock.patch.object(persistence_mgr, "mount_persistence") as m_mnt:
+            m_mnt.return_value.__enter__.return_value = (self.usb, "/dev/fake1")
+            # 1. Fresh upload succeeds with the default overwrite=False.
+            res = pm_backup_stream.stream_image_upload("chr.qcow2", io.BytesIO(payload_a), len(payload_a))
+            self.assertTrue(res["ok"])
+            dst = self.usb / "v2" / "images" / "chr.qcow2"
+            self.assertEqual(dst.read_bytes(), payload_a)
+
+            # 2. Duplicate without overwrite -> FileExistsError, zero bytes read.
+            class _CountingStream(io.BytesIO):
+                reads = 0
+                def read(self, size=-1):
+                    _CountingStream.reads += 1
+                    return super().read(size)
+            stream = _CountingStream(payload_b)
+            with self.assertRaises(FileExistsError):
+                pm_backup_stream.stream_image_upload("chr.qcow2", stream, len(payload_b))
+            self.assertEqual(_CountingStream.reads, 0, "duplicate upload must not read the request body")
+            self.assertEqual(dst.read_bytes(), payload_a, "existing image must stay untouched")
+            self.assertFalse((self.usb / "v2" / "images" / ".chr.qcow2.tmp").exists(),
+                             "rejected upload must not leave a tmp file behind")
+
+            # 3. overwrite=True replaces and rotates the previous copy to .prev.
+            res2 = pm_backup_stream.stream_image_upload("chr.qcow2", io.BytesIO(payload_b), len(payload_b), overwrite=True)
+            self.assertTrue(res2["ok"])
+            self.assertEqual(dst.read_bytes(), payload_b)
+            self.assertEqual((self.usb / "v2" / "images" / "chr.qcow2.prev").read_bytes(), payload_a)
+            sha_sidecar = (self.usb / "v2" / "images" / "chr.qcow2.sha256").read_text(encoding="utf-8")
+            self.assertTrue(sha_sidecar.startswith(persistence_mgr._sha256_bytes(payload_b)))
+
 
 class TestNetworkMgrV2(unittest.TestCase):
     def setUp(self):
@@ -906,6 +946,73 @@ class TestApplianceWebGuards(unittest.TestCase):
             inst2.end_headers = lambda: None
             inst2.do_GET()
             self.assertEqual(codes, [404])
+
+    def test_image_upload_http_409_guard_and_overwrite_200(self):
+        """PUT /api/images/upload duplicate contract: first upload 200; a second
+        upload of the same name without overwrite=1 returns 409 + code
+        IMAGE_EXISTS (image untouched); with overwrite=1 it returns 200 and
+        rotates the previous image to .prev."""
+        mod = _load_appliance_web()
+        handler_cls = mod.make_handler(8080)
+        payload = b"C" * 512
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            init_m = td / "initialized"
+            init_m.write_text("initialized_at=now\n", encoding="utf-8")
+            usb = td / "usb"
+            run_vm = td / "run_vm"
+            usb.mkdir()
+            run_vm.mkdir()
+            codes = []
+
+            def _put(qs_suffix, body):
+                inst = handler_cls.__new__(handler_cls)
+                inst.path = f"/api/images/upload?name=chr.qcow2{qs_suffix}"
+                inst.headers = {"Cookie": f"appliance_sid={tok}", "Content-Length": str(len(body))}
+                inst.rfile = io.BytesIO(body)
+                inst.wfile = io.BytesIO()
+                inst.request_version = "HTTP/1.1"
+                inst.requestline = f"PUT {inst.path} HTTP/1.1"
+                inst.client_address = ("127.0.0.1", 12345)
+                inst.close_connection = True
+                inst.send_response = lambda c: codes.append(c)
+                inst.send_header = lambda k, v: None
+                inst.end_headers = lambda: None
+                inst.do_PUT()
+                resp_body = json.loads(inst.wfile.getvalue().decode("utf-8"))
+                return codes[-1], resp_body
+
+            dst = usb / "v2" / "images" / "chr.qcow2"
+            with mock.patch.object(mod, "INIT_MARKER", init_m), \
+                 mock.patch.object(web_auth, "SESSION_STORE", td / "sessions.json"), \
+                 mock.patch.object(persistence_mgr, "RAM_VM_DIR", run_vm), \
+                 mock.patch.object(persistence_mgr, "appliance_lock"), \
+                 mock.patch.object(persistence_mgr, "mount_persistence") as m_mnt:
+                m_mnt.return_value.__enter__.return_value = (usb, "/dev/fake1")
+                tok = web_auth.create_session()
+
+                # 1. Fresh upload -> 200
+                st, body = _put("", payload)
+                self.assertEqual(st, 200)
+                self.assertTrue(body["ok"])
+                self.assertEqual(dst.read_bytes(), payload)
+
+                # 2. Duplicate without overwrite=1 -> 409 IMAGE_EXISTS, untouched
+                st, body = _put("", b"D" * 512)
+                self.assertEqual(st, 409)
+                self.assertEqual(body.get("code"), "IMAGE_EXISTS")
+                self.assertIn("already exists", body.get("error", ""))
+                self.assertEqual(dst.read_bytes(), payload)
+
+                # 3. overwrite=1 -> 200 with .prev rotation
+                st, body = _put("&overwrite=1", b"E" * 512)
+                self.assertEqual(st, 200)
+                self.assertTrue(body["ok"])
+                self.assertEqual(dst.read_bytes(), b"E" * 512)
+                self.assertEqual((usb / "v2" / "images" / "chr.qcow2.prev").read_bytes(), payload)
+
+            # cleanup: drop the temp session entry from the shared store
+            web_auth.SESSIONS.pop(tok, None)
 
 
 class TestPhase2Gateway(unittest.TestCase):
@@ -2443,6 +2550,37 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
                 listing = rbm.list_remote_backups()
                 self.assertEqual(len(listing["items"]), 1)
                 self.assertEqual(listing["items"][0]["name"], "state-host-20260101.tar.gz")
+                # Successful rsync listing returns cleanly (no redundant warning message)
+                self.assertNotIn("message", listing)
+                self.assertNotIn("message_key", listing)
+
+            # 7b. rsync remote directory not yet created -> structured i18n message
+            def fake_list_missing(cmd, timeout=15):
+                return _sp.CompletedProcess(cmd, 1, "", "rsync: change_dir \"/kvm\" failed: No such file or directory (2)\n")
+            with tempfile.TemporaryDirectory() as td:
+                rb_conf2 = Path(td) / "remote-backup.json"
+                rb_conf2.write_text(json.dumps({"enabled": True, "provider": "rsync", "rsync_target": "rsync://backup.lan/kvm/", "rsync_compress": False}), encoding="utf-8")
+                with mock.patch.object(rbm, "REMOTE_BACKUP_CONF", rb_conf2), \
+                     mock.patch.object(rbm, "_run_rsync", side_effect=fake_list_missing):
+                    listing2 = rbm.list_remote_backups()
+                    self.assertTrue(listing2["ok"])
+                    self.assertEqual(listing2["items"], [])
+                    self.assertEqual(listing2["message_key"], "rb_list_dir_missing")
+                    self.assertEqual(listing2["params"], {"target": "rsync://backup.lan/kvm/"})
+                    self.assertIn("Remote directory not present yet", listing2["message"])
+
+            # 7c. Custom HTTP storage does not support listing -> structured i18n message
+            with tempfile.TemporaryDirectory() as td:
+                rb_conf3 = Path(td) / "remote-backup.json"
+                rb_conf3.write_text(json.dumps({"enabled": True, "provider": "http", "http_url": "https://backup.example.com/upload"}), encoding="utf-8")
+                with mock.patch.object(rbm, "REMOTE_BACKUP_CONF", rb_conf3):
+                    listing3 = rbm.list_remote_backups()
+                    self.assertTrue(listing3["ok"])
+                    self.assertEqual(listing3["provider"], "http")
+                    self.assertEqual(listing3["items"], [])
+                    self.assertEqual(listing3["message_key"], "rb_list_http_unsupported")
+                    self.assertEqual(listing3["params"], {})
+                    self.assertIn("does not support directory listing", listing3["message"])
 
         # 8. push_remote_backup: tmpfs staging, --mkpath, sidecar, cleanup
         with tempfile.TemporaryDirectory() as td:
@@ -2520,8 +2658,17 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertIn("rsync_target:", js)
         self.assertIn("rbPaneRsync", js)
         i18n = (share / "i18n.js").read_text(encoding="utf-8")
-        for k in ("rb_prov_rsync", "rb_rsync_target", "rb_rsync_ssh_port", "rb_rsync_ssh_key", "rb_rsync_compress", "rb_rsync_note"):
+        for k in ("rb_prov_rsync", "rb_rsync_target", "rb_rsync_ssh_port", "rb_rsync_ssh_key", "rb_rsync_compress", "rb_rsync_note", "rb_list_dir_missing", "rb_list_http_unsupported"):
             self.assertEqual(i18n.count(k + ":"), 2, f"i18n key {k} must exist in en+zh")
+        # rb_list_dir_missing carries the {target} placeholder in BOTH locales
+        import re
+        m_zh = re.search(r"\bzh\s*:\s*\{", i18n)
+        m_en = re.search(r"\ben\s*:\s*\{", i18n)
+        self.assertTrue(m_en and m_zh)
+        a, b = sorted([m_en.start(), m_zh.start()])
+        en_sec, zh_sec = i18n[a:b], i18n[b:]
+        self.assertRegex(re.search(r"rb_list_dir_missing:\s*\"([^\"]*)\"", en_sec).group(1), r"\{target\}")
+        self.assertRegex(re.search(r"rb_list_dir_missing:\s*\"([^\"]*)\"", zh_sec).group(1), r"\{target\}")
 
     def test_rsync_list_parse_edges_and_restore_guards(self):
         # Audit V-08: persist the R-02/R-03 boundary regressions as unit tests.
@@ -4484,6 +4631,120 @@ class TestGatewayProfileAndUi(unittest.TestCase):
         self.assertIn('".woff2": "font/woff2"', sbin)
         for f in ("inter-latin-400.woff2", "inter-latin-600.woff2", "LICENSE-OFL.txt"):
             self.assertTrue((self.WEB_SHARE / "fonts" / f).is_file(), f"missing bundled font asset {f}")
+
+    def test_rsync_pane_ssh_key_standard_ctrl_height(self):
+        """UI regression: #rbRsyncSshKey must render at the standard --ctrl-h
+        height, matching #rbRsyncSshPort/#rbRsyncTarget. app.css's
+        .row:has(> .btn-sm) input auto-shrink rule only fires when the row
+        contains a .btn-sm, so #btnRbGenKey must keep the standard .btn
+        height; the input also needs min-width:0 so it stays flush with the
+        button, and the pane row uses .rb-rsync-grid (Port | key path |
+        Compress ratio grid, single-column stack on <=768px)."""
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        css = (self.WEB_SHARE / "app.css").read_text(encoding="utf-8")
+        import re as _re
+        btn = _re.search(r'<button\b[^>]*id="btnRbGenKey"[^>]*>', html)
+        self.assertIsNotNone(btn, "#btnRbGenKey missing from index.html")
+        self.assertNotIn("btn-sm", btn.group(0),
+                         "#btnRbGenKey must use the standard .btn height (--ctrl-h), not .btn-sm")
+        inp = _re.search(r'<input\b[^>]*id="rbRsyncSshKey"[^>]*>', html)
+        self.assertIsNotNone(inp, "#rbRsyncSshKey missing from index.html")
+        self.assertIn("min-width:0", _re.sub(r"\s+", "", inp.group(0)),
+                      "#rbRsyncSshKey needs min-width:0 flex sizing next to #btnRbGenKey")
+        self.assertIn("grid-3 rb-rsync-grid", html,
+                      "rsync pane row must use the .rb-rsync-grid ratio layout")
+        self.assertIn(".rb-rsync-grid {", css)
+        self.assertIn(".grid-3.rb-rsync-grid { grid-template-columns: minmax(0, 1fr); }", css,
+                      ".rb-rsync-grid mobile single-column stack rule missing")
+
+    def test_stable_width_vm_action_grid_toast_feedback_and_overwrite_keys(self):
+        """UI regression gate for the 2026-12-15 UX batch:
+        (1) stable scrollbar gutter + locked .content track => no horizontal
+            width jumping when switching tabs with/without a scrollbar;
+        (2) desktop .vm-actions is a neat equal-width 3-column grid with the
+            stopped-VM Start button spanning the full row;
+        (3) unified 2-second auto-dismiss toast with dedup + fade-out, and
+            showAlert routing transient feedback to toasts while preserving
+            inline banners for persistent/ongoing states only;
+        (4) EN/ZH-symmetric overwrite-confirmation i18n keys."""
+        import re as _re
+        css = (self.WEB_SHARE / "app.css").read_text(encoding="utf-8")
+        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
+
+        # --- Item 2: stable scrollbar gutter + locked content width ---
+        html_rule = _re.search(r"\nhtml \{(.*?)\n\}", css, _re.S)
+        self.assertIsNotNone(html_rule, "top-level html rule missing")
+        self.assertIn("scrollbar-gutter: stable;", html_rule.group(1),
+                      "html must reserve a stable scrollbar gutter")
+        self.assertIn("@supports not (scrollbar-gutter: stable)", css,
+                      "fallback overflow-y:scroll for engines without scrollbar-gutter missing")
+        content_rule = _re.search(r"\n\.content \{(.*?)\n\}", css, _re.S)
+        self.assertIsNotNone(content_rule, ".content rule missing")
+        self.assertIn("min-width: 0; overflow-x: clip;", content_rule.group(1),
+                      ".content must lock its track width against tab-panel growth")
+        self.assertIn('.content > [id^="tab-"] { width: 100%; min-width: 0; }', css,
+                      "tab panels must be pinned to the full content width")
+
+        # --- Item 3: neat desktop VM action grid ---
+        vm_rule = _re.search(r"\n\.vm-actions \{(.*?)\n\}", css, _re.S)
+        self.assertIsNotNone(vm_rule, "desktop .vm-actions rule missing")
+        desktop = vm_rule.group(1)
+        self.assertIn("display: grid;", desktop, "desktop .vm-actions must be a CSS Grid")
+        self.assertIn("grid-template-columns: repeat(3, minmax(68px, 1fr));", desktop,
+                      "desktop .vm-actions must use an equal-width 3-column grid")
+        self.assertIn("min-width: 214px; max-width: 264px;", desktop)
+        self.assertIn(".vm-actions > .btn-ok:first-child { grid-column: 1 / -1; }", css,
+                      "stopped-VM Start button must span the full first row")
+        mobile_vm = _re.search(r"\.vm-actions \{[^}]*min-width: 0; max-width: none;[^}]*\}", css)
+        self.assertIsNotNone(mobile_vm, "mobile .vm-actions full-width override rule missing")
+        mobile = mobile_vm.group(0)
+        self.assertIn("grid-template-columns: repeat(3, minmax(0, 1fr));", mobile,
+                      "mobile .vm-actions must keep the 3-col grid")
+        self.assertIn("gap: 6px;", mobile)
+        self.assertIn("width: 100%;", mobile)
+
+        # --- Item 4: unified 2s toast + showAlert routing ---
+        self.assertIn("const ttl = Number(durationMs) > 0 ? Number(durationMs) : 2000;", js,
+                      "showToast default TTL must be 2000 ms")
+        self.assertIn("el.dataset.toastText === msg", js, "toast dedup by message text missing")
+        self.assertIn(".toast-item.is-leaving {", css, "toast fade-out class missing")
+        self.assertIn("transition: opacity 160ms var(--ease-out)", css)
+        self.assertRegex(js, r"function showAlert\(id, type, text, opts\) \{")
+        self.assertIn("opts.inline === true", js, "explicit inline-alert opt-in missing")
+        self.assertIn('textStr.startsWith("\u23f3")', js, "ongoing (\u23f3) tasks must keep inline banners")
+        self.assertIn('id === "vmListMsg" && /libvirtd/i.test(textStr)', js,
+                      "persistent libvirtd-unavailable notice must stay inline")
+        self.assertRegex(js, r"hideAlert\(id\);\s*\n\s*if \(textStr\) showToast\(type, textStr, 2000\);",
+                         "transient feedback must clear the inline banner and emit a 2s toast")
+
+        # --- Item 1 frontend: overwrite confirmation wiring ---
+        self.assertRegex(js, r"async function uploadVmImage\(")
+        self.assertIn('overwrite ? "&overwrite=1" : ""', js,
+                      "confirmed overwrite must append overwrite=1 to the upload URL")
+        self.assertIn("xhr.status === 409", js, "HTTP 409 duplicate conflict must be handled")
+        self.assertIn('t("img_upload_conflict")', js)
+        self.assertIn('tf("img_upload_dup_inuse"', js, "running-VM mount warning variant missing")
+
+        # --- Item 1 i18n: EN/ZH symmetric overwrite keys ---
+        for k in ("img_upload_dup_title", "img_upload_dup_confirm", "img_upload_dup_inuse",
+                  "img_upload_dup_replace_btn", "img_upload_conflict"):
+            self.assertEqual(i18n.count(k + ":"), 2, f"i18n key {k} must exist in en+zh")
+        m_zh = _re.search(r"\bzh\s*:\s*\{", i18n)
+        m_en = _re.search(r"\ben\s*:\s*\{", i18n)
+        self.assertTrue(m_en and m_zh)
+        a, b = sorted([m_en.start(), m_zh.start()])
+        en_sec, zh_sec = i18n[a:b], i18n[b:]
+        for k, ph in (("img_upload_dup_confirm", {"name", "size"}), ("img_upload_dup_inuse", {"name", "size", "vms"})):
+            en_ph = set(_re.findall(r"\{(\w+)\}", _re.search(rf"{k}:\s*\"([^\"]*)\"", en_sec).group(1)))
+            zh_ph = set(_re.findall(r"\{(\w+)\}", _re.search(rf"{k}:\s*\"([^\"]*)\"", zh_sec).group(1)))
+            self.assertEqual(en_ph, ph, f"EN placeholders mismatch for {k}")
+            self.assertEqual(zh_ph, ph, f"ZH placeholders mismatch for {k}")
+
+        # --- Mobile topbar unsaved balanced 2-row grid (no diagonal flex-wrap staircase) ---
+        self.assertIn(".topbar:has(#unsavedWrap:not(.hidden)) {", css)
+        self.assertIn(":root:has(#unsavedWrap:not(.hidden)) { --topbar-h: 96px; }", css)
+        self.assertIn("grid-row: 2; grid-column: 2 / 4;", css)
 
 
 class TestStaticIntegrity(unittest.TestCase):

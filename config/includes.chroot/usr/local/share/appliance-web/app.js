@@ -245,18 +245,54 @@
     });
   });
 
+  // Toast lifecycle: per-element auto-dismiss timers (WeakMap) + a smooth
+  // .is-leaving fade-out before removal; click-to-dismiss stays instant.
+  const _toastTimers = new WeakMap();
+  function _toastFadeOut(item) {
+    if (!item || !item.parentNode || item.classList.contains("is-leaving")) return;
+    clearTimeout(_toastTimers.get(item));
+    _toastTimers.delete(item);
+    item.classList.add("is-leaving");
+    setTimeout(() => { if (item.parentNode) item.remove(); }, 180);
+  }
   function showToast(type, text, durationMs) {
     const stack = $("toastStack");
     if (!stack || !text) return;
-    while (stack.children.length >= 3) stack.firstElementChild.remove();
+    const msg = String(text);
+    const typeCls = type || "ok";
+    const ttl = Number(durationMs) > 0 ? Number(durationMs) : 2000;
+    // Deduplicate: if the identical message is already on screen, refresh it in
+    // place (restart timer + entrance animation, retint on type change) instead
+    // of stacking duplicates.
+    const existing = Array.from(stack.children).find((el) => el.dataset.toastText === msg && !el.classList.contains("is-leaving"));
+    if (existing) {
+      if (!existing.classList.contains(typeCls)) {
+        existing.classList.remove("ok", "err", "warn");
+        existing.classList.add(typeCls);
+      }
+      clearTimeout(_toastTimers.get(existing));
+      _toastTimers.set(existing, setTimeout(() => _toastFadeOut(existing), ttl));
+      existing.style.animation = "none";
+      void existing.offsetWidth; // force reflow so toastSlideIn replays
+      existing.style.animation = "";
+      return;
+    }
+    while (stack.children.length >= 3) {
+      const first = stack.firstElementChild;
+      clearTimeout(_toastTimers.get(first));
+      first.remove();
+    }
     const item = document.createElement("div");
-    item.className = "toast-item " + (type || "ok");
+    item.className = "toast-item " + typeCls;
+    item.dataset.toastText = msg;
     item.innerHTML = `<span class="toast-dot" aria-hidden="true"></span><span class="toast-text">${esc(text)}</span><button type="button" class="toast-close" aria-label="Dismiss">✕</button>`;
-    const dismiss = () => { if (item.parentNode) item.remove(); };
-    item.addEventListener("click", dismiss);
+    item.addEventListener("click", () => {
+      clearTimeout(_toastTimers.get(item));
+      _toastTimers.delete(item);
+      if (item.parentNode) item.remove();
+    });
     stack.appendChild(item);
-    const ttl = Number(durationMs) > 0 ? Number(durationMs) : (type === "err" ? 6500 : 4200);
-    setTimeout(dismiss, ttl);
+    _toastTimers.set(item, setTimeout(() => _toastFadeOut(item), ttl));
   }
 
   async function copyText(text) {
@@ -286,23 +322,32 @@
   }
 
   const _alertTimers = {};
-  function showAlert(id, type, text) {
+  function showAlert(id, type, text, opts) {
+    opts = opts || {};
     if (_alertTimers[id]) { clearTimeout(_alertTimers[id]); delete _alertTimers[id]; }
-    const el = $(id);
-    if (el) {
-      el.className = "alert show " + type;
-      el.textContent = text;
-      if (id === "globalMsg") {
-        el.onclick = () => hideAlert("globalMsg");
-        el.style.cursor = "pointer";
+    const textStr = String(text ?? "");
+    // Inline .alert banners are reserved for persistent / ongoing status states:
+    //   - explicit opts.inline === true,
+    //   - ongoing background tasks (text starting with "⏳"),
+    //   - the vmListMsg libvirtd-unavailable notice.
+    // Everything else is transient interactive feedback: clear any inline banner
+    // (including a previous ⏳ task notice) and emit a 2-second toast instead.
+    const persistent = opts.inline === true || textStr.startsWith("⏳")
+      || (id === "vmListMsg" && /libvirtd/i.test(textStr));
+    if (persistent) {
+      const el = $(id);
+      if (el) {
+        el.className = "alert show " + type;
+        el.textContent = textStr;
+        if (id === "globalMsg") {
+          el.onclick = () => hideAlert("globalMsg");
+          el.style.cursor = "pointer";
+        }
       }
+      return;
     }
-    if (id === "globalMsg" && text) {
-      showToast(type, text);
-      if (type === "ok") {
-        _alertTimers[id] = setTimeout(() => hideAlert(id), 5000);
-      }
-    }
+    hideAlert(id);
+    if (textStr) showToast(type, textStr, 2000);
   }
   function hideAlert(id) {
     if (_alertTimers[id]) { clearTimeout(_alertTimers[id]); delete _alertTimers[id]; }
@@ -12443,7 +12488,10 @@
               </td>
             </tr>`).join("") : `<tr><td colspan="4" class="muted">${L("远端暂无配置备份文件。", "No remote backup files found.")}</td></tr>`;
         }
-        if (r.message) showAlert("rbMsg", "warn", r.message);
+        let rbListMsg = "";
+        if (r.message_key && i18nKeyExists(r.message_key)) rbListMsg = tf(r.message_key, r.params);
+        else if (r.message) rbListMsg = r.message;
+        if (rbListMsg) showAlert("rbMsg", "warn", rbListMsg);
       } catch (e) { showAlert("rbMsg", "err", e.message); }
       finally { btn.disabled = false; }
     });
@@ -12472,15 +12520,41 @@
     } catch (e) { showAlert("rbMsg", "err", e.message); }
   };
 
-  function uploadVmImage(fileInputId, renameInputId, msgId, progWrapId, progBarId, progTextId, onDone) {
+  async function uploadVmImage(fileInputId, renameInputId, msgId, progWrapId, progBarId, progTextId, onDone) {
     hideAlert(msgId);
     const inp = $(fileInputId);
     if (!inp.files || !inp.files.length) return showAlert(msgId, "err", L("请先选择 .img / .qcow2 / .raw 磁盘镜像。", "Select a .img / .qcow2 / .raw image first."));
     const file = inp.files[0];
     const targetName = (renameInputId && $(renameInputId).value.trim()) || file.name;
+    // Duplicate-overwrite guard: if /v2/images already holds an image with the
+    // same name, ask for explicit confirmation before streaming (the backend
+    // independently enforces this with a 409 IMAGE_EXISTS when overwrite=1 is
+    // missing). Best-effort lookup: if /api/vms/list is unreachable we fall
+    // through and let the server-side 409 guard surface the conflict.
+    let overwrite = false;
+    try {
+      const lst = await api("/api/vms/list");
+      const tpl = (lst.templates || []).find((im) => im && im.name === targetName);
+      if (tpl) {
+        const users = (lst.vms || []).filter((v) => v && v.state === "running" && Array.isArray(v.disks)
+          && v.disks.some((d) => d && (d.file === `/run/vm/${targetName}` || String(d.file || "").split("/").pop() === targetName)));
+        const sizeTxt = fmtSize(tpl.size);
+        const ok = await confirmAction({
+          title: t("img_upload_dup_title"),
+          message: users.length
+            ? tf("img_upload_dup_inuse", { name: targetName, size: sizeTxt, vms: users.map((v) => v.name).join(", ") })
+            : tf("img_upload_dup_confirm", { name: targetName, size: sizeTxt }),
+          confirmText: t("img_upload_dup_replace_btn"),
+          cancelText: t("btn_cancel"),
+          danger: true,
+        });
+        if (!ok) return;
+        overwrite = true;
+      }
+    } catch (_) { /* best-effort; server still answers 409 without overwrite=1 */ }
     $(progWrapId).classList.remove("hidden"); $(progBarId).style.width = "0%";
     const xhr = new XMLHttpRequest();
-    xhr.open("PUT", `/api/images/upload?name=${encodeURIComponent(targetName)}`, true);
+    xhr.open("PUT", `/api/images/upload?name=${encodeURIComponent(targetName)}${overwrite ? "&overwrite=1" : ""}`, true);
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable) {
         const pct = Math.round((e.loaded / e.total) * 100);
@@ -12496,6 +12570,10 @@
         inp.value = ""; if (renameInputId && $(renameInputId)) $(renameInputId).value = "";
         showAlert(msgId, "ok", d.message || `Uploaded ${targetName} (${fmtSize(d.size)})`);
         if (onDone) onDone();
+      } else if (xhr.status === 409) {
+        // Server-side duplicate guard fired (e.g. list lookup was unavailable):
+        // surface the localized conflict notice instead of a raw error.
+        showAlert(msgId, "warn", t("img_upload_conflict"));
       } else showAlert(msgId, "err", d.error || `Upload failed (${xhr.status})`);
     };
     xhr.onerror = () => { $(progWrapId).classList.add("hidden"); showAlert(msgId, "err", "Image upload interrupted."); };

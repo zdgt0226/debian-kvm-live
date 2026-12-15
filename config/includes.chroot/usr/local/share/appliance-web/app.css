@@ -145,6 +145,14 @@ html {
   -webkit-text-size-adjust: 100%;
   scroll-padding-top: calc(var(--topbar-h) + 16px);
   scroll-padding-bottom: 84px;
+  /* Reserve a stable vertical scrollbar gutter so switching between short tabs
+     (no scrollbar) and tall tabs (scrollbar present) never shifts .app-shell /
+     .content horizontally. Fallback for engines without scrollbar-gutter:
+     always paint the scrollbar track. */
+  scrollbar-gutter: stable;
+}
+@supports not (scrollbar-gutter: stable) {
+  html { overflow-y: scroll; }
 }
 html, body {
   margin: 0; padding: 0; width: 100%; overflow-x: clip;
@@ -240,7 +248,13 @@ button, .btn, .nav-item, .subtab, .mnav-btn, .nft-seg-btn, .gw-step-pill, .route
   margin: 0 16px 0 0; padding: 28px 32px 48px;
   background: var(--surface);
   border-radius: var(--radius-xl) var(--radius-xl) 0 0;
+  /* Lock the content track: never expand/shrink with tab-panel content width,
+     so tab switches stay pixel-stable next to the scrollbar gutter. */
+  min-width: 0; overflow-x: clip;
 }
+/* Every top-level tab panel is pinned to the full content width and cannot
+   stretch or shrink the .content track beyond the shell grid. */
+.content > [id^="tab-"] { width: 100%; min-width: 0; }
 
 /* Segmented Sub-Navigation Bar */
 .subtabs {
@@ -664,6 +678,12 @@ pre.code {
 .toast-item.ok { border-left: 3px solid var(--ok); }
 .toast-item.err { border-left: 3px solid var(--err); }
 .toast-item.warn { border-left: 3px solid var(--warn); }
+/* Auto-dismiss exit: smooth fade/slide before .remove() (click-to-dismiss
+   removes the node instantly without this class). */
+.toast-item.is-leaving {
+  opacity: 0; transform: translateY(-6px) scale(0.98);
+  transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+}
 .toast-dot { width: 8px; height: 8px; border-radius: 50%; margin-top: 5px; flex-shrink: 0; }
 .toast-item.ok .toast-dot { background: var(--ok); }
 .toast-item.err .toast-dot { background: var(--err); }
@@ -807,8 +827,18 @@ html[lang="zh-CN"] .iface-actions .btn { min-width: 56px; }
 .vm-mini-fill { height: 100%; border-radius: 999px; background: var(--accent-bright); transition: width .25s ease; }
 .vm-mini-fill.warn { background: var(--warn); }
 .vm-mini-fill.err { background: var(--err); }
-.vm-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
-.vm-actions .btn { height: var(--ctrl-h-xs); min-height: var(--ctrl-h-xs); padding: 0 9px; font-size: 12px; white-space: nowrap; }
+/* Desktop: crisp equal-width 3-column grid so every row's buttons align across
+   rows (stopped VMs get a full-width Start above a clean 2x3 grid; running VMs
+   a clean 3x3 grid). Mobile keeps the full-width 3-col grid below. */
+.vm-actions {
+  display: grid; grid-template-columns: repeat(3, minmax(68px, 1fr)); gap: 5px;
+  width: 100%; min-width: 214px; max-width: 264px;
+}
+.vm-actions .btn {
+  width: 100%; min-width: 0; height: var(--ctrl-h-xs); min-height: var(--ctrl-h-xs);
+  padding: 0 6px; font-size: 12px; white-space: nowrap; justify-content: center;
+}
+.vm-actions > .btn-ok:first-child { grid-column: 1 / -1; }
 
 /* 5-Layer Top-to-Bottom Gateway Pipeline */
 .gw-stepper {
@@ -855,6 +885,14 @@ html[lang="zh-CN"] .iface-actions .btn { min-width: 56px; }
 }
 .gw-sel-controls .btn { flex-shrink: 0; }
 .rb-top-grid { grid-template-columns: 1fr 1fr 1.35fr; }
+/* Remote Backup → rsync pane (Port | SSH key path + Generate Key | Compress):
+   the key-path column gets the extra share so its --ctrl-h input + standard
+   button stay roomy; fields stretch so every control shares one baseline
+   regardless of label wrap. The .grid-3 media rules collapse it to 2 columns
+   at <=960px and the 768px block stacks it to a single column. */
+.rb-rsync-grid { grid-template-columns: minmax(150px, 1fr) minmax(0, 2.2fr) auto; }
+.rb-rsync-grid > .field { display: flex; flex-direction: column; }
+.rb-rsync-grid > .field > :is(input, .row, .check-row) { margin-top: auto; }
 .rb-keep-row { display: grid; grid-template-columns: minmax(0, 1fr) 82px; gap: 8px; align-items: center; }
 .rb-keep-row select, .rb-keep-row input { width: 100%; min-width: 0; }
 
@@ -1579,7 +1617,7 @@ html[lang="zh-CN"] .iface-actions .btn { min-width: 56px; }
     font-size: 12px; justify-content: center;
   }
   .vm-actions {
-    width: 100%;
+    width: 100%; min-width: 0; max-width: none;
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 6px;
@@ -1761,6 +1799,52 @@ html[lang="zh-CN"] .iface-actions .btn { min-width: 56px; }
     background: var(--border-strong); margin: 0 auto 10px;
   }
   .route-modal-dialog::before { display: none; }
+  /* rsync pane (Port | SSH key path | Compress): full-width stack on phones.
+     Two-class selector outranks the <=960px .grid-3 two-column rule. */
+  .grid-3.rb-rsync-grid { grid-template-columns: minmax(0, 1fr); }
+  .topbar-left #topProtoBadge { display: none; }
+}
+
+@media (max-width: 640px) {
+  .topbar { flex-wrap: nowrap; }
+  .topbar-left #topBadge,
+  .topbar-left #topProtoBadge,
+  .topbar-actions #btnQuickTerm,
+  .topbar-actions #btnLogoutTop { display: none; }
+  /* When unsaved changes exist on phones, promote the topbar into a balanced
+     2-row grid instead of a diagonal flex-wrap staircase:
+       Row 1: Title (left)                 | Theme · Lang (right)
+       Row 2: Unsaved (N) badge (left)     | Save to USB (aligned under Theme+Lang) */
+  :root:has(#unsavedWrap:not(.hidden)) { --topbar-h: 96px; }
+  .topbar:has(#unsavedWrap:not(.hidden)) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto;
+    align-items: center;
+    gap: 8px 6px;
+  }
+  .topbar:has(#unsavedWrap:not(.hidden)) .topbar-left,
+  .topbar:has(#unsavedWrap:not(.hidden)) .topbar-actions {
+    display: contents;
+  }
+  .topbar:has(#unsavedWrap:not(.hidden)) .topbar-title {
+    grid-row: 1; grid-column: 1; min-width: 0;
+  }
+  .topbar:has(#unsavedWrap:not(.hidden)) .theme-toggle {
+    grid-row: 1; grid-column: 2;
+  }
+  .topbar:has(#unsavedWrap:not(.hidden)) .lang-toggle {
+    grid-row: 1; grid-column: 3;
+  }
+  .topbar:has(#unsavedWrap:not(.hidden)) #unsavedWrap {
+    grid-row: 2; grid-column: 1; justify-self: start;
+  }
+  .topbar:has(#unsavedWrap:not(.hidden)) .unsaved-trigger {
+    height: var(--ctrl-h-sm); min-height: var(--ctrl-h-sm);
+    padding: 0 11px; border-radius: var(--radius-sm);
+  }
+  .topbar:has(#unsavedWrap:not(.hidden)) #btnSaveTop {
+    grid-row: 2; grid-column: 2 / 4; justify-self: end; width: 100%;
+  }
 }
 
 @media (max-width: 520px) {

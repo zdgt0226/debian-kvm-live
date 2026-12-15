@@ -921,19 +921,23 @@ def list_remote_backups() -> dict:
             err = (r.stderr or r.stdout or "").strip()
             low = err.lower()
             if "no such file" in low or "change_dir" in low or "chdir" in low:
-                return {"ok": True, "provider": prov, "items": [], "message": f"Remote directory not present yet ({cfg['rsync_target']})."}
+                return {
+                    "ok": True,
+                    "provider": prov,
+                    "items": [],
+                    "message_key": "rb_list_dir_missing",
+                    "params": {"target": cfg["rsync_target"]},
+                    "message": f"Remote directory not present yet ({cfg['rsync_target']}).",
+                }
             raise RuntimeError(f"rsync list failed: {err[:200] or 'unknown error'}")
-        return {
-            "ok": True,
-            "provider": prov,
-            "items": _parse_rsync_list(r.stdout),
-            "message": "rsync supports listing; retention pruning is not supported — delete old snapshots manually.",
-        }
+        return {"ok": True, "provider": prov, "items": _parse_rsync_list(r.stdout)}
 
     return {
         "ok": True,
         "provider": prov,
         "items": [],
+        "message_key": "rb_list_http_unsupported",
+        "params": {},
         "message": "Custom HTTP storage does not support directory listing; enter a backup filename or full URL to restore.",
     }
 

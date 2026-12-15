@@ -2172,7 +2172,7 @@
                 <label class="lbl" data-i18n="ss_pub_host_lbl">Share Host / DDNS</label>
                 <div class="row" style="gap:4px;">
                   <input type="text" id="ssSharePubHost" class="mono" style="flex:1; min-width:110px;" placeholder="Auto Direct Public IP">
-                  <button type="button" class="btn btn-secondary btn-sm" id="btnDetectSsPubIp" data-i18n="ss_detect_ip">Detect IP</button>
+                  <button type="button" class="btn btn-secondary" id="btnDetectSsPubIp" data-i18n="ss_detect_ip">Detect IP</button>
                 </div>
               </div>
               <div class="field" style="margin:0;">
@@ -2182,8 +2182,8 @@
               <div class="field" style="margin:0;">
                 <label class="lbl" data-i18n="ss_uri_lbl">Share URI</label>
                 <div class="row" style="gap:6px;">
-                  <input type="text" id="ssShareUri" class="mono" readonly style="flex:1;">
-                  <button type="button" class="btn btn-secondary btn-sm" id="btnCopySsUri" data-i18n="gw_copy_json">Copy</button>
+                  <input type="text" id="ssShareUri" class="mono" readonly style="flex:1; min-width:0;">
+                  <button type="button" class="btn btn-secondary" id="btnCopySsUri" data-i18n="gw_copy_json">Copy</button>
                 </div>
               </div>
             </div>
@@ -3795,7 +3795,7 @@
               <label class="lbl" data-i18n="rb_rsync_target">rsync Target</label>
               <input type="text" id="rbRsyncTarget" class="mono" placeholder="user@host:/backup/kvm/ · user@host::module/kvm · rsync://host/module/kvm/">
             </div>
-            <div class="grid-3" style="margin-bottom:10px;">
+            <div class="grid-3 rb-rsync-grid" style="margin-bottom:10px;">
               <div class="field" style="margin:0;">
                 <label class="lbl" data-i18n="rb_rsync_ssh_port">SSH Port (SSH transport only)</label>
                 <input type="number" id="rbRsyncSshPort" class="mono" value="22" min="1" max="65535">
@@ -3803,13 +3803,13 @@
               <div class="field" style="margin:0;">
                 <label class="lbl" data-i18n="rb_rsync_ssh_key">SSH Private Key Path (Optional)</label>
                 <div class="row" style="gap:6px;">
-                  <input type="text" id="rbRsyncSshKey" class="mono" placeholder="/root/.ssh/id_ed25519" style="flex:1;">
+                  <input type="text" id="rbRsyncSshKey" class="mono" placeholder="/root/.ssh/id_ed25519" style="flex:1; min-width:0;">
                   <!-- Audit E-14 (was P3-8): one-click dedicated ed25519 keypair -->
-                  <button type="button" class="btn btn-secondary btn-sm" id="btnRbGenKey" data-i18n="rb_genkey">Generate Key</button>
+                  <button type="button" class="btn btn-secondary" id="btnRbGenKey" data-i18n="rb_genkey">Generate Key</button>
                 </div>
                 <div id="rbGenKeyPub" class="mono muted hidden" style="font-size:11px; word-break:break-all; margin-top:4px;"></div>
               </div>
-              <div class="field" style="margin:0; display:flex; align-items:flex-end;">
+              <div class="field" style="margin:0;">
                 <label class="check-row" style="margin:0;"><input type="checkbox" id="rbRsyncCompress" checked><span data-i18n="rb_rsync_compress">Compress transfer (-z, SSH only)</span></label>
               </div>
             </div>

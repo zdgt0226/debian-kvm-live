@@ -663,6 +663,7 @@ def make_handler(web_port):
             if not self._require_auth():
                 return
             raw_name = (qs.get("name") or [""])[0].strip()
+            overwrite = (qs.get("overwrite") or ["0"])[0].strip().lower() in ("1", "true", "yes")
             try:
                 length = self._parse_content_length(required=True)
             except LookupError as exc:
@@ -674,8 +675,13 @@ def make_handler(web_port):
                 self._send_json(400, {"error": str(exc)})
                 return
             try:
-                res = pm_backup_stream.stream_image_upload(raw_name, self.rfile, length)
+                res = pm_backup_stream.stream_image_upload(raw_name, self.rfile, length, overwrite=overwrite)
                 self._send_json(200, res)
+            except FileExistsError as exc:
+                # Duplicate image name without overwrite=1: 409 so the UI can
+                # surface its overwrite-confirmation flow (never 500).
+                self.close_connection = True
+                self._send_json(409, {"error": str(exc), "code": "IMAGE_EXISTS"})
             except ValueError as exc:
                 self.close_connection = True
                 self._send_json(400, {"error": str(exc)})
