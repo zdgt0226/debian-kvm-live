@@ -209,7 +209,7 @@ R-01 ~ R-11 **全部已修复并验证**：`87/87` 单测通过（含 5 项新�
     2. `manual_specific`：手工精准规则（不含 `geosite`、`geoip`、`rule_set`）；
     3. `manual_catchall`：含 `geosite`、`geoip` 或 `rule_set` 的宽泛兜底规则。
   - 合并顺序定为：`front + splits_block + manual_specific + splits_route + manual_catchall`。
-  - 这样既满足“广告拦截优先、分流规则在 `geosite:cn`/`geoip:cn`/`rule_set` 之前”，又不覆盖用户手工添加的精准域名/IP 特例规则。
+  - 这样既满足「广告拦截优先、分流规则在 `geosite:cn`/`geoip:cn`/`rule_set` 之前」，又不覆盖用户手工添加的精准域名/IP 特例规则。
 
 ---
 

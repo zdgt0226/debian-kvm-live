@@ -1,30 +1,30 @@
 # Debian KVM Live Appliance (v4.7.7)
 
-全内存驻留的 Debian 13 (Trixie) KVM 虚拟化宿主机 + 透明网关旁路由固件。基于 `live-build` 构建只读 SquashFS，采用三层清单持久化、A/B 双槽在线升级与可热切换的透明代理引擎，全部功能整合为单一固件镜像（`debian-kvm-v4.7.7-amd64.img.gz`，约 270 MB）。
+Debian 13 (Trixie) 的只读 live 固件，一张盘同时充当 KVM 宿主机和透明网关旁路由。开机把整个系统读进内存后卸载引导盘，配置分三层清单持久化，A/B 双槽在线升级，透明代理引擎可在线切换。产物只有一份 `debian-kvm-v4.7.7-amd64.img.gz`（约 270 MB），裸机刷盘和 Web UI 在线升级都用它。
 
 ---
 
 ## 核心特性
 
-**全内存零磨损运行** — 系统经 `toram` 开机全量载入内存，随后彻底卸载引导介质；journald 仅存内存、定时任务全部为纯内存 Timer，从根源消除存储磨损与断电损坏。
+**全内存运行** — 内核带 `toram` 参数，启动时一次性读完引导介质随即卸载；journald 固定 `Storage=volatile`，所有定时任务都是纯内存 Timer。稳定运行时引导盘不挂载、不写入。
 
-**三层清单持久化** — 引导盘 `LABEL=persistence` 分区仅在开机水合、手动保存、VM 落盘与每周缓存同步时短暂挂载：
+**三层清单持久化** — 引导盘 `LABEL=persistence` 分区只在开机水合、手动保存、VM 写回、每周缓存同步时短暂挂载：
 
 | 层级 | 内容 | 机制 |
 | :--- | :--- | :--- |
 | Tier 1 | 黄金配置 `/v2/state.tar.gz` | SHA-256 校验、原子写入 + `.prev` 回退、8 份历史快照、WebDAV / R2 / HTTP / rsync 远程备份 |
 | Tier 2 | 可再生缓存 `/v2/cache.tar.gz` | 确定性打包，每周比对哈希，无变更零写入 |
-| Tier 3 | VM 镜像与二进制 `/v2/images/`、`/v2/bin/` | 开机预加载至 `/run/vm/` 内存盘，`commit-vm` 脱离式原子落盘 |
+| Tier 3 | VM 镜像与二进制 `/v2/images/`、`/v2/bin/` | 开机预加载到 `/run/vm/` 内存盘，`commit-vm` 脱离进程原子写回 |
 
-恢复出厂通过 `.factory-reset` 标记在 initramfs 阶段安全清理，不触碰运行中的系统。
+恢复出厂只需写入 `/v2/.factory-reset` 标记，由 initramfs 在下次启动早期清理，不碰运行中的系统。
 
-**统一单包固件与 A/B OTA** — 同一份 `.img.gz` 既用于裸机刷盘，也用于 Web UI 在线升级。GPT 三分区：BIOS Boot（1 MiB）+ FAT32 `APPLIANCE`（2 GiB，GRUB2 双槽 + `grubenv`）+ ext4 `persistence`（首启自动扩满整盘）。OTA 以 < 8 MiB 峰值内存直接流式解析 GPT + FAT32 写入备用槽，校验 SHA-256 并**默认强制** Ed25519 固件签名（Fail-Closed：未置入受信任公钥或签名缺失/损坏一律拒绝安装），配合 GRUB Try-Once、健康转正与硬件看门狗实现防变砖自动回滚。
+**统一镜像与 A/B OTA** — 同一份 `.img.gz` 既用于刷盘，也用于 Web UI 在线升级。GPT 三分区：BIOS Boot（1 MiB）、FAT32 `APPLIANCE`（2 GiB，GRUB2 双槽 + `grubenv`）、ext4 `persistence`（首启自动扩满整盘）。OTA 流式解析 GPT 和 FAT32 写入备用槽，峰值内存 < 8 MiB；校验 SHA-256 并强制 Ed25519 签名（Fail-Closed，没有受信任公钥、缺签名或签名损坏一律拒绝安装）；新槽经 GRUB Try-Once 试启动后自动转正，没起来由硬件看门狗回滚。
 
-**透明网关与多代理引擎** — KVM 运行 RouterOS CHR 作为主路由，宿主机经 `br-transit`（`10.254.0.1/30 <-> 10.254.0.2/30`）与其建立 BIRD 2 eBGP 控制面，动态宣告非中国 IPv4 路由，代理异常时自动撤销宣告（Fail-Open）。三种透明代理引擎一键热切换：`sing-box`（nftables TPROXY）、`sing-box-ebpf`（内核 TC eBPF）、`mirage-rs`（Rust eBPF）；附跨引擎 Shadowsocks 共享、内核级 IP 黑名单与 WireGuard 远程管理客户端。
+**透明网关与代理引擎** — KVM 里跑 RouterOS CHR 当主路由，宿主机通过 `br-transit`（`10.254.0.1/30 <-> 10.254.0.2/30`）与它建立 BIRD 2 eBGP 会话，动态宣告非中国 IPv4 路由；代理不可用时撤销宣告，流量改走 RouterOS 直连（Fail-Open）。三个透明引擎可在线切换：`sing-box`（nftables TPROXY）、`sing-box-ebpf`（内核 TC eBPF）、`mirage-rs`（Rust eBPF），另有跨引擎的 Shadowsocks 共享、内核级 IP 黑名单和 WireGuard 远程管理客户端。
 
-**硬件兼容与 USB 节能** — 支持 Intel / AMD x86_64 与 USB、SATA、NVMe、eMMC 介质，UEFI + Legacy BIOS 双引导；构建期集成 Realtek `r8168` / `r8125` 驱动；USB 引导盘支持 U3 空闲挂起（须经 Web 面板兼容性自检通过方可启用）。
+**硬件兼容与 USB 节能** — Intel / AMD x86_64，USB、SATA、NVMe、eMMC 均可引导，UEFI 与 Legacy BIOS 双支持；构建期编入 Realtek `r8168` / `r8125` 驱动。USB 引导盘支持 U3 空闲挂起，需先在 Web 面板通过兼容性自检。
 
-**安全加固** — 防火墙默认拒绝，仅向局域网开放 SSH / Web / 发现端口；面板具备跨源校验、登录退避、双超时会话与自签名 HTTPS；网络与防火墙变更由外部瞬态定时器安全模式回滚兜底。**设计边界**：首启初始化阶段（`/etc/appliance/initialized` 不存在，含出厂重置后）为无显示器即插即用场景，`restore` / `OTA` / `reboot` 接口有意不加凭据，仅限维护者管控的局域网首启窗口使用；初始化完成后全部切换为强制会话认证。
+**安全边界** — 防火墙默认拒绝，只向局域网开放 SSH / Web / 发现端口；面板有跨源校验、登录退避、双超时会话和自签名 HTTPS；改网络或防火墙会先进入安全模式等待确认，超时自动回滚。首启阶段（`/etc/appliance/initialized` 不存在，含出厂重置后）按无显示器即插即用设计，`restore` / `OTA` / `reboot` 接口有意不校验凭据，只依赖局域网边界保护；初始化完成后所有接口改成强制会话认证。
 
 ## 系统架构
 
@@ -95,7 +95,7 @@ lsblk -d -o NAME,MODEL,SIZE,TRAN,RM,RO
 首次打开面板进入初始化向导（仅限局域网源访问），三种路径任选：
 
 - **全新初始化**：设置 root 密码，可选导入 SSH 公钥；
-- **导入备份恢复**：上传已有 `state.tar.gz` 或含 VM 镜像的完整备份包，校验落盘后自动重启还原；
+- **导入备份恢复**：上传已有 `state.tar.gz` 或含 VM 镜像的完整备份包，校验通过后自动重启还原；
 - **直接 OTA**：初始化前上传最新固件写入备用槽，重启切槽。
 
 ---
@@ -132,18 +132,19 @@ sudo OTA_SIGNING_KEY=/root/.config/debian-kvm-live/ota-signing.key bash tools/bu
 #    产出 debian-kvm-<version>-amd64.img.gz + .sha256，build-info.json 记录 "signed": true
 ```
 
-签名安全策略（P1-1）：
+签名规则：
 
-- **构建期**：`build-disk-image.sh` 用私钥对 `manifest.sha256` 做 Ed25519 detached 签名（`manifest.sha256.sig`），并立即用镜像内置公钥交叉验签防锁死——用错私钥签出的固件会直接中止构建。
-- **运行时**：`ota_mgr` 默认 **Fail-Closed** 验签，信任锚为只读内置公钥 `/usr/share/appliance/ota-pubkey.pem` 与 Tier 1 覆盖公钥 `/etc/appliance/ota-pubkey.pem`（单文件可含多把 PEM 公钥，按 SHA-256 指纹去重，支持轮换）；无公钥、缺签名或验签失败一律拒绝，**损坏/伪造签名即使显式放行也绝不通过**。
-- **URL 加固**：OTA 固件下载地址默认仅允许 `https://` 且禁止解析到回环/链路本地/组播/保留/私网（RFC1918/ULA/CGNAT）地址；重定向逐跳复验。
-- **专家逃生开关**（默认关闭，Web UI 勾选后需 danger 二次确认）：`allow_unsigned` 允许未签名固件（仅限本地测试；首启未初始化阶段服务端强制禁用）、`allow_insecure_url` 允许局域网 HTTP/私网源。
-- 临时本地测试可跳过签名构建：`ALLOW_UNSIGNED_BUILD=1 sudo bash tools/build-disk-image.sh`（产出 `"signed": false`，默认会被 Fail-Closed 运行时拒绝安装）。
+- **构建期**：`build-disk-image.sh` 用私钥对 `manifest.sha256` 做 Ed25519 detached 签名（`manifest.sha256.sig`），再用镜像内置公钥回验一遍，私钥不匹配直接中止构建。
+- **运行时**：`ota_mgr` 默认 Fail-Closed。信任锚是只读内置的 `/usr/share/appliance/ota-pubkey.pem` 和 Tier 1 覆盖的 `/etc/appliance/ota-pubkey.pem`（一个文件可放多把 PEM 公钥，按 SHA-256 指纹去重，方便轮换）；没有公钥、缺签名或验签失败一律拒绝，损坏或伪造的签名即使显式放行也不通过。
+- **下载地址**：默认只接受 `https://`，并禁止解析到回环、链路本地、组播、保留和私网（RFC1918 / ULA / CGNAT）地址，重定向逐跳复验。
+- **测试开关**（默认关闭，Web UI 勾选后需二次确认）：`allow_unsigned` 放行未签名固件（首启未初始化阶段服务端强制禁用），`allow_insecure_url` 放行局域网 HTTP / 私网源。
+- 本地测试也可以 `ALLOW_UNSIGNED_BUILD=1` 直接构建，产物 `"signed": false`，运行时仍会被默认拒绝。
 
 ### 3. 测试与发布门禁
 
 ```bash
-tools/verify-release.sh --pre-build   # 语法检查 + 66 项单元测试 + 体积门禁
+tools/verify-release.sh --pre-build   # 静态检查 + 全量单元测试（跳过产物新鲜度与体积门禁）
+tools/verify-release.sh               # 发布前全量门禁（含产物新鲜度、SquashFS / initrd 体积与 .img.gz 对齐）
 ```
 
 单独运行单元测试：`python3 -m unittest -v tests/test_v4_appliance.py`。
@@ -173,7 +174,7 @@ tools/verify-release.sh --pre-build   # 语法检查 + 66 项单元测试 + 体�
 │   ├── ota-keygen.sh                  # Ed25519 OTA 签名密钥对生成（私钥拒绝入仓库）
 │   ├── verify-release.sh              # 发布门禁检查
 │   └── discover-appliance.py          # 跨平台局域网发现工具
-├── tests/test_v4_appliance.py         # 全链路单元与回归测试
+├── tests/test_v4_appliance.py         # 单元与回归测试
 └── docs/
     ├── COLLABORATION_DESIGN.md              # 协同开发指南与合入门禁
     └── designs/
@@ -186,6 +187,6 @@ tools/verify-release.sh --pre-build   # 语法检查 + 66 项单元测试 + 体�
 ## 文档导航
 
 - **[docs/COLLABORATION_DESIGN.md](docs/COLLABORATION_DESIGN.md)** — 模块所有权矩阵、API 鉴权矩阵、开发手册与合入验收门禁。
-- **[docs/designs/v4-slim-manifest-gateway.md](docs/designs/v4-slim-manifest-gateway.md)** — 内存与体积预算、持久化数据模型、OTA 协议与网关拓扑的完整技术规格。
-- **[docs/designs/CHANGELOG.md](docs/designs/CHANGELOG.md)** — 每次架构/功能/安全/UX 变更的简洁追溯记录。
+- **[docs/designs/v4-slim-manifest-gateway.md](docs/designs/v4-slim-manifest-gateway.md)** — 内存与体积预算、持久化数据模型、OTA 协议与网关拓扑。
+- **[docs/designs/CHANGELOG.md](docs/designs/CHANGELOG.md)** — 每次架构/功能/安全/UX 变更的记录。
 - **[AGENTS.md](AGENTS.md)** — 开发维护必须遵守的架构不变量与高危操作禁令。

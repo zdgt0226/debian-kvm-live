@@ -4,7 +4,7 @@
 * **更新日期：** `2026-12-15`
 * **关联基线文档：** [AGENTS.md](../AGENTS.md) · [v4-slim-manifest-gateway.md](designs/v4-slim-manifest-gateway.md)
 
-本指南面向参与 `debian-kvm-live` 维护与演进的人类工程师及多智能体（Multi-Agent Swarm），以源码真实符号、锁协议、HTTP 鉴权边界与文件所有权为准绳，确保并行开发**零文件冲突、零状态漂移、零安全回退**。
+本指南面向维护 `debian-kvm-live` 的工程师，以及并行参与开发的多个 Agent。内容以源码里的真实符号、锁协议、HTTP 鉴权边界和文件所有权为准，目的是让并行开发互不踩脚。
 
 ---
 
@@ -48,7 +48,7 @@
 | **7. KVM 虚拟化、VFIO 直通与脱离式镜像提交** | `usr/local/lib/appliance-web/vm_mgr.py`<br>`usr/local/sbin/commit-vm`<br>`usr/local/sbin/apply-vfio-bindings.sh`<br>`usr/local/sbin/appliance-reconcile-autostart.sh` | `list_vms()`, `get_vm_stats()`, `list_templates()`, `create_or_update_vm()`, `define_vm_xml()`, `get_vm_xml()`, `vm_action()`, `attach_vm_nic()`, `detach_vm_nic()`, `commit_vm_async()`, `commit_vm_to_usb()`, `list_iommu_groups()`, `configure_vfio_binding()` | `/etc/libvirt/qemu/*.xml`<br>`/etc/appliance/autostart.json`<br>`/run/vm/*`（512M tmpfs）<br>`/run/appliance-commit.lock`<br>`/run/appliance-commit-status.json` | `libvirtd.service`<br>`appliance-vfio.service`<br>`appliance-reconcile-autostart.service`<br>瞬态：`appliance-commit-vm-<name>-<ts>.service` | 依赖 `persistence_mgr`（`config_lock`、`appliance_lock`、`atomic_copy_to_usb`、`autostart.json`）与 `network_mgr`（同步 VFIO `role=="vfio-passthrough"` 及管理口防锁死判定） |
 | **8. 内核调优、网络诊断与运行指标/易失日志策略** | `usr/local/lib/appliance-web/net_diag_mgr.py`<br>`usr/local/lib/appliance-web/metrics_logs_mgr.py`<br>`usr/local/lib/appliance-web/logs_policy_mgr.py`<br>`usr/local/sbin/enable-nic-rps.sh` | `net_diag_mgr`: `get_sysctl_state()`, `apply_sysctl_config()`, `get_conntrack_state()`, `delete_conntrack_flows()`, `get_listening_sockets()`, `get_neighbors()`, `delete_neighbor()`, `run_bounded_tcpdump()`, `get_nic_ethtool()`, `apply_nic_ethtool()`, `restore_ethtool_from_config()`<br>`metrics_logs_mgr`: `read_cpu_temp_c()`, `read_storage_stats()`, `get_pipeline_status()`, `query_logs()`<br>`logs_policy_mgr`: `load_log_policy()`, `save_and_apply_log_policy()`, `scan_journal_ram_usage()`, `run_log_maintenance()`, `restart_managed_service()` | `/etc/sysctl.d/99-appliance-net.conf`<br>`/etc/appliance/ethtool.json`<br>`/etc/appliance/log-policy.json`<br>`/run/appliance-capture.pcap`<br>`/run/log/journal*`（RAM 分片） | `nic-rps-tuning.service`<br>`systemd-journald.service`<br>`systemd-journald@app-*.service` | 叶子诊断与易失日志管理模块：`metrics_logs_mgr` 为纯只读采集；`logs_policy_mgr` 强制 `Storage=volatile` 与 256 MB 总硬顶，经 `persistence_mgr.config_lock` 持久化策略并由 `appliance-apply-credentials.sh` 开机重应用；`net_diag_mgr` 原子写 `ethtool.json` 与 `99-appliance-net.conf` |
 | **9. 前端 SPA 界面与双语国际化（EN/ZH）** | `usr/local/share/appliance-web/index.html`<br>`usr/local/share/appliance-web/app.js`<br>`usr/local/share/appliance-web/app.css`<br>`usr/local/share/appliance-web/i18n.js` | 前端核心机制：`api()` 封装、`SearchSelect` Portal 下拉组件、`esc()` / `escJsStr()` 转义、`applyI18n()` / `tf()`、Doona Rosé Pine Moon/Dawn 双主题切换、`xterm.js` 弹窗终端（`#modalWebTerminal` 解耦于 `#tab-console` 系统日志）、统一确认/输入弹窗组件 `confirmAction()` / `promptAction()`、统一轮询生命周期管理器 `Pollers` 与墙钟对齐回滚倒计时 | 浏览器 `localStorage`（仅存主题与语言偏好，**不存会话凭证**；会话完全托管于 `HttpOnly` Cookie `appliance_sid`） | 由 `appliance-web.service` 静态托管（含 `ETag` / `304` 与 `gzip` 压缩） | 纯 HTTP JSON / 二进制流 / RFC 6455 WebSocket 消费 `appliance-web` 接口；`i18n.js` 的 `en` 与 `zh` 字典键集合必须 100% 一致；CSS 覆盖控件底色须用 `background-color:` |
-| **10. 构建流水线、Chroot 钩子、Initramfs 与测试门禁** | `REPO:auto/config`<br>`REPO:config/bootstrap`<br>`REPO:config/hooks/live/*.hook.chroot`<br>`REPO:config/package-lists/*.list.chroot`<br>`REPO:config/rootfs/excludes`<br>`etc/initramfs-tools/hooks/appliance-hydrate-deps`<br>`etc/initramfs-tools/scripts/init-bottom/appliance-hydrate`<br>`REPO:tools/verify-release.sh`<br>`REPO:tests/test_v4_appliance.py` | 构建入口：`lb config`、`lb build`、`tools/build-disk-image.sh`、`tools/verify-release.sh`<br>早期水合：`appliance-hydrate`（`extract_verified_tar()`, `write_status()`）<br>回归测试套件：`TestPersistenceMgr`, `TestNetworkMgrV2`, `TestVmMgr`, `TestWgFwMgr`, `TestApplianceWebGuards`, `TestPhase2Gateway`, `TestNetDiagMgr`, `TestSingboxCodecAndBinaryMgr`, `TestBatch1SecurityHardening`, `TestBatch2ReliabilityAndCrypto`, `TestLogsPolicyAndDegradationI18n` 等 | `/etc/apt/sources.list`<br>`/etc/appliance/.boot-status.json`（切换根目录后移至 `/run/appliance-boot-status.json`）<br>`/etc/modprobe.d/*` | 构建期与 `initramfs` `init-bottom` 阶段（早于 `systemd` PID 1 启动） | 负责镜像裁剪、DKMS/eBPF 编译与工具链清理、早期 Tier 1 水合及全栈 214+ 单元测试与发布门禁 |
+| **10. 构建流水线、Chroot 钩子、Initramfs 与测试门禁** | `REPO:auto/config`<br>`REPO:config/bootstrap`<br>`REPO:config/hooks/live/*.hook.chroot`<br>`REPO:config/package-lists/*.list.chroot`<br>`REPO:config/rootfs/excludes`<br>`etc/initramfs-tools/hooks/appliance-hydrate-deps`<br>`etc/initramfs-tools/scripts/init-bottom/appliance-hydrate`<br>`REPO:tools/verify-release.sh`<br>`REPO:tests/test_v4_appliance.py` | 构建入口：`lb config`、`lb build`、`tools/build-disk-image.sh`、`tools/verify-release.sh`<br>早期水合：`appliance-hydrate`（`extract_verified_tar()`, `write_status()`）<br>回归测试套件：`TestPersistenceMgr`, `TestNetworkMgrV2`, `TestVmMgr`, `TestWgFwMgr`, `TestApplianceWebGuards`, `TestPhase2Gateway`, `TestNetDiagMgr`, `TestSingboxCodecAndBinaryMgr`, `TestBatch1SecurityHardening`, `TestBatch2ReliabilityAndCrypto`, `TestLogsPolicyAndDegradationI18n` 等 | `/etc/apt/sources.list`<br>`/etc/appliance/.boot-status.json`（切换根目录后移至 `/run/appliance-boot-status.json`）<br>`/etc/modprobe.d/*` | 构建期与 `initramfs` `init-bottom` 阶段（早于 `systemd` PID 1 启动） | 负责镜像裁剪、DKMS/eBPF 编译与工具链清理、早期 Tier 1 水合及全栈 218+ 单元测试与发布门禁 |
 
 ---
 
@@ -173,7 +173,7 @@ flowchart LR
    * 每个会话同时维护 **4 小时滑动空闲超时**（`SESSION_TTL_SEC = 14400`）与 **24 小时绝对寿命上限**（`SESSION_ABS_TTL_SEC = 86400`），全局最多保留 `MAX_SESSIONS = 64` 个活跃会话，持久化于内存盘 `/run/appliance-web/sessions.json`（权限 `0600`）。
    * 调用 `POST /api/ssh/password` 修改 root 密码成功后，同步更新 `/etc/appliance/credentials.shadow`，立即调用 `revoke_all_sessions()` **吊销所有其他终端/浏览器的旧会话**，仅向当前请求签发新 Cookie。
 5. **Pre-Init SSH 硬收口**：
-   * `config/includes.chroot/etc/ssh/sshd_config.d/10-appliance-init.conf` 默认设为 `PermitRootLogin no`、`PasswordAuthentication no`、`PubkeyAuthentication yes`、`AllowUsers root`，彻底封堵首启前利用 Debian Live 默认 `user`（密码 `live`）账户从局域网远程 SSH 登录的路径。初始化完成后由 `write_sshd_policy()` 按用户策略覆写，并在切换为“仅公钥登录”前强制校验 `/root/.ssh/authorized_keys` 至少存在 1 把合法公钥以防锁死。
+   * `config/includes.chroot/etc/ssh/sshd_config.d/10-appliance-init.conf` 默认设为 `PermitRootLogin no`、`PasswordAuthentication no`、`PubkeyAuthentication yes`、`AllowUsers root`，彻底封堵首启前利用 Debian Live 默认 `user`（密码 `live`）账户从局域网远程 SSH 登录的路径。初始化完成后由 `write_sshd_policy()` 按用户策略覆写，并在切换为「仅公钥登录」前强制校验 `/root/.ssh/authorized_keys` 至少存在 1 把合法公钥以防锁死。
 
 ### 4.3 OTA 流式边界、SSRF 防护与 Ed25519 签名验证
 1. **防解压炸弹与零临时盘流式解包**：
@@ -205,7 +205,7 @@ flowchart LR
    * 在 `config/includes.chroot/etc/appliance/persist.manifest` 的 `"tier1_paths"` 数组中加入 `"etc/appliance/foo.json"`（不带前导 `/`）。
    * 在 `config/includes.chroot/usr/local/lib/appliance-web/persistence_mgr.py` 顶部的 `DEFAULT_MANIFEST["tier1_paths"]` 中加入完全相同的字符串 `"etc/appliance/foo.json"`。
 3. **处理备份导入权限脱敏**：`persistence_mgr.import_backup_stream()` 会自动剥离 tar 成员的 SUID/SGID/Sticky 位（`safe_mode = (member.mode & 0o777) or 0o644`）；若该文件需要特定属组（例如 `bird` 或 `proxy` 可读），在对应服务的 `ExecStartPre` 或模块加载函数中进行幂等 `chown`/`chmod` 兜底。
-4. **开机自愈 / 协调（如需）**：若该配置需要在开机启动服务前转化为运行时状态（如 systemd timer drop-in 或 sysctl），接入 `appliance-reconcile-autostart.sh` 或专属 `oneshot` 服务，且必须兼容“文件不存在时使用安全默认值静默跳过”。
+4. **开机自愈 / 协调（如需）**：若该配置需要在开机启动服务前转化为运行时状态（如 systemd timer drop-in 或 sysctl），接入 `appliance-reconcile-autostart.sh` 或专属 `oneshot` 服务，且必须兼容「文件不存在时使用安全默认值静默跳过」。
 5. **补充单测**：在 `tests/test_v4_appliance.py` 中断言 `persist.manifest` 与 `persistence_mgr.DEFAULT_MANIFEST` 一致包含该路径，并测试 `build_tar_bytes("tier1")` -> `validate_tar_bytes()` 往返正常。
 
 ### 5.2 Playbook B：新增一个 Web HTTP API 与前端 UI 面板（6 步清单）
@@ -300,7 +300,7 @@ flowchart LR
         usr/local/share/appliance-web/app.js && md5sum /tmp/sqcheck/usr/local/share/appliance-web/app.js
     # 3) 重新打包后完整跑一遍 tools/verify-release.sh（不带 --pre-build）
     ```
-* **关联门禁修正**：live-build 会将产物 mtime 规范化到构建起始秒，而 `lb config` 每次都会重写 `config/{binary,bootstrap,chroot,common,source}` 5 个确定性片段（时间戳必然晚于 squashfs）——`verify-release.sh` 的 “Stale build” 门禁已排除这 5 个路径，避免每次全新构建后必然误报；若未来新增同类 lb 托管文件，需同步维护该排除列表。
+* **关联门禁修正**：live-build 会将产物 mtime 规范化到构建起始秒，而 `lb config` 每次都会重写 `config/{binary,bootstrap,chroot,common,source}` 5 个确定性片段（时间戳必然晚于 squashfs）——`verify-release.sh` 的「Stale build」门禁已排除这 5 个路径，避免每次全新构建后必然误报；若未来新增同类 lb 托管文件，需同步维护该排除列表。
 * **教训归档**：任何「构建成功」结论在发版前都必须以**产物内容校验**（md5/unsquashfs 抽检/门禁全绿）为准，日志文本不构成证据。
 
 ---
@@ -317,7 +317,7 @@ flowchart LR
 
 ### 6.2 合入前必须 100% 通过的 6 项本地门禁（PR Gate Checklist）
 
-任何 PR 或多 Agent 交付在标记 `[done]` 前，必须逐条跑通以下一键验收命令（一键等价命令：`tools/verify-release.sh --pre-build`，覆盖门禁 1–4 与发布体积门禁；以下逐条命令供 CI 与手工复核使用）：
+任何 PR 或多 Agent 交付在标记 `[done]` 前，必须逐条跑通以下验收命令（`tools/verify-release.sh --pre-build` 会自动跑完单元测试与静态检查，但不含产物新鲜度与体积门禁，门禁 6 也需人工核对）：
 
 ```bash
 # 门禁 1：全量单元测试（注意：故意不加 -B，同时检验测试自身绝不向 config/ 写入字节码）
@@ -388,7 +388,7 @@ print("LF gate OK")
 
 ### 6.3 后续演进路线图（Batch 3 规划）
 
-在当前 `v4.7.6` + Batch 1 & 2 完成安全与可靠性收口后，下一阶段（Batch 3）聚焦可维护性解耦与自动化工程效率，规划如下：
+在当前 `v4.7.7` + Batch 1 & 2 完成安全与可靠性收口后，下一阶段（Batch 3）聚焦可维护性解耦与自动化工程效率，规划如下：
 
 1. **前端 `app.js`（~10.8k 行）按 Tab 模块化拆分**：
    * 在保持零前端重型打包器（无需 Webpack/Vite/npm 运行时依赖）的前提下，将 `usr/local/share/appliance-web/app.js` 拆分为核心底座 `core.js`（`api()`、认证状态机、主题、`SearchSelect`、模态框与 Toast 工具）与按视图隔离的子模块（`tab-overview.js`、`tab-network.js`、`tab-vms.js`、`tab-firewall.js`、`tab-gateway.js`、`tab-diag.js`、`tab-system.js`），使多个前端开发者/Agent 修改不同 Tab 时彻底消除同文件合并冲突。
@@ -402,7 +402,7 @@ print("LF gate OK")
    * 拆分后全树 `pyflakes` 零告警；`tools/verify-release.sh` 新增门禁 5c（pyflakes 静态检查，未安装 `python3-pyflakes` 时跳过并提示）；
    * **约定**：与 `gw_*` 相同，跨模块引用一律模块限定晚绑定；f-string 内的跨模块名称同样必须限定（Python 3.11 tokenize 盲区，已由全树扫描验证）。
 4. **自动化 CI 流水线（GitHub Actions / Gitea Actions）**：
-   * 每次 Push / PR 自动运行 6.2 节全部 6 项静态与单元测试门禁（66+ 单测、`node --check`、`sh -n`/`bash -n`、LF 检查、i18n 对齐）；
+   * 每次 Push / PR 自动运行 6.2 节全部 6 项静态与单元测试门禁（218+ 单测、`node --check`、`sh -n`/`bash -n`、LF 检查、i18n 对齐）；
    * Release Tag 触发容器化/特权 Runner 自动执行 `lb build` + `tools/build-disk-image.sh`（注入 CI Secrets 中的 `OTA_SIGNING_KEY`），自动验证 SquashFS 体积门禁（`<= 320 MB`）与流式 OTA 自检，产出带 `.sha256` 与 Ed25519 签名的统一 `.img.gz` 固件制品。
 5. **IPv6 透明代理与防泄漏策略开关**：
-   * 在现有 `inet` 双栈防火墙基础上，提供显式“局域网 IPv6 防直出泄漏开关”（一键阻断转发面非期望 IPv6 直连或下发 RouterOS IPv6 协同脚本），并按需扩展 `appliance-proxy-tproxy`（`ip -6 rule` + `nftables` IPv6 TPROXY）与 `sb_tproxy.bpf.c`（`ETH_P_IPV6` + 128-bit LPM Trie）以支持原生双栈透明网关。
+   * 在现有 `inet` 双栈防火墙基础上，提供显式「局域网 IPv6 防直出泄漏开关」（一键阻断转发面非期望 IPv6 直连或下发 RouterOS IPv6 协同脚本），并按需扩展 `appliance-proxy-tproxy`（`ip -6 rule` + `nftables` IPv6 TPROXY）与 `sb_tproxy.bpf.c`（`ETH_P_IPV6` + 128-bit LPM Trie）以支持原生双栈透明网关。

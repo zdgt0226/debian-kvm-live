@@ -9,9 +9,9 @@
 
 这份外部报告整体质量**很高**，尤其抓出了多处此前三轮内部审计未覆盖的系统级/全链路问题（最突出的是 **P2-2 每次开机 rw+fsck 启动分区违背防磨损基准**、**P2-9 hydrate 出厂重置失败仍谎报成功**、**P1-1 缺 `.img.gz` 与包清单差集门禁**、**P2-1/P2-6 分流规则静默丢弃**、**P2-8 `build-info.json` 陈旧源**）。
 
-同时，核验中也发现报告存在 **4 处事实偏差或与项目基准冲突的建议**，修复前必须先校正，避免“修出新回归”：
+同时，核验中也发现报告存在 **4 处事实偏差或与项目基准冲突的建议**，修复前必须先校正，避免「修出新回归」：
 
-1. **P2-3（夸大）**：报告称在“系统升级”页会每 1.5s 反复 `mount/umount` 并抢 `appliance_lock`。源码核实：`app.js:10293-10299` **仅在 `prog.running === true`（正在升级）时才启动 1.5s 轮询**，空闲即 `Pollers.stop("ota")`；且升级期间 `ota_mgr.py:336` 直接走 `_LAST_SLOTS_CACHE` **不加锁、不挂载 FAT32**。真实残留问题是：`find_boot_device()` 位于 fast-path 之前（升级中仍每 1.5s fork `blkid`）以及非运行态缺少 TTL 缓存。
+1. **P2-3（夸大）**：报告称在「系统升级」页会每 1.5s 反复 `mount/umount` 并抢 `appliance_lock`。源码核实：`app.js:10293-10299` **仅在 `prog.running === true`（正在升级）时才启动 1.5s 轮询**，空闲即 `Pollers.stop("ota")`；且升级期间 `ota_mgr.py:336` 直接走 `_LAST_SLOTS_CACHE` **不加锁、不挂载 FAT32**。真实残留问题是：`find_boot_device()` 位于 fast-path 之前（升级中仍每 1.5s fork `blkid`）以及非运行态缺少 TTL 缓存。
 2. **P3-1（逻辑方向反了）**：报告称 `min(until)` 会把已封禁条目挤出表。实测推导：未封禁 IP 的 `wait_s = 0`（`until = now`），已封禁 IP 的 `until = now + 15..300`，因此 `min(until)` 淘汰的是 `until` **最小**的条目，实际上**保护**了已封禁条目；真正受影响的是 `u <= now` 清理会抹掉未满 5 次阈值的慢速尝试计数。
 3. **P1-2（已拍板：保持现状 / Won't Fix，不再讨论）**：报告建议将 pre-init 限定到回退网段 `10.254.1.0/24` / `169.254/16`，这会破坏无显示器 DHCP 首启流程；经产品维护者确认，pre-init 本身属于维护人员管控下的首次初始化操作，无需复杂化，**明确保留现状，后续审计不再重复提议或讨论**。
 4. **P2-5（方案建议违背零外部依赖/精简红线）**：报告建议引入 `age`/`gpg` 加密。本项目已内置 `openssl` 且严控 SquashFS 体积与外部依赖，备份加密应直接复用 `openssl enc -aes-256-cbc -pbkdf2`（或 PBKDF2 + HMAC），且仅作用于**手动导出下载与远端备份**（本地 U 盘 `/v2/state.tar.gz` 需支持 `initramfs` 无人值守启动水合，不能要求开机输口令）。
@@ -32,7 +32,7 @@
 | E-04 | ✅ | `build-disk-image.sh` 校验 chroot ↔ 源码版本号一致；`build-info.json` 无条件重打 `version/built_at` 并追加 `squashfs/vmlinuz/initrd` SHA-256 与 `layout_version` |
 | E-05 | ✅ | 新增 `expand_split_rules_with_warnings()`（丢弃规则并入 `compile_gateway_profile()["warnings"]`，前端 toast）+ `preview_engine_switch()` 与 `GET /api/proxy/split-rules/switch-preview`；`#gwEngineSel` 跨桶切换前弹确认，取消则回退选择 |
 | E-06 | ✅ | `#splitNewType` change 联动：编辑多类型规则时展示目标类型既有值；域↔CIDR 跨族切换清空并切换 i18n placeholder（同族保留文本） |
-| E-07 | ✅ | `web_system.TLS_PORT` 全局（main 注入）；状态 JSON / `/run/issue.d` / UDP 发现 / `discover-appliance.py` 全链路输出 `tls_port` + `https_url`；`protoBadge` 显示 “HTTP + HTTPS” 且可点击直开 |
+| E-07 | ✅ | `web_system.TLS_PORT` 全局（main 注入）；状态 JSON / `/run/issue.d` / UDP 发现 / `discover-appliance.py` 全链路输出 `tls_port` + `https_url`；`protoBadge` 显示 「HTTP + HTTPS」 且可点击直开 |
 | E-08 | ✅ | 新模块 `backup_crypto.py`（`openssl enc -aes-256-cbc -pbkdf2 -iter 200000`，`APPLNC1` 信封魔数，口令经 `-pass env:` 不落命令行/磁盘）；导出/远端推送可选加密（流式，镜像包不全量入内存）；导入自动识别信封并提示口令（`X-Backup-Passphrase`）；`<a>` 下载经一次性 `export-token` 桥接（过期/无效 → 410，绝不静默降级明文）；远端配置新增 `encrypt/encryption_passphrase`（入 `SECRET_FIELDS`）；导出弹窗增加敏感内容警告；本地 `/v2/state.tar.gz` 仍永不加密 |
 | E-09 | ⛔ | **已拍板 Won't Fix，永久关闭** |
 | E-10 | ✅ | `get_ota_status()` fast-path 不再 fork `blkid`；空闲路径 10s TTL 快照缓存（`verify_standby_hashes=True` 永不读/写缓存）；`_set_ota_state()` 内部统一失效缓存（覆盖 start/staged/error 全部迁移） |
@@ -125,7 +125,7 @@
   1. 为 `#splitNewType` 绑定 `change` 事件：
      - 若处于编辑态且 `splitEditingRule.match[newType]` 已有值，加载对应值（让多类型规则可查看/编辑其他类型）；
      - 否则，当发生跨类切换（`ip_cidr` ↔ 域名类 `domain`/`domain_suffix`/`domain_keyword`）时，清空 `#splitNewValues`（避免域名残留触发 `invalid CIDR`），并更新 `placeholder` 为对应示例（如 `example.com` vs `1.2.3.0/24`）；
-     - 域名三类之间互切（如 `domain_suffix` ↔ `domain`）保留当前输入值（这正是用户最常见的“把后缀匹配改为精确域名”操作！）。
+     - 域名三类之间互切（如 `domain_suffix` ↔ `domain`）保留当前输入值（这正是用户最常见的「把后缀匹配改为精确域名」操作！）。
   2. 同步中英文 `i18n.js` placeholder 键（保持 `en`/`zh` 100% 对齐）。
 
 #### E-07（对应 P2-4）：全链路暴露 HTTPS `:8443` 地址并避免 8443→8080 误掉线
@@ -141,7 +141,7 @@
   - **零新增外部依赖**：复用系统已安装的 `openssl`（`verify-release.sh` gate 1 已强制要求存在），使用 `openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt`（标准 `Salted__` 魔数头，导入时自动识别）；
   - **绝不加密本地 U 盘 `/v2/state.tar.gz`**：保证 `initramfs` 无人值守启动水合无需交互口令；
 - **修复步骤**：
-  1. 导出备份对话框：明确警示“备份包含 root 密码哈希、WireGuard/TLS/rsync 私钥与远端凭证，请妥善保管”，并提供可选加密口令输入框；若填写口令则经 `openssl enc` 加密输出 `.tar.gz.enc`；
+  1. 导出备份对话框：明确警示「备份包含 root 密码哈希、WireGuard/TLS/rsync 私钥与远端凭证，请妥善保管」，并提供可选加密口令输入框；若填写口令则经 `openssl enc` 加密输出 `.tar.gz.enc`；
   2. 备份导入：检测前 8 字节 `Salted__`，若为加密包则前端 `promptAction()` 提示输入解密口令，后端解密后再流式校验写入 `/v2/state.tar.gz`；
   3. 远端备份设置（`remote-backup.json`）：新增可选 `encrypt_passphrase`（保存时遮蔽回显），非空时推送前加密、拉取恢复时自动解密。
 
@@ -171,7 +171,7 @@
 - **位置**：`web_system.py`（`apply_hostname`）、`sbin/appliance-web`（`ensure_self_signed_tls_cert`）
 - **修复步骤**：
   1. `ensure_self_signed_tls_cert()` 新增 `force: bool = False` 参数；
-  2. `apply_hostname(new_hostname)` 改名成功后，若当前自签名证书 CN/SAN 不含 `new_hostname.local`，重新生成自签名证书并提示用户“TLS 证书已按新主机名更新，重启 Web 服务或下次开机生效”（或热重载 `SSLContext`）。
+  2. `apply_hostname(new_hostname)` 改名成功后，若当前自签名证书 CN/SAN 不含 `new_hostname.local`，重新生成自签名证书并提示用户「TLS 证书已按新主机名更新，重启 Web 服务或下次开机生效」（或热重载 `SSLContext`）。
 
 #### E-13（对应 P3-6 + P3-7 + P3-3）：终端握手顺序、OTA 转正探活与过期注释清理
 - **位置**：`pty_ws.py:165-215`、`sbin/appliance-ota-confirm`、`nftables.conf:2`、`98-appliance-gateway.conf:2`、`appliance-proxy-tproxy:5`

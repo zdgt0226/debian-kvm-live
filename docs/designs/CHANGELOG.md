@@ -10,11 +10,32 @@
 
 ---
 
+## 2026-12-15 (文档：README 精简重写，去除宣传式修辞与冗余表述)
+
+- **原因**：README 开头一段与「核心特性」堆叠宣传式词汇（「从根源消除」「一键热切换」「兜底」「安全加固」等），单句过长，读起来像模板文案；协同开发指南开头的口号式表述与 6.2 节的门禁说明也不够直接。
+- **变更**：重写 `README.md` 的开头、「核心特性」六段与签名规则，改为短句直述事实（去掉「从根源消除」「一键」「兜底」「防变砖」等说法）；删除审计编号「（P1-1）」；将 `.factory-reset` 路径、`toram` / `Storage=volatile` 等关键信息补到句子里。`docs/COLLABORATION_DESIGN.md` 改写入头介绍与 6.2 节门禁说明（原文称 `--pre-build` 覆盖「门禁 1–4 与发布体积门禁」，实际该模式会跳过产物新鲜度与体积门禁）。
+- **关键文件**：`README.md`、`docs/COLLABORATION_DESIGN.md`、`docs/designs/CHANGELOG.md`。
+- **验证**：两份文档 `lint_copy_rules.py --typography` 均 0 条提示；命令、路径、分区参数、端口与门禁命令行未改动；单测 218 项与脚本实际行为核对一致。
+
+---
+
+## 2026-12-15 (文档校对：统一中文排版与术语，校正过时的事实数据)
+
+- **原因**：`README.md`、协同开发指南与技术说明文档中，花引号与直角引号混用，中英留白、全角括号与标点旁空格不统一；`README.md` 与 `COLLABORATION_DESIGN.md` 的门禁说明仍写「66 项单元测试 + 体积门禁」，与实际脚本（`--pre-build` 跳过产物新鲜度与体积门禁）及当前 218 项单测不符，路线图基线仍写 `v4.7.6`。
+- **变更**：
+  - 6 份文档共 48 处中文花引号改为直角引号「」；修正中英/代码留白、全角括号与全角标点旁多余空格，裸写的 `--pre-build` 改为行内代码（`docs/designs/CHANGELOG.md`、`docs/COLLABORATION_DESIGN.md`）；
+  - `README.md` 门禁示例拆为 `--pre-build`（静态检查 + 全量单元测试）与无参全量门禁（含产物新鲜度、SquashFS / initrd 体积与 `.img.gz` 对齐）两条；
+  - 单测数量校正为 218+（`README.md`、`docs/COLLABORATION_DESIGN.md`），路线图基线版本由 `v4.7.6` 改为 `v4.7.7`。
+- **关键文件**：`README.md`、`docs/COLLABORATION_DESIGN.md`、`docs/designs/*.md`。
+- **验证**：`lint_copy_rules.py --typography` 对 `README.md`、`COLLABORATION_DESIGN.md`、`v4-slim-manifest-gateway.md`、`DOONA-GROUPS-UX-2026-12-13.md` 均 0 条提示（`CHANGELOG.md` 余 2 条为已标行内代码的 `node --check` 行级跳过提示）；实际运行 `python3 -B -m unittest tests.test_v4_appliance` 为 218 tests OK，`logs_policy_mgr` 为 9 个受管服务 / 256 MB 总预算，与文档描述一致。
+
+---
+
 ## 2026-12-15 (UI 优化：移动端顶栏未保存状态双行对称网格布局，消除斜向错位换行)
 
 - **原因**：在手机端（`<=640px`），顶栏存在未保存变更时，`.topbar-left` 内的标题 + `HTTP` + `未保存 (N) ▾` 与 `.topbar-actions` 内的按钮总宽超出屏宽，`flex-wrap: wrap` + `margin-left: auto` 将整个右侧操作区挤到第二行右端，形成左上+右下的斜向错位，且未同步增高 `--topbar-h` 导致弹窗/Toast 遮挡第二行。
 - **变更**：
-  - `app.css`：`<=768px` 隐藏冗余的 `#topProtoBadge`（协议由浏览器地址栏指示）；`<=640px` 隐藏 `#topBadge`/`#btnQuickTerm`/`#btnLogoutTop`（均已在底部导航「更多」面板提供），常规态保持单行不换行；当存在未保存变更（`.topbar:has(#unsavedWrap:not(.hidden))`）时自动切换为对称 2 行 CSS Grid（第 1 行：左标题 + 右主题/语言切换；第 2 行：左 `未保存 (N) ▾` 与右 `保存到 U 盘` 等高 36px 对齐，且按钮跨列严格对齐上方主题+语言宽度），并同步上调 `--topbar-h: 96px` 防止弹出层重叠。
+  - `app.css`：`<=768px` 隐藏冗余的 `#topProtoBadge`（协议由浏览器地址栏指示）；`<=640px` 隐藏 `#topBadge`/`#btnQuickTerm`/`#btnLogoutTop`（均已在底部导航「更多」面板提供），常规态保持单行不换行；当存在未保存变更（`.topbar:has(#unsavedWrap:not(.hidden))`）时自动切换为对称 2 行 CSS Grid（第 1 行：左标题 + 右主题/语言切换；第 2 行：左 `未保存 (N) ▾` 与右 `保存到 U 盘` 等高 36px 对齐，且按钮跨列严格对齐上方主题 + 语言宽度），并同步上调 `--topbar-h: 96px` 防止弹出层重叠。
   - `tests/test_v4_appliance.py`：在 `test_stable_width_vm_action_grid_toast_feedback_and_overwrite_keys` 补充移动端顶栏双行网格与 `--topbar-h: 96px` 回归断言。
 - **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/app.css`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
 - **验证**：回归单测通过，纯 LF 与 CSS 花括号配平校验通过。
@@ -77,7 +98,7 @@
 - **变更**：
   - `tools/ota-keygen.sh` 生成密钥对：私钥仅存于仓库外 `/root/.config/debian-kvm-live/ota-signing.key`（mode 600，未入库）；公钥写入 `config/includes.chroot/usr/share/appliance/ota-pubkey.pem`（mode 644），`.gitignore` 新增 `!config/includes.chroot/usr/share/appliance/ota-pubkey.pem` 白名单放行。
   - 公钥 SHA-256 (DER) 指纹：`0a99d4196bf79ac3dd431e28d1d998098aa77f4a5bf8a7c3c8d3620aabfe2bad`。
-  - `lb clean && lb config` 后全量 `lb build`（日志 `build-20261215-100935.log`，退出 0，"Build completed successfully"）；`OTA_SIGNING_KEY=... bash tools/build-disk-image.sh` 产出签名镜像：`signed: true`，`manifest.sha256.sig` 对内置公钥交叉验证 OK。
+  - `lb clean && lb config` 后全量 `lb build`（日志 `build-20261215-100935.log`，退出 0，「Build completed successfully」）；`OTA_SIGNING_KEY=... bash tools/build-disk-image.sh` 产出签名镜像：`signed: true`，`manifest.sha256.sig` 对内置公钥交叉验证 OK。
 - **关键文件**：`config/includes.chroot/usr/share/appliance/ota-pubkey.pem`、`.gitignore`、`docs/designs/CHANGELOG.md`。
 - **验证**：
   - `binary/live/filesystem.squashfs` 214,396,928 字节（204 MiB ≤ 320 MiB 目标）；`unsquashfs -cat` MD5 与 `config/includes.chroot/` 源文件逐一比对全部 MATCH：`ota-pubkey.pem`、`appliance-web/app.css`、`app.js`、`logs_policy_mgr.py`、`gw_diag.py`（5/5）。
@@ -179,12 +200,12 @@
 
 - **原因**：承接 Stage 1（Schema/编译/决策引擎）与 Stage 2（守护进程/systemd/Web API），为智能优选交付完整的 Web 控制面板：状态总览（KPI、候选节点池、最新决策日志）、策略与候选池配置、迟滞与探测参数调优、一键保存应用与立即探测，中英双语 100% 对齐，并以 UI 接线测试固化门禁。
 - **变更**：
-  - `index.html`：网关 Tab 新增 `gw-smart` 子页签按钮与 `#sub-gw-smart` 面板——状态摘要卡 `#ssStatusCard`（状态 pill `#ssStatusPill`/策略徽标 `#ssStrategyBadge`/引擎探测提示 `#ssEngineBadge`+`#ssEngineHint`、3 个 KPI 瓦片（基准节点 `#ssKpiBaseline`+托管入口 `#ssKpiManagedTag`、活动节点 `#ssKpiActive`+延迟/带宽 `#ssKpiMetrics`、候选池 `#ssKpiPoolCount`+展开按钮 `#btnSsTogglePool`）、可折叠候选池抽屉 `#ssPoolDrawer`（候选 chips 含延迟徽标与探测方式 + 排除原因汇总）、最新决策日志预览条 `#ssLastLogLine`、未保存提示 pill `#ssUnsavedPill` 与 Probe Now/Decision Logs/Save & Apply 三按钮）；策略卡 `#ssCardStrategy`（启用/自动接管双开关、策略与基准节点 select、池范围 select + 条件自定义节点复选列表 `#ssCustomNodesWrap`/`#ssCustomNodesList`、资讯/高倍率过滤开关）；参数卡 `#ssCardTuning`（9 个迟滞/探测参数 + 探测 URL）；决策日志模态 `#modalSsLogs`（刷新 + 滚动列表 `#ssLogsBody`）。
+  - `index.html`：网关 Tab 新增 `gw-smart` 子页签按钮与 `#sub-gw-smart` 面板——状态摘要卡 `#ssStatusCard`（状态 pill `#ssStatusPill`/策略徽标 `#ssStrategyBadge`/引擎探测提示 `#ssEngineBadge`+`#ssEngineHint`、3 个 KPI 瓦片（基准节点 `#ssKpiBaseline` + 托管入口 `#ssKpiManagedTag`、活动节点 `#ssKpiActive`+延迟/带宽 `#ssKpiMetrics`、候选池 `#ssKpiPoolCount` + 展开按钮 `#btnSsTogglePool`）、可折叠候选池抽屉 `#ssPoolDrawer`（候选 chips 含延迟徽标与探测方式 + 排除原因汇总）、最新决策日志预览条 `#ssLastLogLine`、未保存提示 pill `#ssUnsavedPill` 与 Probe Now/Decision Logs/Save & Apply 三按钮）；策略卡 `#ssCardStrategy`（启用/自动接管双开关、策略与基准节点 select、池范围 select + 条件自定义节点复选列表 `#ssCustomNodesWrap`/`#ssCustomNodesList`、资讯/高倍率过滤开关）；参数卡 `#ssCardTuning`（9 个迟滞/探测参数 + 探测 URL）；决策日志模态 `#modalSsLogs`（刷新 + 滚动列表 `#ssLogsBody`）。
   - `app.css`：新增作用域 `.ss-*` 样式——KPI 网格（桌面 3 列、<=820px 单列）、状态 pill 四态（`is-running`/`is-silent`/`is-warning`/`is-disabled`）、候选 chips、自定义节点滚动列表、日志行级别徽标、未保存 pill；全部复用既有设计令牌（`--ctrl-h`/`--radius-*`/surface/border/accent/ok/warn/err），明暗主题双兼容，无任何控件 inline `height:`/`padding:` 覆盖。
   - `i18n.js`：新增 `sub_gw_smart` 与 46 个 `ss_*` 键（EN/ZH 各 47 键，100% 对称零缺失）；文件头新增 Node 兼容导出 shim（`typeof window === "undefined"` 时回退 `globalThis`），使工具链/测试可以 `new Function` 直接解析 i18n 做键对称校验（浏览器行为不变）。
   - `app.js`：`ALL_MODAL_IDS` 纳入 `"modalSsLogs"`；`switchSubTab`/`SUBTAB_MAP` 网关子页签映射插入 `"gw-smart"`；新增 Smart Select 模块——`ssStatusData`/`ssFormDirty` 状态与 5s `Pollers`（`pauseWhenHidden`，仅网关 gw-smart 子页激活时轮询，`visibilitychange` 由 Pollers 统一托管）、`loadSmartSelectStatus`（首载自动同步 `gwProfile`/`gwProfileRevision`）、`renderSmartSelect`（状态卡/徽标/3 KPI/引擎探测提示/候选池抽屉/最新日志/表单回填/自定义节点复选，全部 `escHtml` 安全转义）、`collectSmartSelectForm`（与后端 `_normalize_smart_select` Schema 对齐的规范化载荷）、`saveSmartSelect`（携带 `revision` 的 honk If-Match 语义，409 冲突自动重载 Profile 并提示重试，成功 clears dirty + 更新 revision + 刷新状态/未保存指示）、`triggerSmartSelectProbe`、`openSmartSelectLogsModal`/`renderSmartSelectLogsModal`（有界 150 条倒序渲染）；表单脏保护——`ssFormDirty` 期间轮询只刷新 KPI/日志/节点池，绝不覆盖用户未保存输入；语言切换与网关 Tab 切换自动重渲染。
   - `tests/test_v4_appliance.py`：新增 `TestSmartSelectUiAndI18n` 4 项测试——HTML 控件令牌（`data-sub="gw-smart"`/`id="sub-gw-smart"`/`btnSsSaveApply`/`btnSsProbeNow`/`modalSsLogs`/`ssStrategy`/`ssComfortMs`）、app.js 接线令牌（三 API 路径 + 模块函数 + `visibilitychange`）、`.ss-*` CSS 令牌、i18n EN/ZH 键 100% 对称 + 5 个必备键，并附带三前端资产纯 LF 断言。
-  - 文档：本文件追加 Stage 3 记录；`docs/COLLABORATION_DESIGN.md` 新增 3.3 节「Smart Select (智能优选) 运行时与控制面」。
+  - 文档：本文件追加 Stage 3 记录；`docs/COLLABORATION_DESIGN.md` 新增 3.3 节「Smart Select（智能优选）运行时与控制面」。
 - **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.css,app.js,i18n.js}`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`、`docs/COLLABORATION_DESIGN.md`。
 - **验证**：`TestSmartSelectCore` + `TestSmartSelectApiAndService` + `TestSmartSelectUiAndI18n` + `TestSimpleRoutingMode` + `TestGatewayProfileAndUi` 全部通过；`node --check` app.js/i18n.js 零语法错误；i18n EN/ZH 键对称校验 672 keys 通过；`config/includes.chroot` 零 `__pycache__`/`.pyc` 残留；全部改动文件纯 LF。
 
@@ -282,7 +303,7 @@
 ## 2026-12-13 (透明网关「简洁分流」模式与 UI 升级)
 
 ### 新增：PassWall2 风格「简洁分流」双引擎分流模式与独立 UI 标签页
-- **原因**：原透明网关分流配置在规则较多时需同时跨标准 JSON 规则与独立分流子面板操作，缺少“默认出站 + 有序后备容灾 + 自上而下拖拽优先级 + 按规则 FakeDNS 与内置常用集合”的一体化简洁操作入口。
+- **原因**：原透明网关分流配置在规则较多时需同时跨标准 JSON 规则与独立分流子面板操作，缺少「默认出站 + 有序后备容灾 + 自上而下拖拽优先级 + 按规则 FakeDNS 与内置常用集合」的一体化简洁操作入口。
 - **变更**：
   - `sb_profile.py`：新增 `SIMPLE_BUILTIN_SETS`（23 项内置集合，涵盖 `private`/`cn`/`geoip-cn`/AI/流媒体/Telegram/GitHub/Google/Apple/Microsoft/广告拦截等）、`list_simple_builtin_sets()`、`default_simple_routing()` 与 `_normalize_simple_routing()`，并将其纳入 `default_gateway_profile()` / `normalize_gateway_profile()`（默认 `enabled: false`，兼容旧配置）；
   - `sb_compile.py`：为 `sing-box`（1.14+/1.12+，含 `sr-default-auto` 容灾组、单规则 `sr-fb-*` 容灾组、前置代理节点克隆 `sr-detour-*`、按规则 `fakedns`→`dns-fakeip`/`dns-remote`/`dns-local`、GitHub 规则集镜像前缀及 URL 去重）与 `mirage-rs`（原生 `geosite`/`geoip`/内联域与 IP、容灾组、不支持项编译告警）实现简洁分流双引擎编译器；
@@ -326,7 +347,7 @@
 - **原因**：Phase 1.5 将 `filtered.map(...).join("")` 转换为 `forEach` 时，回调体仍保留 map 时代的 `return \`<tr>…</tr>\`;`——**forEach 丢弃返回值**，节点行从未被 push 进 `rowHtmls`，只有分组头行被渲染。测试机症状：分组头带计数可见、节点不可见、无处可点。
 - **变更**：行体改为 `rowHtmls.push(\`…\`)`；`test_node_table_phase15_wired` 新增回归断言（forEach 块内必须含 `rowHtmls.push(` 且不得含 `return \``）。
 - **关键文件**：`app.js`、`tests/test_v4_appliance.py`。
-- **验证**：118/118 单测 OK；--pre-build 门禁全绿；热部署至 172.16.0.148（md5 `8f5ff2f3…` 一致）。
+- **验证**：118/118 单测 OK；`--pre-build` 门禁全绿；热部署至 172.16.0.148（md5 `8f5ff2f3…` 一致）。
 - **教训**：map→forEach 转换必须同步把 `return` 改为 `push`；`node --check` 与结构断言无法捕获此类语义错误，后续集合转换类重构应补功能性断言。
 
 ---
@@ -344,7 +365,7 @@
 - **关键文件**：`gw_profile.py`、`sb_compile.py`、`sb_profile.py`、`app.js`、`index.html`、`i18n.js`（`gw_grp_final`）。
 
 ### 验证
-- 新增 `TestPhase2ConcurrencyAndFinal`（3 测试：revision 冲突/兼容/旧客户端、final 验证/编译兜底/首组兜底保留/idx>0 跳过、sbin+前端接线）；118/118 单测 OK；--pre-build 门禁全绿；热部署至 172.16.0.148（服务 active，三模块导入 OK）。
+- 新增 `TestPhase2ConcurrencyAndFinal`（3 测试：revision 冲突/兼容/旧客户端、final 验证/编译兜底/首组兜底保留/idx>0 跳过、sbin + 前端接线）；118/118 单测 OK；`--pre-build` 门禁全绿；热部署至 172.16.0.148（服务 active，三模块导入 OK）。
 
 ---
 
@@ -358,7 +379,7 @@
   - **结果计数**：`gwNodeResultCount`/`mrNodeResultCount` 徽章显示「N / 总数 个节点」（筛选态）或「N 个节点」，对应 doona「125 results」。
   - sing-box 与 mirage-rs 双工作区同步实现（wsEl 双 ID 模式）。
 - **关键文件**：`app.js`、`index.html`、`i18n.js`（`gw_node_proto_all`）、`app.css`。
-- **验证**：新增 `test_node_table_phase15_wired`；115/115 单测 OK；--pre-build 门禁全绿；四文件热部署至 172.16.0.148（md5 全部一致）。
+- **验证**：新增 `test_node_table_phase15_wired`；115/115 单测 OK；`--pre-build` 门禁全绿；四文件热部署至 172.16.0.148（md5 全部一致）。
 
 ---
 
@@ -382,7 +403,7 @@
 ### 功能：空组显式诊断（honk empty-subgroup 语义）
 - **原因**：零成员 urltest 组在编译期被静默跳过，用户无感知；honk 将 `empty-subgroup` 作为一等诊断。
 - **变更**：组卡片 `renderGwUrltestGroups()` 在 `cnt === 0` 时渲染「⚠ 空组：未匹配到任何节点，编译时该组将被跳过」警示条；编辑器预览 `updateGwGroupPreview()` 零命中时追加同语义提示。
-- **验证**：新增 `test_empty_group_warning_wired`；114/114 单测 OK；--pre-build 门禁全绿；热部署至 172.16.0.148（md5 一致）。
+- **验证**：新增 `test_empty_group_warning_wired`；114/114 单测 OK；`--pre-build` 门禁全绿；热部署至 172.16.0.148（md5 一致）。
 
 ---
 
@@ -401,7 +422,7 @@
 ### 3. 字体：内置 Inter（SIL OFL 1.1，开源免费可商用）
 - **原因**：避免后续字体授权麻烦，同时保证多平台浏览器观感。
 - **变更**：打包 Inter 拉丁子集 woff2（400/600 共 ~48 KB，`fonts/LICENSE-OFL.txt` 随附）；`--font` 栈改为 `"Inter", -apple-system, …, "PingFang SC", "Microsoft YaHei", "Noto Sans CJK SC", "WenQuanYi Micro Hei", sans-serif`；中文有意回退各平台系统字体（原生 CJK 渲染优于任何 webfont，且避免向只读 SquashFS 注入 ~10 MB CJK 字体）；`STATIC_MIME` 增加 `.woff2: font/woff2`；无第三方字体 CDN（离线/气隙环境安全）。
-- **验证**：113/113 单测 OK；--pre-build 门禁全绿；热部署至 172.16.0.148：woff2 以 `font/woff2` 200 返回、弹窗/入口/快速组建面板上线、urltest-groups 端点未鉴权 401、app.js md5 三方一致。
+- **验证**：113/113 单测 OK；`--pre-build` 门禁全绿；热部署至 172.16.0.148：woff2 以 `font/woff2` 200 返回、弹窗/入口/快速组建面板上线、urltest-groups 端点未鉴权 401、app.js md5 三方一致。
 
 ---
 
@@ -449,7 +470,7 @@
   - `lb clean --purge && lb build` 全新构建（TUNA 源，chroot 含 `rsync` 与 37 个 appliance-web 模块，修复 P1-1 的包清单缺失）；`build-disk-image.sh` 产出 `debian-kvm-v4.7.7-amd64.img.gz`（259 MB，GPT 三分区，UEFI+Legacy 双引导）；
   - 镜像内 `/slots/a/build-info.json` 实测为新鲜源（`built_at=2026-12-12T04:27:06Z`，三产物 SHA-256 与 `binary/live/` 逐一吻合，E-04 实机验证）；
   - 删除陈旧 `debian-kvm-v4.7.6-amd64.img.gz`（即 P1-1 所指陈旧固件）；
-  - **门禁自审修复**：`verify-release.sh` 7a “Stale build” 对 `lb config` 每次重写的 5 个确定性片段（`config/{binary,bootstrap,chroot,common,source}`）加入排除——live-build 将产物 mtime 规范化到构建起始秒，不排除则每次全新构建后必然误报。
+  - **门禁自审修复**：`verify-release.sh` 7a「Stale build」对 `lb config` 每次重写的 5 个确定性片段（`config/{binary,bootstrap,chroot,common,source}`）加入排除——live-build 将产物 mtime 规范化到构建起始秒，不排除则每次全新构建后必然误报。
 - **关键文件**：`config/includes.chroot/etc/appliance/version`、`README.md`、`AGENTS.md`、`docs/designs/v4-slim-manifest-gateway.md`、`tools/verify-release.sh`、`debian-kvm-v4.7.7-amd64.img.gz{,.sha256}`。
 - **验证**：`sha256sum -c` 通过；完整 `bash tools/verify-release.sh`（不带 `--pre-build`）**14 项门禁全部通过**（含新增 7b `.img.gz` 新鲜度与 7c 包清单↔dpkg 差集）；单测 109/109；squashfs 204 MiB ≤ 320 MiB、initrd 40 MiB ≤ 50 MiB。
 
@@ -483,7 +504,7 @@
   - **V-01/V-10.2**：`apply_split_action()` 统一编译+落盘单路径；`check_proxy_config()` 成功不再弹 warning，失败归因为独立的 `config check failed`；
   - **V-03**：两条路径均不再调用 `apply_gateway_profile()`/`save_gateway_profile()`，仅 `compile_gateway_profile` + `save_proxy_config`，`live` 时追加 `switch_proxy_engine` 热激活；
   - **V-02**：新增 `splitEditingOrigType`，编辑时可正常替换匹配类型且多类型规则的其余匹配器仍保留；
-  - **V-04**：已存在规则的“仅禁用”操作放行原 target（孤儿规则可关闭，重新启用仍严格校验）；
+  - **V-04**：已存在规则的「仅禁用」操作放行原 target（孤儿规则可关闭，重新启用仍严格校验）；
   - **V-05**：失联预设下拉回滚、删除编辑中规则自动退出编辑态、语言切换保留编辑失联目标标签；
   - **V-06**：`upsert_split_rule`/`set_preset` 原地替换保留顺序；front 判定对齐 `sb_compile`（`protocol` 字符串/列表、`kind`/`action` 合并）；
   - **V-07**：`SAFE_FILENAME_RE` 首字符收紧；`RSYNC_SSH_DIR` 模块常量可 mock；恢复下载补回大小纵深复核；
@@ -599,7 +620,7 @@
 - **原因**：本次全量重建遭遇双内核 DKMS 失败（apt 缓存累积 6.12.113/118/121，chroot 内残留 118 与 121 两个内核目录但 headers 仅装 121），需从钩子与文档两层防复发。
 - **变更**：
   - `0200-dkms-initramfs.hook.chroot` 加固：遍历 `/lib/modules/*` 时先检查 `/lib/modules/<kver>/build` 或 `/usr/src/linux-headers-<kver>`，无匹配 headers 的陈旧内核目录直接删除并跳过，不再对其执行 DKMS；
-  - `docs/COLLABORATION_DESIGN.md` 新增 5.4.1 「已知构建陷阱与恢复手册」，完整记录根因、预防措施（涉及内核变更必须 `lb clean --purge`、严禁不清缓存直接 `lb build`）、恢复步骤与构建后单内核校验；Playbook D 第 1 步同步改为 `lb clean --purge`。
+  - `docs/COLLABORATION_DESIGN.md` 新增 5.4.1「已知构建陷阱与恢复手册」，完整记录根因、预防措施（涉及内核变更必须 `lb clean --purge`、严禁不清缓存直接 `lb build`）、恢复步骤与构建后单内核校验；Playbook D 第 1 步同步改为 `lb clean --purge`。
 - **关键文件**：`config/hooks/live/0200-dkms-initramfs.hook.chroot`、`docs/COLLABORATION_DESIGN.md`。
 - **验证**：`bash -n` 钩子语法通过。
 

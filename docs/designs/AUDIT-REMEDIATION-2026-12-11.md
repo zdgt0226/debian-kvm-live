@@ -31,7 +31,7 @@
 | **F-10** | **P2 中危** | `app.js` (分流规则 UI) | 已启用预设无法切换目标节点（改下拉不触发、点按钮反而停用）；无节点时启用 AI/流媒体预设默认选中 `direct`；提交失败仍清空已填表单 |
 | **F-11** | **P2 中危** | `remote_backup_mgr.py` / `persist.manifest` | rsync SSH 恢复缺少 `--max-size` 防 tmpfs OOM、缺 `ConnectTimeout`；`/root/.ssh/known_hosts` 与客户端私钥未纳入 Tier 1 持久化，重启即失效 |
 | **F-12** | **P2 中危** | `app.js` (WG 配置导入) | `applyWgConfImport()` 计算了 `parsed.errors` 却从未拼进提示文本，且 `/api/wg/derive` 报错会被后续 `showAlert` 立即覆盖 |
-| **F-13** | **P2 中危** | `app.js` (WG 配置解析) | `parseWgQuickConf()` 遇到多行 `Address`/`DNS`/`AllowedIPs` 时后者覆盖前者而非逗号合并；私钥推导成功后仍显示“公钥推导中…” |
+| **F-13** | **P2 中危** | `app.js` (WG 配置解析) | `parseWgQuickConf()` 遇到多行 `Address`/`DNS`/`AllowedIPs` 时后者覆盖前者而非逗号合并；私钥推导成功后仍显示「公钥推导中…」 |
 | **F-14** | **P2 中危** | `0200-dkms-initramfs.hook.chroot` | 清理无 headers 的旧 `/lib/modules/<kver>` 时未同步删除 `/boot/{vmlinuz,initrd.img}-<kver>`，后续 `update-initramfs -u -k all` 会产生断链内核 |
 | **F-15** | **P2 中危** | `gw_splitrules.py` / `app.js` | `apply_split_action` 重复调用 `compile_gateway_profile` 且无谓重写 `profile.json`；切换中英文时分流规则动态 DOM 不刷新；自定义规则无法查看/编辑域名 |
 | **F-16** | **P3 加固** | `tools/verify-release.sh` | 缺可执行脚本 shebang 门禁；gate 5c 未纳入 `tools/*.py`；可加跨模块 `mod.attr` 静态存在性检查 |
@@ -111,7 +111,7 @@
   2. `apply_split_action(..., activate=True)` 无条件触发 `apply_gateway_profile(..., activate=True)`：若引擎当前未运行或尚未安装二进制，要么意外启动代理服务、要么因缺二进制报错。
 - **修复方案**：
   1. 将 `upsert_split_rule`、`delete_split_rule`、`set_preset`、`replace_all_rules` 的读-改-写包裹在 `with gw_common._config_lock():` 中。
-  2. `apply_split_action` 中先查 `st = metrics_logs_mgr.read_proxy_status()`：仅当 `activate and st.get("running") and st.get("active_engine") == eng` 时才重启/重载活动引擎；若引擎未运行，则仅编译落盘配置文件（二进制存在时执行 `check_proxy_config`），返回 `applied: False, saved: True, engine_running: False`（不报错，UI 温和提示“规则已保存，将在启动引擎后生效”）。
+  2. `apply_split_action` 中先查 `st = metrics_logs_mgr.read_proxy_status()`：仅当 `activate and st.get("running") and st.get("active_engine") == eng` 时才重启/重载活动引擎；若引擎未运行，则仅编译落盘配置文件（二进制存在时执行 `check_proxy_config`），返回 `applied: False, saved: True, engine_running: False`（不报错，UI 温和提示「规则已保存，将在启动引擎后生效」）。
 
 ---
 
@@ -156,7 +156,7 @@
   3. `get_split_overview()` 中 `except ValueError: continue` 将目标节点已不存在的规则直接过滤丢弃，导致规则残留在 `split-rules.json` 中却在前端不可见、无法修改也无法删除。
 - **修复方案**：
   1. 扩展 `_valid_outbound_targets(profile)` 返回：启用且非 `shadowtls` 的节点 + `groups.selector_tag` + 所有 `urltest_groups[].tag` + `direct`/`block`；`get_split_overview()` 同步返回 `groups: [...]`（前端下拉分组展示：代理组 / 节点 / 特殊动作）。
-  2. `get_split_overview()` 不再静默跳过失联目标的规则，而是保留展示并附带 `"target_missing": True` 标记，前端高亮橙色提示“目标节点已失效，请重新选择或删除”。
+  2. `get_split_overview()` 不再静默跳过失联目标的规则，而是保留展示并附带 `"target_missing": True` 标记，前端高亮橙色提示「目标节点已失效，请重新选择或删除」。
 
 ---
 
@@ -164,12 +164,12 @@
 
 - **位置**：`config/includes.chroot/usr/local/share/appliance-web/app.js:7416-7575`
 - **问题清单**：
-  1. **已启用预设无法切换目标**：`renderSplitPresetGrid()` 给 `sel` 传的 `onChange` 为 `null`，且按钮在已启用时写死为“停用”，用户改了下拉框后点按钮反而把规则关掉。
+  1. **已启用预设无法切换目标**：`renderSplitPresetGrid()` 给 `sel` 传的 `onChange` 为 `null`，且按钮在已启用时写死为「停用」，用户改了下拉框后点按钮反而把规则关掉。
   2. **无节点时预设误选 `direct`**：AI/海外流媒体预设的 `default_target` 为 `""`，但 `splitBuildTargetSelect("")` 没有空占位项，浏览器默认选中第一项 `direct`，导致用户一键启用后把 AI 流量导到直连。
   3. **提交失败清空表单**：`splitPost()` 内部吞掉异常不返回状态，`submitSplitRule()` 总是清空 `#splitNewName` 和 `#splitNewValues`，校验报错时用户输入全丢。
 - **修复方案**：
-  1. 预设卡片已启用时，给 `sel` 绑定 `onChange`（或显示“更新目标”+“停用”双按钮），选择新节点即可直接更新。
-  2. 当 `default_target === ""` 且无可用节点/组时，插入 `<option value="" disabled selected>` 占位提示“请先添加节点/代理组”。
+  1. 预设卡片已启用时，给 `sel` 绑定 `onChange`（或显示「更新目标」+「停用」双按钮），选择新节点即可直接更新。
+  2. 当 `default_target === ""` 且无可用节点/组时，插入 `<option value="" disabled selected>` 占位提示「请先添加节点/代理组」。
   3. `splitPost()` 返回布尔值 `true/false`，`submitSplitRule()` 仅在 `const ok = await splitPost(...)` 为 `true` 时清空表单。
 
 ---
