@@ -291,6 +291,55 @@ def _expand_simple_routing_for_singbox(
     rs_by_url = {}
     used_rs_tags = set()
 
+    # Device-level source-CIDR overrides (#4): force-mode rules lead the route
+    # table (behind a private-direct loopback guard), default-mode rules trail
+    # the regular simple-routing rules.
+    force_devs = []
+    default_devs = []
+    for d in sr.get("device_overrides") or []:
+        if not isinstance(d, dict) or d.get("enabled") is False:
+            continue
+        dev_cidrs = [str(c).strip() for c in (d.get("source_ip_cidr") or []) if str(c).strip()]
+        if not dev_cidrs:
+            continue
+        dev_name = str(d.get("name") or d.get("id") or "device").strip() or "device"
+        dev_mode = str(d.get("mode") or "force").strip().lower()
+        dev_entry = (dev_name, dev_cidrs, str(d.get("target") or "default").strip() or "default")
+        (default_devs if dev_mode == "default" else force_devs).append(dev_entry)
+
+    def _resolve_dev_target(raw_tgt: str, dev_name: str) -> tuple:
+        """Resolve a device-override target into (rule_ob, is_block)."""
+        if raw_tgt == "default":
+            if def_is_block:
+                return "block", True
+            return effective_default_ob, False
+        if raw_tgt in ("block", "__reject__", "__drop__"):
+            return "block", True
+        if raw_tgt in valid_outbound_tags:
+            return raw_tgt, False
+        warnings.append(
+            f"Device override '{dev_name}' target '{raw_tgt}' not found; routed to '{effective_default_ob}'."
+        )
+        if def_is_block:
+            return "block", True
+        return effective_default_ob, False
+
+    def _emit_dev_rules(devs: list) -> None:
+        for dev_name, dev_cidrs, raw_tgt in devs:
+            rule_ob, is_blk = _resolve_dev_target(raw_tgt, dev_name)
+            if is_blk and is_111:
+                sr_route_rules.append({"source_ip_cidr": dev_cidrs, "action": "reject"})
+            elif is_blk:
+                sr_route_rules.append({"source_ip_cidr": dev_cidrs, "outbound": "block"})
+            else:
+                sr_route_rules.append({"source_ip_cidr": dev_cidrs, "outbound": rule_ob})
+
+    if force_devs:
+        # LAN loopback guard: private destinations must never enter the proxy path
+        # while a device-level force override exists.
+        sr_route_rules.append({"ip_is_private": True, "outbound": "direct"})
+        _emit_dev_rules(force_devs)
+
     def _register_remote_rs(tag_hint: str, raw_url: str) -> str:
         eff_url = _apply_ruleset_mirror(raw_url, mirror)
         if eff_url in rs_by_url:
@@ -468,6 +517,10 @@ def _expand_simple_routing_for_singbox(
             else:
                 d_entry["server"] = "dns-remote"
                 sr_dns_rules.append(d_entry)
+
+    # default-mode device overrides trail the regular simple-routing rules
+    # (they still land before route.final, which is a block-level key).
+    _emit_dev_rules(default_devs)
 
     return effective_default_ob, def_is_block, sr_route_rules, sr_dns_rules, list(rs_by_url.values())
 
@@ -755,6 +808,31 @@ def compile_to_singbox(profile: dict, version_str: str = "", ss_share: dict = No
     # route A/AAAA queries via dns.rules -> dns-fakeip instead while keeping `final` on a real resolver.
     if is_112 and use_fakeip and final_ob != "direct":
         dns_rules.append({"query_type": ["A", "AAAA"], "server": "dns-fakeip", "rewrite_ttl": 1})
+
+    # Static DNS Hosts (#6): LAN-resolvable domains served locally with the
+    # highest rule priority (ahead of FakeIP / remote resolvers).
+    hosts_map = {}
+    for h in (dns_cfg.get("hosts") or []):
+        if not isinstance(h, dict) or h.get("enabled") is False:
+            continue
+        dom = str(h.get("domain") or "").strip().lower()
+        ips = [str(x).strip() for x in (h.get("ips") or []) if str(x).strip()]
+        if dom and ips:
+            hosts_map[dom] = ips
+    if hosts_map:
+        if is_112:
+            dns_servers.append({"type": "hosts", "tag": "dns-hosts", "predefined": hosts_map})
+            dns_rules.insert(0, {"domain": list(hosts_map.keys()), "server": "dns-hosts"})
+        elif is_111:
+            for dom, ips in hosts_map.items():
+                dns_rules.insert(0, {
+                    "domain": [dom],
+                    "action": "predefined",
+                    "rcode": "NOERROR",
+                    "answer": [f"{dom}. 60 IN {'AAAA' if ':' in ip else 'A'} {ip}" for ip in ips],
+                })
+        else:
+            warnings.append("Static DNS hosts (dns.hosts) require sing-box >= 1.11; entries were ignored.")
 
     dns_block = {
         "servers": dns_servers,
@@ -1053,10 +1131,25 @@ def compile_to_mirage(profile: dict, ss_share: dict = None) -> tuple:
         "auto_classify": {"enabled": bool(dns_cfg.get("auto_classify", True))},
         "cache": {"enabled": bool(dns_cfg.get("cache_enabled", True)), "max_entries": 10000},
     }
+    m_hosts_map = {}
+    for h in (dns_cfg.get("hosts") or []):
+        if not isinstance(h, dict) or h.get("enabled") is False:
+            continue
+        dom = str(h.get("domain") or "").strip().lower()
+        ips = [str(x).strip() for x in (h.get("ips") or []) if str(x).strip()]
+        if dom and ips:
+            m_hosts_map[dom] = ips
+    if m_hosts_map:
+        advanced_dns["hosts"] = m_hosts_map
 
     # 4. Routing
     m_rules = []
     sr = p.get("simple_routing") or {}
+    if [d for d in (sr.get("device_overrides") or []) if isinstance(d, dict) and d.get("enabled") is not False]:
+        warnings.append(
+            "Mirage-rs does not compile source_ip_cidr device-level overrides "
+            "(simple_routing.device_overrides); enabled entries were skipped."
+        )
     if sr.get("enabled"):
         raw_def = str(sr.get("default_outbound") or fallback_ob).strip() or fallback_ob
         if raw_def in ("block", "__reject__", "__drop__"):

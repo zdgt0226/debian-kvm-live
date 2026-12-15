@@ -58,5 +58,11 @@ if [ -f /root/.ssh/authorized_keys ]; then
     chmod 0600 /root/.ssh/authorized_keys
 fi
 
+# Reconcile persisted volatile journald & per-service LogNamespace policies before journald starts
+if [ -f /etc/appliance/log-policy.json ]; then
+    PYTHONPATH=/usr/local/lib/appliance-web python3 -c "import logs_policy_mgr; logs_policy_mgr.apply_log_policy_files_only()" >/dev/null 2>&1 || true
+    systemctl daemon-reload >/dev/null 2>&1 || true
+fi
+
 # Record baseline Tier 1 digest snapshot for unsaved-changes detection
 PYTHONPATH=/usr/local/lib/appliance-web python3 -c "import persistence_mgr; persistence_mgr.write_last_saved_snapshot()" >/dev/null 2>&1 || true

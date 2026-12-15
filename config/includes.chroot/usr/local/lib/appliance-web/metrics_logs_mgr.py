@@ -12,6 +12,7 @@ import subprocess
 import time
 from pathlib import Path
 
+import logs_policy_mgr
 import persistence_mgr
 
 LOG_UNITS = {
@@ -19,6 +20,7 @@ LOG_UNITS = {
     "kernel": ["-k"],
     "appliance-web": ["-u", "appliance-web.service"],
     "appliance-vfio": ["-u", "appliance-vfio.service"],
+    "appliance-smart-select": ["-u", "appliance-smart-select.service"],
     "appliance-cache-sync": ["-u", "appliance-cache-sync.service"],
     "appliance-bird-routes": ["-u", "appliance-bird-routes.service"],
     "appliance-sub-sync": ["-u", "appliance-sub-sync.service"],
@@ -42,6 +44,15 @@ LOG_PRIORITIES = {
     "err": "0..3",
     "warning": "0..4",
     "info": "0..6",
+}
+
+LOG_SINCE_OPTIONS = {
+    "all": None,
+    "15m": "15 minutes ago",
+    "1h": "1 hour ago",
+    "6h": "6 hours ago",
+    "24h": "24 hours ago",
+    "today": "today",
 }
 
 
@@ -240,17 +251,33 @@ def get_pipeline_status() -> dict:
     }
 
 
-def query_logs(unit="all", priority="all", lines=200, query=""):
+def query_logs(unit="all", priority="all", lines=200, query="", since="all", namespace="all"):
     if unit not in LOG_UNITS:
         raise ValueError(f"Unsupported log unit filter: {unit}")
     if priority not in LOG_PRIORITIES:
         raise ValueError(f"Unsupported priority filter: {priority}")
+    since = (since or "all").strip()
+    if since not in LOG_SINCE_OPTIONS:
+        raise ValueError(f"Unsupported since filter: {since}")
+    namespace = (namespace or "all").strip()
+    managed_namespaces = {v["namespace"] for v in logs_policy_mgr.MANAGED_LOG_SERVICES.values()}
+    if namespace == "all":
+        ns_args = ["--namespace=*"]
+    elif namespace == "default":
+        ns_args = []
+    elif namespace in managed_namespaces:
+        ns_args = ["--namespace", namespace]
+    else:
+        raise ValueError(f"Unsupported log namespace filter: {namespace}")
     lines = max(10, min(int(lines or 200), 2000))
 
     cmd = ["journalctl", "--no-pager", "-n", str(lines), "-o", "short-iso"]
     cmd.extend(LOG_UNITS[unit])
     if LOG_PRIORITIES[priority]:
         cmd.extend(["-p", LOG_PRIORITIES[priority]])
+    cmd.extend(ns_args)
+    if LOG_SINCE_OPTIONS[since]:
+        cmd.extend(["--since", LOG_SINCE_OPTIONS[since]])
 
     r = _run(cmd, timeout=15)
     text = r.stdout if r.returncode == 0 else (r.stderr or "Failed to query journalctl")
@@ -259,4 +286,6 @@ def query_logs(unit="all", priority="all", lines=200, query=""):
     if q:
         filtered = [ln for ln in text.splitlines() if q in ln.lower()]
         text = "\n".join(filtered)
-    return {"unit": unit, "priority": priority, "lines": lines, "content": text or "(no matching log entries)"}
+    return {"unit": unit, "priority": priority, "since": since, "namespace": namespace,
+            "lines": lines, "line_count": len(text.splitlines()) if text else 0,
+            "content": text or "(no matching log entries)"}

@@ -44,6 +44,7 @@ import web_auth
 import web_common
 import web_system
 import gw_binaries
+import gw_diag
 import gw_profile
 import gw_subs
 import gw_telemetry
@@ -70,6 +71,7 @@ import fw_rules
 import fw_nft
 import fw_routing
 import metrics_logs_mgr
+import logs_policy_mgr
 import backup_crypto
 import remote_backup_mgr
 import gw_smartselect
@@ -2602,9 +2604,10 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         self.assertTrue(hook_path.is_file())
         self.assertIn("debian-security", hook_path.read_text(encoding="utf-8"))
 
-        # 2. Manifest parity includes remote-backup.json
+        # 2. Manifest parity includes remote-backup.json and devices.json
         manifest = json.loads((REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest").read_text(encoding="utf-8"))
         self.assertIn("etc/appliance/remote-backup.json", manifest["tier1_paths"])
+        self.assertIn("etc/appliance/devices.json", manifest["tier1_paths"])
         self.assertEqual(manifest, persistence_mgr.DEFAULT_MANIFEST)
 
         # 3. AWS SigV4 signing for Cloudflare R2 (region=auto)
@@ -7033,7 +7036,6 @@ class TestSmartSelectApiAndService(unittest.TestCase):
 
     def test_trigger_probe_now_preview_no_candidates(self):
         """Empty filtered pool -> clean no_candidates preview result + PROBE_FILE."""
-        import contextlib
         nodes = [
             {"tag": "官网发布", "enabled": True, "type": "shadowsocks",
              "server": "10.10.0.9", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
@@ -7068,7 +7070,6 @@ class TestSmartSelectApiAndService(unittest.TestCase):
 
     def test_trigger_probe_now_preview_single_flight_guard(self):
         """A second concurrent preview request is rejected without a second run."""
-        import contextlib
         nodes = [
             {"tag": "HK-01", "enabled": True, "type": "shadowsocks",
              "server": "10.10.0.1", "server_port": 8388, "method": "aes-256-gcm", "password": "s"},
@@ -7303,6 +7304,2524 @@ class TestSmartSelectUiAndI18n(unittest.TestCase):
                   "ss_probe_started_preview", "ss_probe_started_live"):
             self.assertIn(k, k_first, f"en locale missing {k}")
             self.assertIn(k, k_second, f"zh locale missing {k}")
+
+
+class TestGatewayObservabilityAndSmartEnhancements(unittest.TestCase):
+    """Batch 1 (Layer 0+1): LAN device aliases & live-connection observability,
+    device-level routing overrides, static DNS hosts, and the Smart Select
+    failure-backoff / stall-trigger / close-on-switch enhancements."""
+
+    # ------------------------------------------------------------------ manifest
+    def test_devices_json_in_persist_manifest(self):
+        manifest = json.loads(
+            (REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest").read_text(encoding="utf-8"))
+        self.assertIn("etc/appliance/devices.json", manifest["tier1_paths"])
+        self.assertEqual(manifest["tier1_paths"].count("etc/appliance/devices.json"), 1)
+
+    # ------------------------------------------------------------------ schema
+    def test_device_overrides_normalization(self):
+        prof = sb_profile.default_gateway_profile("sing-box")
+        self.assertEqual(prof["simple_routing"]["device_overrides"], [])
+        self.assertEqual(prof["dns"]["hosts"], [])
+        prof["simple_routing"]["device_overrides"] = [
+            # valid: bare single IPs normalize to /32; bogus CIDR dropped; name/note clamped
+            {"id": "TV Room!!", "name": "n" * 100, "source_ip_cidr": ["192.168.1.50", "192.168.1.51", "not-an-ip"],
+             "target": "block", "mode": "force", "enabled": True, "note": "x" * 300},
+            # default mode; dedup + IPv6 single IP -> /128
+            {"source_ip_cidr": ["192.168.1.99/32", "192.168.1.99", "fe80::1"], "target": "n-hk", "mode": "default"},
+            # dropped: no valid CIDR at all
+            {"id": "ghost", "source_ip_cidr": ["garbage"], "target": "direct"},
+            # dropped: source_ip_cidr missing entirely
+            {"id": "empty", "target": "direct"},
+            # invalid mode coerced to force
+            {"id": "m", "source_ip_cidr": ["10.0.0.1/32"], "target": "direct", "mode": "bogus"},
+        ]
+        norm = sb_profile.normalize_gateway_profile(prof)
+        do = norm["simple_routing"]["device_overrides"]
+        self.assertEqual(len(do), 3)  # ghost/empty dropped, tv/d2/m kept
+        first = do[0]
+        self.assertEqual(first["id"], "tv-room")
+        self.assertEqual(len(first["name"]), 64)
+        self.assertEqual(first["source_ip_cidr"], ["192.168.1.50/32", "192.168.1.51/32"])
+        self.assertEqual(first["target"], "block")
+        self.assertEqual(first["mode"], "force")
+        self.assertTrue(first["enabled"])
+        self.assertEqual(len(first["note"]), 128)
+        second = do[1]
+        self.assertEqual(second["source_ip_cidr"], ["192.168.1.99/32", "fe80::1/128"])
+        self.assertEqual(second["mode"], "default")
+        self.assertNotIn("ghost", {d["id"] for d in do})
+        self.assertNotIn("empty", {d["id"] for d in do})
+        self.assertEqual(do[2]["id"], "m")
+        self.assertEqual(do[2]["mode"], "force")
+        # 128-item cap (all-valid input so the cap is observable exactly)
+        prof2 = sb_profile.default_gateway_profile("sing-box")
+        prof2["simple_routing"]["device_overrides"] = [
+            {"id": f"pad-{i}", "source_ip_cidr": [f"10.{i}.0.1/32"], "target": "direct"} for i in range(130)
+        ]
+        do2 = sb_profile.normalize_gateway_profile(prof2)["simple_routing"]["device_overrides"]
+        self.assertEqual(len(do2), 128)
+        self.assertEqual(do2[-1]["id"], "pad-127")
+        # defaults & garbage input keep the key empty
+        self.assertEqual(sb_profile.default_simple_routing()["device_overrides"], [])
+        self.assertEqual(sb_profile._normalize_simple_routing("garbage")["device_overrides"], [])
+
+    def test_dns_hosts_normalization(self):
+        prof = sb_profile.default_gateway_profile("sing-box")
+        prof["dns"]["hosts"] = [
+            {"domain": "NAS.LAN", "ips": ["192.168.1.10", "192.168.1.10", "fe80::1", "bogus", "::1/128"], "enabled": True},
+            {"domain": "nas.lan", "ips": ["10.0.0.1"]},  # duplicate domain dropped
+            {"domain": "Bad Domain!", "ips": ["1.2.3.4"]},  # invalid domain dropped
+            {"domain": "noips.host", "ips": []},  # no valid IP dropped
+            {"domain": "router.lan", "ips": ["2001:db8::1"], "enabled": False},
+        ]
+        norm = sb_profile.normalize_gateway_profile(prof)
+        hosts = norm["dns"]["hosts"]
+        self.assertEqual(len(hosts), 2)
+        self.assertEqual(hosts[0], {"domain": "nas.lan", "ips": ["192.168.1.10", "fe80::1"], "enabled": True})
+        self.assertEqual(hosts[1], {"domain": "router.lan", "ips": ["2001:db8::1"], "enabled": False})
+        # 256-item cap
+        prof2 = sb_profile.default_gateway_profile("sing-box")
+        prof2["dns"]["hosts"] = [{"domain": f"h{i}.lan", "ips": ["10.9.0.1"]} for i in range(300)]
+        hosts2 = sb_profile.normalize_gateway_profile(prof2)["dns"]["hosts"]
+        self.assertEqual(len(hosts2), 256)
+        self.assertEqual(hosts2[-1]["domain"], "h255.lan")
+        # defaults & garbage input
+        self.assertEqual(sb_profile.default_gateway_profile()["dns"]["hosts"], [])
+        self.assertEqual(sb_profile.normalize_gateway_profile({"dns": {"hosts": "nope"}})["dns"]["hosts"], [])
+
+    # ------------------------------------------------------------------ compile: device overrides
+    def test_compile_singbox_device_overrides(self):
+        nodes = [{"tag": "n-hk", "type": "shadowsocks", "server": "10.0.0.1", "server_port": 8388,
+                  "method": "aes-256-gcm", "password": "s", "enabled": True}]
+        prof = sb_profile.default_gateway_profile("sing-box")
+        prof["nodes"] = nodes
+        prof["simple_routing"]["enabled"] = True
+        prof["simple_routing"]["default_outbound"] = "proxy"
+        prof["simple_routing"]["rules"] = []
+        prof["simple_routing"]["device_overrides"] = [
+            {"id": "tv", "name": "TV", "source_ip_cidr": ["192.168.1.50", "192.168.1.51"],
+             "target": "block", "mode": "force"},
+            {"id": "console", "name": "Console", "source_ip_cidr": ["192.168.1.99/32"],
+             "target": "n-hk", "mode": "default"},
+            {"id": "off", "name": "Off", "source_ip_cidr": ["192.168.1.77/32"],
+             "target": "block", "mode": "force", "enabled": False},
+        ]
+        cfg, warns = sb_compile.compile_to_singbox(prof, version_str="1.14.0")
+        self.assertEqual(warns, [])
+        rules = cfg["route"]["rules"]
+        # force block rule: the private-direct loopback guard leads the force rules
+        idx_guard = next(i for i, r in enumerate(rules) if r.get("ip_is_private") and r.get("outbound") == "direct")
+        idx_tv = next(i for i, r in enumerate(rules) if r.get("source_ip_cidr") == ["192.168.1.50/32", "192.168.1.51/32"])
+        self.assertEqual(rules[idx_tv], {"source_ip_cidr": ["192.168.1.50/32", "192.168.1.51/32"], "action": "reject"})
+        self.assertEqual(idx_guard + 1, idx_tv)
+        # disabled overrides never compile
+        self.assertNotIn(["192.168.1.77/32"], [r.get("source_ip_cidr") for r in rules])
+        # default-mode rule trails the regular simple-routing rules, still before final
+        prof["simple_routing"]["rules"] = [
+            {"id": "r1", "name": "R1", "target": "direct", "builtin_sets": ["private"]},
+        ]
+        cfg, warns = sb_compile.compile_to_singbox(prof, version_str="1.14.0")
+        rules = cfg["route"]["rules"]
+        idx_r1 = max(i for i, r in enumerate(rules) if r.get("ip_is_private") and r.get("outbound") == "direct")
+        idx_console = next(i for i, r in enumerate(rules) if r.get("source_ip_cidr") == ["192.168.1.99/32"])
+        self.assertGreater(idx_console, idx_r1)
+        self.assertEqual(rules[idx_console], {"source_ip_cidr": ["192.168.1.99/32"], "outbound": "n-hk"})
+        self.assertEqual(cfg["route"]["final"], "proxy")
+        # unknown target -> effective default + warning
+        prof["simple_routing"]["rules"] = []
+        prof["simple_routing"]["device_overrides"] = [
+            {"id": "x", "source_ip_cidr": ["10.1.1.0/24"], "target": "ghost-group"},
+        ]
+        cfg, warns = sb_compile.compile_to_singbox(prof, version_str="1.14.0")
+        self.assertTrue(any("Device override 'x' target 'ghost-group' not found" in w for w in warns))
+        rule = next(r for r in cfg["route"]["rules"] if r.get("source_ip_cidr") == ["10.1.1.0/24"])
+        self.assertEqual(rule["outbound"], "proxy")
+        # pre-1.11: block device rules use outbound "block" instead of action reject
+        prof["simple_routing"]["device_overrides"] = [
+            {"id": "b", "source_ip_cidr": ["10.2.0.0/16"], "target": "block"},
+        ]
+        cfg, _ = sb_compile.compile_to_singbox(prof, version_str="1.10.0")
+        self.assertIn({"source_ip_cidr": ["10.2.0.0/16"], "outbound": "block"}, cfg["route"]["rules"])
+
+    def test_compile_mirage_device_overrides_and_hosts(self):
+        prof = sb_profile.default_mirage_profile()
+        prof["nodes"] = [{"tag": "m-hk", "type": "mirage", "server": "hk.m.example", "server_port": 8443,
+                          "password": "x", "enabled": True}]
+        prof["simple_routing"]["enabled"] = True
+        prof["simple_routing"]["device_overrides"] = [
+            {"id": "d1", "source_ip_cidr": ["192.168.1.50/32"], "target": "direct"},
+        ]
+        prof["dns"]["hosts"] = [{"domain": "nas.lan", "ips": ["192.168.1.10"], "enabled": True}]
+        cfg, warns = sb_compile.compile_to_mirage(prof)
+        # explicit warning: mirage-rs cannot compile source_ip_cidr device overrides
+        self.assertTrue(any("device-level overrides" in w for w in warns))
+        # static hosts land in the mirage DNS block without breaking existing fields
+        self.assertEqual(cfg["advanced_dns"]["hosts"], {"nas.lan": ["192.168.1.10"]})
+        self.assertIn("resolvers", cfg["advanced_dns"])
+        self.assertIn("fakeip", cfg["advanced_dns"])
+        self.assertIn("auto_classify", cfg["advanced_dns"])
+        self.assertIn("routing", cfg)
+        self.assertEqual(cfg["schema_version"], 1)
+        # disabled override -> no warning; disabled hosts -> no hosts key
+        prof["simple_routing"]["device_overrides"][0]["enabled"] = False
+        prof["dns"]["hosts"][0]["enabled"] = False
+        cfg, warns = sb_compile.compile_to_mirage(prof)
+        self.assertFalse(any("device-level overrides" in w for w in warns))
+        self.assertNotIn("hosts", cfg["advanced_dns"])
+
+    # ------------------------------------------------------------------ compile: dns hosts
+    def test_compile_singbox_dns_hosts(self):
+        prof = sb_profile.default_gateway_profile("sing-box")
+        prof["dns"]["hosts"] = [
+            {"domain": "nas.lan", "ips": ["192.168.1.10", "fe80::1"], "enabled": True},
+            {"domain": "printer.lan", "ips": ["192.168.1.20"], "enabled": False},
+        ]
+        # sing-box >= 1.12: dedicated hosts server + highest-priority dns rule
+        cfg, warns = sb_compile.compile_to_singbox(prof, version_str="1.12.0")
+        self.assertEqual(warns, [])
+        srv = [s for s in cfg["dns"]["servers"] if s.get("tag") == "dns-hosts"]
+        self.assertEqual(srv, [{"type": "hosts", "tag": "dns-hosts",
+                                "predefined": {"nas.lan": ["192.168.1.10", "fe80::1"]}}])
+        self.assertEqual(cfg["dns"]["rules"][0], {"domain": ["nas.lan"], "server": "dns-hosts"})
+        # sing-box 1.11.x: per-domain predefined answers, no hosts server
+        cfg, warns = sb_compile.compile_to_singbox(prof, version_str="1.11.5")
+        self.assertEqual(warns, [])
+        self.assertFalse(any(s.get("tag") == "dns-hosts" for s in cfg["dns"]["servers"]))
+        r0 = cfg["dns"]["rules"][0]
+        self.assertEqual(r0, {"domain": ["nas.lan"], "action": "predefined", "rcode": "NOERROR",
+                              "answer": ["nas.lan. 60 IN A 192.168.1.10", "nas.lan. 60 IN AAAA fe80::1"]})
+        # pre-1.11: explicit warning, no hosts output
+        cfg, warns = sb_compile.compile_to_singbox(prof, version_str="1.10.0")
+        self.assertTrue(any("1.11" in w for w in warns))
+        self.assertNotIn("dns-hosts", [s.get("tag") for s in cfg["dns"]["servers"]])
+        self.assertFalse(any(r.get("action") == "predefined" for r in cfg["dns"]["rules"]))
+        # disabled entries compile to nothing
+        prof["dns"]["hosts"] = [{"domain": "x.lan", "ips": ["1.2.3.4"], "enabled": False}]
+        cfg, warns = sb_compile.compile_to_singbox(prof, version_str="1.12.0")
+        self.assertNotIn("dns-hosts", [s.get("tag") for s in cfg["dns"]["servers"]])
+        self.assertFalse(any(r.get("server") == "dns-hosts" for r in cfg["dns"]["rules"]))
+
+    # ------------------------------------------------------------------ telemetry: aliases
+    def test_save_and_load_device_aliases(self):
+        import contextlib
+        with tempfile.TemporaryDirectory() as td:
+            dev_file = Path(td) / "nested" / "devices.json"
+            with mock.patch.object(gw_telemetry, "DEVICES_FILE", dev_file), \
+                 mock.patch.object(gw_common, "_config_lock", side_effect=lambda: contextlib.nullcontext()):
+                # missing file -> safe empty doc
+                self.assertEqual(gw_telemetry.load_device_aliases(), {"schema_version": 1, "aliases": {}})
+                # save creates parent dirs + normalizes MAC key case
+                out = gw_telemetry.save_device_alias("AA:BB:CC:DD:EE:FF", "Living TV", "smart tv")
+                self.assertTrue(dev_file.is_file())
+                self.assertEqual(out["aliases"]["aa:bb:cc:dd:ee:ff"], {"alias": "Living TV", "note": "smart tv"})
+                self.assertEqual(json.loads(dev_file.read_text(encoding="utf-8"))["aliases"]["aa:bb:cc:dd:ee:ff"]["alias"], "Living TV")
+                # IPv4/IPv6 keys + alias/note clamping
+                gw_telemetry.save_device_alias("192.168.1.50", "a" * 100, "n" * 200)
+                gw_telemetry.save_device_alias("2001:DB8::1", "v6box")
+                recs = gw_telemetry.load_device_aliases()["aliases"]
+                self.assertEqual(len(recs["192.168.1.50"]["alias"]), 64)
+                self.assertEqual(len(recs["192.168.1.50"]["note"]), 128)
+                self.assertIn("2001:db8::1", recs)
+                # blank alias AND note deletes the key
+                out = gw_telemetry.save_device_alias("aa:bb:cc:dd:ee:ff", "   ", "")
+                self.assertNotIn("aa:bb:cc:dd:ee:ff", out["aliases"])
+                self.assertIn("192.168.1.50", out["aliases"])
+                # invalid keys raise ValueError
+                for bad in ("", "not-a-key", "192.168.1", "gg:hh::", "fe80::1/64", "192.168.1.256"):
+                    with self.assertRaises(ValueError):
+                        gw_telemetry.save_device_alias(bad)
+                # corrupt file -> safe defaults on load
+                dev_file.write_text("{broken", encoding="utf-8")
+                self.assertEqual(gw_telemetry.load_device_aliases(), {"schema_version": 1, "aliases": {}})
+
+    def test_read_kernel_neighbors_parsing(self):
+        # `ip -j neigh show` with iproute2 key variants; entries without MAC dropped
+        out = mock.MagicMock(returncode=0, stdout=json.dumps([
+            {"dev": "br-lan", "lladdr": "AA:BB:CC:DD:EE:FF", "state": "REACHABLE", "dst": "192.168.1.50"},
+            {"ifname": "eth0", "lladdr": "aa:bb:cc:dd:ee:02", "state": "STALE", "ip": "10.0.0.5"},
+            {"dev": "br-lan", "lladdr": "", "state": "INCOMPLETE", "dst": "192.168.1.99"},
+        ]))
+        with mock.patch.object(gw_common, "_run", return_value=out) as m_run:
+            res = gw_telemetry._read_kernel_neighbors()
+        m_run.assert_called_once_with(["ip", "-j", "neigh", "show"], timeout=3)
+        self.assertEqual(res[0], {"ip": "192.168.1.50", "mac": "aa:bb:cc:dd:ee:ff", "iface": "br-lan", "state": "REACHABLE"})
+        self.assertEqual(res[1], {"ip": "10.0.0.5", "mac": "aa:bb:cc:dd:ee:02", "iface": "eth0", "state": "STALE"})
+        self.assertEqual(len(res), 2)
+        # command failure / unparseable output / missing binary -> []
+        with mock.patch.object(gw_common, "_run", return_value=mock.MagicMock(returncode=2, stdout="")):
+            self.assertEqual(gw_telemetry._read_kernel_neighbors(), [])
+        with mock.patch.object(gw_common, "_run", return_value=mock.MagicMock(returncode=0, stdout="<html>")):
+            self.assertEqual(gw_telemetry._read_kernel_neighbors(), [])
+        with mock.patch.object(gw_common, "_run", side_effect=FileNotFoundError("no ip")):
+            self.assertEqual(gw_telemetry._read_kernel_neighbors(), [])
+
+    # ------------------------------------------------------------------ telemetry: live connections
+    def test_get_live_connections_filters_and_aliases(self):
+        conns = {"connections": [
+            {"id": "c1", "metadata": {"network": "TCP", "source_ip": "192.168.1.50", "source_port": 51000,
+                                      "host": "YouTube.com", "destination_ip": "142.250.0.1", "destination_port": 443,
+                                      "rule": "Match", "rulePayload": "youtube.com"},
+             "chains": ["HK-01", "auto"], "upload": 5000, "download": 100, "start": "2026-12-14 10:00:00"},
+            {"id": "c2", "metadata": {"network": "udp", "source_ip": "192.168.1.51", "source_port": 51001,
+                                      "host": "dns.google", "destination_ip": "8.8.8.8", "destination_port": 53,
+                                      "rule": "Match", "rulePayload": ""},
+             "chains": ["JP-02", "auto"], "upload": 10, "download": 20, "start": "2026-12-14 10:01:00"},
+            {"id": "c3", "metadata": {"network": "tcp", "source_ip": "192.168.1.52",
+                                      "host": "example.org", "destination_ip": "93.184.216.34", "destination_port": 443,
+                                      "rule": "Match", "rulePayload": ""},
+             "chains": [], "upload": 0, "download": 0, "start": ""},
+        ]}
+        neigh = mock.MagicMock(returncode=0, stdout=json.dumps([
+            {"dev": "br-lan", "lladdr": "AA:BB:CC:DD:EE:FF", "state": "REACHABLE", "dst": "192.168.1.50"},
+            {"dev": "br-lan", "lladdr": "aa:bb:cc:dd:ee:01", "state": "STALE", "ip": "192.168.1.51"},
+        ]))
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                               return_value={"running": True, "active_engine": "sing-box"}), \
+             mock.patch.object(gw_profile, "load_gateway_profile",
+                               return_value={"misc": {"api_listen": "0.0.0.0:9090"}, "groups": {}, "nodes": []}), \
+             mock.patch.object(gw_telemetry, "_http_json", return_value=conns), \
+             mock.patch.object(gw_common, "_run", return_value=neigh), \
+             mock.patch.object(gw_telemetry, "load_device_aliases", return_value={
+                 "schema_version": 1,
+                 "aliases": {"192.168.1.50": {"alias": "TV", "note": ""},
+                             "aa:bb:cc:dd:ee:01": {"alias": "Laptop", "note": ""}}}):
+            res = gw_telemetry.get_live_connections()
+            self.assertTrue(res["running"])
+            self.assertEqual(res["engine"], "sing-box")
+            self.assertEqual(res["total_count"], 3)
+            self.assertEqual(res["filtered_count"], 3)
+            self.assertEqual(res["upload_total"], 5010)
+            self.assertEqual(res["download_total"], 120)
+            self.assertEqual(set(res["outbounds"]), {"HK-01", "auto", "JP-02"})
+            self.assertEqual(res["sources"], ["192.168.1.50", "192.168.1.51", "192.168.1.52"])
+            by_id = {c["id"]: c for c in res["connections"]}
+            # traffic-descending order
+            self.assertEqual([c["id"] for c in res["connections"]], ["c1", "c2", "c3"])
+            c1 = by_id["c1"]
+            self.assertEqual(c1["outbound"], "auto")  # chains last item
+            self.assertEqual(c1["node"], "HK-01")     # chains first item (leaf)
+            self.assertEqual(c1["device_alias"], "TV")  # direct source_ip alias
+            self.assertEqual(c1["source_port"], 51000)
+            self.assertEqual(c1["network"], "tcp")
+            self.assertEqual(c1["rule_payload"], "youtube.com")
+            self.assertEqual(c1["dst_port"], 443)
+            # MAC-based alias fallback (no alias keyed by the IP itself)
+            self.assertEqual(by_id["c2"]["device_alias"], "Laptop")
+            self.assertEqual(by_id["c3"]["device_alias"], "")
+            self.assertEqual(by_id["c3"]["outbound"], "")
+            self.assertEqual(by_id["c3"]["node"], "")
+            # q filter: case-insensitive across host/dst_ip/source_ip/alias/rule/chains
+            self.assertEqual(gw_telemetry.get_live_connections(q="LAPTOP")["filtered_count"], 1)
+            self.assertEqual(gw_telemetry.get_live_connections(q="142.250.0.1")["filtered_count"], 1)
+            self.assertEqual(gw_telemetry.get_live_connections(q="HK-01")["filtered_count"], 1)
+            self.assertEqual(gw_telemetry.get_live_connections(q="zzz-no-match")["filtered_count"], 0)
+            # outbound filter: membership in chains
+            self.assertEqual(gw_telemetry.get_live_connections(outbound="JP-02")["filtered_count"], 1)
+            self.assertEqual(gw_telemetry.get_live_connections(outbound="auto")["filtered_count"], 2)
+            # source_ip exact filter
+            r = gw_telemetry.get_live_connections(source_ip="192.168.1.50")
+            self.assertEqual(r["filtered_count"], 1)
+            self.assertEqual(r["connections"][0]["id"], "c1")
+            # limit clamped to 1..500
+            self.assertEqual(len(gw_telemetry.get_live_connections(limit=1)["connections"]), 1)
+            self.assertEqual(len(gw_telemetry.get_live_connections(limit=9999)["connections"]), 3)
+            self.assertEqual(len(gw_telemetry.get_live_connections(limit=0)["connections"]), 1)
+        # stopped engine -> empty, never touches the API
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                               return_value={"running": False, "active_engine": "none"}), \
+             mock.patch.object(gw_profile, "load_gateway_profile", return_value={"misc": {}, "groups": {}, "nodes": []}), \
+             mock.patch.object(gw_telemetry, "_http_json", side_effect=AssertionError("must not be called")), \
+             mock.patch.object(gw_common, "_run", return_value=mock.MagicMock(returncode=0, stdout="[]")):
+            res = gw_telemetry.get_live_connections()
+            self.assertFalse(res["running"])
+            self.assertEqual(res["total_count"], 0)
+            self.assertEqual(res["connections"], [])
+        # mirage-rs: /api/connections unsupported -> safe empty fallback
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                               return_value={"running": True, "active_engine": "mirage-rs"}), \
+             mock.patch.object(gw_profile, "load_gateway_profile", return_value={"misc": {}, "groups": {}, "nodes": []}), \
+             mock.patch.object(gw_telemetry, "_http_json", side_effect=OSError("404")), \
+             mock.patch.object(gw_common, "_run", return_value=mock.MagicMock(returncode=0, stdout="[]")):
+            res = gw_telemetry.get_live_connections()
+            self.assertEqual(res["total_count"], 0)
+            self.assertEqual(res["engine"], "mirage-rs")
+
+    # ------------------------------------------------------------------ telemetry: close
+    def test_close_connections_modes(self):
+        conns = {"connections": [
+            {"id": "c1", "metadata": {"source_ip": "192.168.1.50"}, "chains": ["HK-01", "auto"]},
+            {"id": "c2", "metadata": {"source_ip": "192.168.1.51"}, "chains": ["JP-02", "auto"]},
+            {"id": "c3", "metadata": {"source_ip": "192.168.1.50"}, "chains": ["SG-03"]},
+        ]}
+        calls = []
+
+        def fake_http(url, method="GET", body=None, timeout=4.0):
+            calls.append((url, method))
+            if method == "GET":
+                return conns
+            return {}
+
+        def failing_delete(url, method="GET", body=None, timeout=4.0):
+            calls.append((url, method))
+            if method == "GET":
+                return conns
+            raise OSError("boom")
+
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                               return_value={"running": True, "active_engine": "sing-box"}), \
+             mock.patch.object(gw_profile, "load_gateway_profile",
+                               return_value={"misc": {"api_listen": "127.0.0.1:9090"}, "groups": {}, "nodes": []}), \
+             mock.patch.object(gw_telemetry, "_http_json", side_effect=fake_http):
+            # single conn id (URL-quoted)
+            calls.clear()
+            res = gw_telemetry.close_connections(conn_id="c 1/x")
+            self.assertEqual(res, {"ok": True, "closed": 1, "errors": []})
+            self.assertEqual(calls[-1], ("http://127.0.0.1:9090/connections/c%201%2Fx", "DELETE"))
+            # group tag -> every matching id deleted one by one
+            calls.clear()
+            res = gw_telemetry.close_connections(group_tag="auto")
+            self.assertEqual(res["closed"], 2)
+            self.assertEqual([u for u, m in calls if m == "DELETE"],
+                             ["http://127.0.0.1:9090/connections/c1", "http://127.0.0.1:9090/connections/c2"])
+            # group + source_ip: both conditions must hold
+            calls.clear()
+            res = gw_telemetry.close_connections(group_tag="auto", source_ip="192.168.1.50")
+            self.assertEqual(res["closed"], 1)
+            self.assertEqual([u for u, m in calls if m == "DELETE"], ["http://127.0.0.1:9090/connections/c1"])
+            # source_ip only
+            calls.clear()
+            res = gw_telemetry.close_connections(source_ip="192.168.1.50")
+            self.assertEqual(res["closed"], 2)
+            # close_all -> DELETE /connections, closed = current connection count
+            calls.clear()
+            res = gw_telemetry.close_connections(close_all=True)
+            self.assertEqual(res["closed"], 3)
+            self.assertEqual(calls[-1], ("http://127.0.0.1:9090/connections", "DELETE"))
+            # no selectors -> no-op, zero API calls
+            calls.clear()
+            res = gw_telemetry.close_connections()
+            self.assertEqual(res["closed"], 0)
+            self.assertEqual(calls, [])
+        # per-id DELETE failure recorded in errors, never raised
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                               return_value={"running": True, "active_engine": "sing-box"}), \
+             mock.patch.object(gw_profile, "load_gateway_profile",
+                               return_value={"misc": {"api_listen": "127.0.0.1:9090"}, "groups": {}, "nodes": []}), \
+             mock.patch.object(gw_telemetry, "_http_json", side_effect=failing_delete):
+            res = gw_telemetry.close_connections(conn_id="c1")
+            self.assertEqual(res["closed"], 0)
+            self.assertEqual(len(res["errors"]), 1)
+            self.assertTrue(res["ok"])
+        # stopped engine / mirage-rs -> safe no-op, API never touched
+        for st in ({"running": False, "active_engine": "none"},
+                   {"running": True, "active_engine": "mirage-rs"}):
+            with mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value=st), \
+                 mock.patch.object(gw_profile, "load_gateway_profile", return_value={}), \
+                 mock.patch.object(gw_telemetry, "_http_json", side_effect=AssertionError("must not be called")):
+                res = gw_telemetry.close_connections(close_all=True, conn_id="c1", group_tag="auto")
+                self.assertEqual(res, {"ok": True, "closed": 0, "errors": []})
+
+    # ------------------------------------------------------------------ telemetry: lan devices
+    def test_list_lan_devices_merge_and_sort(self):
+        conns = {"connections": [
+            {"id": "c1", "metadata": {"source_ip": "192.168.1.50", "host": "youtube.com"},
+             "chains": ["HK-01"], "upload": 5000, "download": 100},
+            {"id": "c2", "metadata": {"source_ip": "192.168.1.50", "host": "youtube.com"},
+             "chains": ["HK-01"], "upload": 100, "download": 0},
+            {"id": "c3", "metadata": {"source_ip": "192.168.1.50", "host": "bilibili.com"},
+             "chains": ["HK-01"], "upload": 0, "download": 50},
+            {"id": "c4", "metadata": {"source_ip": "192.168.1.51", "host": "dns.google"},
+             "chains": ["JP-02"], "upload": 10, "download": 10},
+            {"id": "c5", "metadata": {"source_ip": "192.168.1.99", "host": "stale.host"},
+             "chains": ["auto"], "upload": 0, "download": 0},
+        ]}
+        neigh_out = mock.MagicMock(returncode=0, stdout=json.dumps([
+            {"dev": "br-lan", "lladdr": "aa:bb:cc:dd:ee:ff", "state": "REACHABLE", "dst": "192.168.1.50"},
+            {"dev": "br-lan", "lladdr": "aa:bb:cc:dd:ee:02", "state": "STALE", "dst": "192.168.1.51"},
+        ]))
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                               return_value={"running": True, "active_engine": "sing-box"}), \
+             mock.patch.object(gw_profile, "load_gateway_profile",
+                               return_value={"misc": {"api_listen": "127.0.0.1:9090"}, "groups": {}, "nodes": []}), \
+             mock.patch.object(gw_telemetry, "_http_json", return_value=conns), \
+             mock.patch.object(gw_common, "_run", return_value=neigh_out), \
+             mock.patch.object(gw_telemetry, "load_device_aliases", return_value={
+                 "schema_version": 1,
+                 "aliases": {"192.168.1.50": {"alias": "TV", "note": "tv box"},
+                             "10:20:30:40:50:60": {"alias": "Ghost", "note": "alias-only"}}}):
+            res = gw_telemetry.list_lan_devices()
+        devs = {d["ip"]: d for d in res["devices"] if d["ip"]}
+        tv = devs["192.168.1.50"]
+        self.assertEqual(tv["mac"], "aa:bb:cc:dd:ee:ff")
+        self.assertEqual(tv["iface"], "br-lan")
+        self.assertEqual(tv["state"], "REACHABLE")
+        self.assertEqual(tv["alias"], "TV")
+        self.assertEqual(tv["note"], "tv box")
+        self.assertEqual(tv["active_conns"], 3)
+        self.assertEqual(tv["upload"], 5100)
+        self.assertEqual(tv["download"], 150)
+        # top domains frequency-ranked, capped at 3
+        self.assertEqual(tv["top_domains"], ["youtube.com", "bilibili.com"])
+        self.assertEqual(devs["192.168.1.51"]["top_domains"], ["dns.google"])
+        # connection source without a neighbor entry still appears
+        self.assertIn("192.168.1.99", devs)
+        self.assertEqual(devs["192.168.1.99"]["mac"], "")
+        self.assertEqual(devs["192.168.1.99"]["active_conns"], 1)
+        # alias-only key (MAC never seen in the neighbor table) is included
+        ghost = [d for d in res["devices"] if d["ip"] == "" and d["mac"] == "10:20:30:40:50:60"]
+        self.assertEqual(len(ghost), 1)
+        self.assertEqual(ghost[0]["alias"], "Ghost")
+        # sorting: active devices first, then traffic desc, then ip asc
+        active = [d for d in res["devices"] if d["active_conns"] > 0]
+        self.assertEqual(len(active), 3)
+        self.assertEqual([d["ip"] for d in active], ["192.168.1.50", "192.168.1.51", "192.168.1.99"])
+        self.assertEqual(res["devices"][-1]["ip"], "")  # alias-only ghost last
+        self.assertEqual(res["aliases"]["192.168.1.50"]["alias"], "TV")
+
+    # ------------------------------------------------------------------ telemetry: select_proxy_node
+    def test_select_proxy_node_close_conns(self):
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                               return_value={"running": True, "active_engine": "sing-box"}), \
+             mock.patch.object(gw_profile, "load_gateway_profile",
+                               return_value={"misc": {"api_listen": "127.0.0.1:9090"},
+                                             "groups": {"selector_tag": "proxy"}, "nodes": []}), \
+             mock.patch.object(gw_profile, "save_gateway_profile"), \
+             mock.patch.object(gw_telemetry, "_http_json", return_value={}) as m_http, \
+             mock.patch.object(gw_telemetry, "close_connections",
+                               return_value={"ok": True, "closed": 3, "errors": []}) as m_close:
+            res = gw_telemetry.select_proxy_node("proxy", "HK-01", close_conns=True)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["live_switched"])
+            self.assertEqual(res["closed_connections"], 3)
+            m_http.assert_called_once_with(
+                "http://127.0.0.1:9090/proxies/proxy", method="PUT", body={"name": "HK-01"}, timeout=3.0)
+            m_close.assert_called_once_with(group_tag="proxy", engine="")
+            # default close_conns=False -> backward compatible, no close call
+            res = gw_telemetry.select_proxy_node("proxy", "SG-02")
+            self.assertTrue(res["ok"])
+            self.assertNotIn("closed_connections", res)
+            self.assertEqual(m_close.call_count, 1)
+            # close failure must not break the switch
+            m_close.side_effect = RuntimeError("api down")
+            res = gw_telemetry.select_proxy_node("proxy", "JP-03", close_conns=True)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["closed_connections"], 0)
+
+    # ------------------------------------------------------------------ smart select
+    class _FakeAdapter:
+        def __init__(self, snap=None, probe_results=None, traffic=None):
+            self.snap = snap if snap is not None else {"active_node": "HK-01", "total_bytes": 0, "nodes": {}}
+            self.probe_results = probe_results or {}
+            self.traffic = traffic if traffic is not None else {"active_conns": 0, "tx_bytes": 0, "rx_bytes": 0}
+            self.switch_calls = []
+            self.probe_pool_calls = 0
+            self.probe_pool_seen = []
+
+        def read_runtime_snapshot(self, engine, api_base, group_tag):
+            return dict(self.snap)
+
+        def probe_node(self, engine, api_base, node_obj, probe_url, timeout_ms, snap_nodes=None, force_active=False):
+            tag = str((node_obj or {}).get("tag") or "")
+            return self.probe_results.get(tag, (None, "clash_http"))
+
+        def probe_pool(self, engine, api_base, candidate_nodes, probe_url, timeout_ms,
+                       snap_nodes=None, force_active=False, on_progress=None):
+            self.probe_pool_calls += 1
+            out = {}
+            tags = []
+            for n in candidate_nodes or []:
+                tag = n if isinstance(n, str) else str((n or {}).get("tag") or "")
+                tags.append(tag)
+                out[tag] = self.probe_results.get(tag, (None, None))
+            self.probe_pool_seen.append(tags)
+            if callable(on_progress):
+                for i, tag in enumerate(tags, 1):
+                    ms, method = out[tag]
+                    on_progress(i, len(tags), tag, ms, method)
+            return out
+
+        def switch_node(self, engine, api_base, group_tag, node_tag):
+            self.switch_calls.append((group_tag, node_tag))
+            self.snap["active_node"] = node_tag
+
+        def read_active_node_traffic(self, engine, api_base, group_tag, node_tag):
+            return dict(self.traffic)
+
+    @staticmethod
+    def _nodes():
+        def node(tag):
+            return {"type": "shadowsocks", "tag": tag, "server": f"{tag}.example.com", "server_port": 8388,
+                    "method": "aes-256-gcm", "password": "pw", "enabled": True}
+        return [node("HK-01"), node("SG-02"), node("JP-03")]
+
+    @staticmethod
+    def _profile(nodes, **ss):
+        prof = sb_profile.default_gateway_profile("sing-box")
+        prof["nodes"] = nodes
+        smart = sb_profile.default_smart_select()
+        smart["enabled"] = True
+        smart.update(ss)
+        prof["smart_select"] = smart
+        return prof
+
+    def test_smart_select_node_backoff_skip_and_reset(self):
+        # JP-03 stays slower than HK-01 so no optimize-switch interferes with the backoff assertions
+        nodes = self._nodes()
+        adapter = self._FakeAdapter(probe_results={"HK-01": (200, "c"), "SG-02": (None, "c"), "JP-03": (300, "c")})
+        prof = self._profile(nodes, optimize_interval_sec=60)
+        ctl = gw_smartselect.SmartSelectController(adapter=adapter, time_fn=lambda: 1000.0)
+        # force round: SG-02 fails -> 300 s backoff (ladder step 1)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0, force_optimize=True)
+        bo = snap["node_backoff"]
+        self.assertIn("SG-02", bo)
+        self.assertEqual(bo["SG-02"]["fails"], 1)
+        self.assertEqual(bo["SG-02"]["until"], 1300.0)
+        self.assertEqual(bo["SG-02"]["remaining_sec"], 300.0)
+        # regular optimize round: backoff node skipped from the probe pool
+        adapter.probe_pool_seen.clear()
+        snap = ctl.step(prof, "sing-box", True, now_ts=1061.0)
+        self.assertEqual(adapter.probe_pool_calls, 2)
+        self.assertEqual(set(adapter.probe_pool_seen[-1]), {"HK-01", "JP-03"})
+        self.assertIn("SG-02", snap["node_backoff"])
+        # backoff expired at t=2000 -> node re-probed, fails again -> ladder step 2 (900 s)
+        snap = ctl.step(prof, "sing-box", True, now_ts=2000.0)
+        self.assertIn("SG-02", set(adapter.probe_pool_seen[-1]))
+        self.assertEqual(snap["node_backoff"]["SG-02"]["fails"], 2)
+        self.assertEqual(snap["node_backoff"]["SG-02"]["until"], 2900.0)
+        # ladder step 3 (3600 s) and the cap at step 3+
+        ctl._node_backoff_until["SG-02"] = 0.0
+        snap = ctl.step(prof, "sing-box", True, now_ts=3000.0)
+        self.assertEqual(snap["node_backoff"]["SG-02"]["fails"], 3)
+        self.assertEqual(snap["node_backoff"]["SG-02"]["until"], 6600.0)
+        ctl._node_fail_streaks["SG-02"] = 4
+        ctl._node_backoff_until["SG-02"] = 0.0
+        snap = ctl.step(prof, "sing-box", True, now_ts=7000.0)
+        self.assertEqual(snap["node_backoff"]["SG-02"]["fails"], 5)
+        self.assertEqual(snap["node_backoff"]["SG-02"]["until"], 10600.0)  # capped at 3600 s
+        # a successful probe clears the node's streak/backoff
+        adapter2 = self._FakeAdapter(probe_results={"HK-01": (200, "c"), "SG-02": (50, "c"), "JP-03": (300, "c")})
+        ctl2 = gw_smartselect.SmartSelectController(adapter=adapter2, time_fn=lambda: 1000.0)
+        ctl2._node_fail_streaks["SG-02"] = 3
+        snap = ctl2.step(self._profile(nodes, optimize_interval_sec=60), "sing-box", True, now_ts=2000.0)
+        self.assertNotIn("SG-02", ctl2._node_fail_streaks)
+        self.assertNotIn("SG-02", ctl2._node_backoff_until)
+        self.assertNotIn("SG-02", snap["node_backoff"])
+        # manual force_optimize resets ALL backoff state (fresh probe failure starts the streak anew)
+        adapter.probe_pool_seen.clear()
+        snap = ctl.step(prof, "sing-box", True, now_ts=8000.0, force_optimize=True)
+        self.assertEqual(set(adapter.probe_pool_seen[-1]), {"HK-01", "SG-02", "JP-03"})
+        self.assertEqual(ctl._node_fail_streaks, {"SG-02": 1})
+        self.assertEqual(snap["node_backoff"]["SG-02"]["fails"], 1)
+        # backoff_enabled=False -> never skip
+        adapter3 = self._FakeAdapter(probe_results={"HK-01": (200, "c"), "SG-02": (50, "c"), "JP-03": (60, "c")})
+        prof3 = self._profile(nodes, optimize_interval_sec=60, backoff_enabled=False)
+        ctl3 = gw_smartselect.SmartSelectController(adapter=adapter3, time_fn=lambda: 1000.0)
+        ctl3._node_backoff_until["SG-02"] = 5000.0
+        ctl3.step(prof3, "sing-box", True, now_ts=1000.0)
+        self.assertIn("SG-02", adapter3.probe_pool_seen[-1])
+        # reloaded (changed) smart_select config clears backoff state
+        adapter4 = self._FakeAdapter(probe_results={"HK-01": (200, "c"), "SG-02": (50, "c"), "JP-03": (60, "c")})
+        prof4 = self._profile(nodes, optimize_interval_sec=60)
+        ctl4 = gw_smartselect.SmartSelectController(adapter=adapter4, time_fn=lambda: 1000.0)
+        ctl4.step(prof4, "sing-box", True, now_ts=1000.0)
+        ctl4._node_backoff_until["SG-02"] = 99999.0
+        prof4["smart_select"]["comfort_ms"] = 140  # simulate config reload
+        ctl4.step(prof4, "sing-box", True, now_ts=1010.0)
+        self.assertEqual(ctl4._node_backoff_until, {})
+
+    def test_smart_select_backoff_emergency_fallback(self):
+        nodes = self._nodes()
+        # ALL standbys in backoff -> nothing left to probe -> emergency full-pool probe
+        adapter = self._FakeAdapter(probe_results={"HK-01": (200, "c"), "SG-02": (50, "c"), "JP-03": (60, "c")})
+        prof = self._profile(nodes, optimize_interval_sec=60)
+        ctl = gw_smartselect.SmartSelectController(adapter=adapter, time_fn=lambda: 1000.0)
+        ctl._node_backoff_until["SG-02"] = 5000.0
+        ctl._node_backoff_until["JP-03"] = 5000.0
+        ctl.step(prof, "sing-box", True, now_ts=1000.0)
+        self.assertEqual(set(adapter.probe_pool_seen[-1]), {"HK-01", "SG-02", "JP-03"})
+        # partial backoff -> backoff node skipped, the rest probed (no emergency needed)
+        adapter2 = self._FakeAdapter(probe_results={"HK-01": (200, "c"), "SG-02": (50, "c"), "JP-03": (60, "c")})
+        prof2 = self._profile(nodes, optimize_interval_sec=60)
+        ctl2 = gw_smartselect.SmartSelectController(adapter=adapter2, time_fn=lambda: 1000.0)
+        ctl2._node_backoff_until["JP-03"] = 5000.0
+        ctl2.step(prof2, "sing-box", True, now_ts=1000.0)
+        self.assertEqual(set(adapter2.probe_pool_seen[-1]), {"HK-01", "SG-02"})
+
+    def test_smart_select_stall_trigger(self):
+        nodes = self._nodes()
+        adapter = self._FakeAdapter(
+            probe_results={"HK-01": (100, "c"), "SG-02": (50, "c"), "JP-03": (60, "c")},
+            traffic={"active_conns": 3, "tx_bytes": 10000, "rx_bytes": 5000})
+        # comfort zone (100 ms <= 130 ms) + huge optimize interval: normally never probes
+        prof = self._profile(nodes, optimize_interval_sec=86400, stall_trigger_enabled=True, comfort_ms=130)
+        ctl = gw_smartselect.SmartSelectController(adapter=adapter, time_fn=lambda: 1000.0)
+        snap = ctl.step(prof, "sing-box", True, now_ts=1000.0)
+        self.assertEqual(snap["state_mode"], "comfort_silent")
+        self.assertEqual(adapter.probe_pool_calls, 0)
+        # cycle 2: +2000 B tx, 0 rx -> streak 1, still silent
+        adapter.traffic = {"active_conns": 3, "tx_bytes": 12000, "rx_bytes": 5000}
+        snap = ctl.step(prof, "sing-box", True, now_ts=1030.0)
+        self.assertEqual(snap["state_mode"], "comfort_silent")
+        self.assertEqual(adapter.probe_pool_calls, 0)
+        self.assertEqual(ctl._stall_streak, 1)
+        # cycle 3: another tx-only cycle -> streak 2 -> stall_hint + forced evaluation
+        adapter.traffic = {"active_conns": 3, "tx_bytes": 14000, "rx_bytes": 5000}
+        snap = ctl.step(prof, "sing-box", True, now_ts=1060.0)
+        warns = [e for e in snap["logs"] if e["event"] == "warn" and "stall_hint" in e["message"]]
+        self.assertEqual(len(warns), 1)
+        self.assertIn("HK-01", warns[0]["message"])
+        self.assertEqual(adapter.probe_pool_calls, 1)  # interval & comfort zone bypassed
+        # healthy rx resumes -> streak resets
+        adapter.traffic = {"active_conns": 3, "tx_bytes": 16000, "rx_bytes": 9000}
+        ctl.step(prof, "sing-box", True, now_ts=1090.0)
+        self.assertEqual(ctl._stall_streak, 0)
+        # stall disabled by default: identical traffic never forces a probe
+        adapter2 = self._FakeAdapter(probe_results={"HK-01": (100, "c")},
+                                     traffic={"active_conns": 3, "tx_bytes": 99999, "rx_bytes": 0})
+        prof2 = self._profile(nodes, optimize_interval_sec=86400)
+        ctl2 = gw_smartselect.SmartSelectController(adapter=adapter2, time_fn=lambda: 1000.0)
+        for i, ts in enumerate((1000.0, 1030.0, 1060.0)):
+            snap = ctl2.step(prof2, "sing-box", True, now_ts=ts)
+            self.assertEqual(snap["state_mode"], "comfort_silent")
+        self.assertEqual(adapter2.probe_pool_calls, 0)
+        self.assertEqual(ctl2._stall_streak, 0)
+        # zero active connections -> stall logic stays dormant
+        adapter3 = self._FakeAdapter(probe_results={"HK-01": (100, "c")},
+                                     traffic={"active_conns": 0, "tx_bytes": 50000, "rx_bytes": 0})
+        prof3 = self._profile(nodes, optimize_interval_sec=86400, stall_trigger_enabled=True)
+        ctl3 = gw_smartselect.SmartSelectController(adapter=adapter3, time_fn=lambda: 1000.0)
+        ctl3.step(prof3, "sing-box", True, now_ts=1000.0)
+        ctl3.step(prof3, "sing-box", True, now_ts=1030.0)
+        self.assertEqual(ctl3._stall_streak, 0)
+        self.assertEqual(adapter3.probe_pool_calls, 0)
+
+    def test_smart_select_read_active_node_traffic(self):
+        adapter = gw_smartselect.SmartSelectAdapter()
+        fake_conns = {"connections": [
+            {"chains": ["HK-01", "auto"], "upload": 100, "download": 50},
+            {"chains": ["HK-01"], "upload": 200, "download": 0},
+            {"chains": ["SG-02"], "upload": 999, "download": 999},
+        ]}
+        with mock.patch.object(gw_telemetry, "_http_json", return_value=fake_conns):
+            tr = adapter.read_active_node_traffic("sing-box", "http://127.0.0.1:9090", "smart-select", "HK-01")
+        self.assertEqual(tr, {"active_conns": 2, "tx_bytes": 300, "rx_bytes": 50})
+        # API failure / empty node tag -> safe zeros
+        with mock.patch.object(gw_telemetry, "_http_json", side_effect=OSError("down")):
+            tr = adapter.read_active_node_traffic("sing-box", "http://x", "smart-select", "HK-01")
+        self.assertEqual(tr, {"active_conns": 0, "tx_bytes": 0, "rx_bytes": 0})
+        tr = adapter.read_active_node_traffic("sing-box", "http://x", "smart-select", "")
+        self.assertEqual(tr, {"active_conns": 0, "tx_bytes": 0, "rx_bytes": 0})
+
+    def test_smart_select_close_conns_on_switch(self):
+        nodes = self._nodes()
+        with mock.patch.object(gw_smartselect.gw_telemetry, "close_connections",
+                               return_value={"ok": True, "closed": 4, "errors": []}) as m_close:
+            # failover path: threshold reached -> switch -> close old connections
+            adapter = self._FakeAdapter(probe_results={"HK-01": (None, "c"), "SG-02": (100, "c"), "JP-03": (80, "c")})
+            prof = self._profile(nodes, close_conns_on_switch=True)
+            ctl = gw_smartselect.SmartSelectController(adapter=adapter, time_fn=lambda: 1000.0)
+            snap = ctl.step(prof, "sing-box", True, now_ts=1000.0)  # fail 1/2
+            self.assertEqual(snap["state_mode"], "probing_retry")
+            self.assertFalse(m_close.called)
+            snap = ctl.step(prof, "sing-box", True, now_ts=1030.0)  # fail 2/2 -> failover
+            self.assertEqual(snap["current_node"], "JP-03")
+            m_close.assert_called_once_with(group_tag="smart-select", engine="sing-box")
+            self.assertTrue(any("closed 4 connection" in e["message"] for e in snap["logs"]))
+            # close failure must NEVER break the switch
+            m_close.reset_mock()
+            m_close.side_effect = RuntimeError("api down")
+            adapter2 = self._FakeAdapter(probe_results={"HK-01": (None, "c"), "SG-02": (100, "c"), "JP-03": (80, "c")})
+            prof2 = self._profile(nodes, close_conns_on_switch=True)
+            ctl2 = gw_smartselect.SmartSelectController(adapter=adapter2, time_fn=lambda: 1000.0)
+            ctl2.step(prof2, "sing-box", True, now_ts=1000.0)
+            snap = ctl2.step(prof2, "sing-box", True, now_ts=1030.0)
+            self.assertEqual(snap["current_node"], "JP-03")
+            m_close.side_effect = None
+            # optimize_switch path
+            m_close.reset_mock()
+            adapter3 = self._FakeAdapter(probe_results={"HK-01": (250, "c"), "SG-02": (150, "c"), "JP-03": (300, "c")})
+            prof3 = self._profile(nodes, close_conns_on_switch=True, optimize_interval_sec=60)
+            ctl3 = gw_smartselect.SmartSelectController(adapter=adapter3, time_fn=lambda: 1000.0)
+            ctl3.step(prof3, "sing-box", True, now_ts=1000.0, force_optimize=True)  # win 1
+            snap = ctl3.step(prof3, "sing-box", True, now_ts=1120.0, force_optimize=True)  # win 2 -> switch
+            self.assertEqual(ctl3.current_node, "SG-02")
+            m_close.assert_called_with(group_tag="smart-select", engine="sing-box")
+            # failback path (sticky strategy)
+            m_close.reset_mock()
+            adapter4 = self._FakeAdapter(snap={"active_node": "JP-03", "total_bytes": 0, "nodes": {}},
+                                         probe_results={"HK-01": (100, "c"), "JP-03": (90, "c")})
+            prof4 = self._profile([n for n in nodes if n["tag"] in ("HK-01", "JP-03")],
+                                  strategy="failover_sticky", close_conns_on_switch=True,
+                                  failback_stable_rounds=1)
+            ctl4 = gw_smartselect.SmartSelectController(adapter=adapter4, time_fn=lambda: 1000.0)
+            snap = ctl4.step(prof4, "sing-box", True, now_ts=1000.0)
+            self.assertEqual(ctl4.current_node, "HK-01")
+            m_close.assert_called_with(group_tag="smart-select", engine="sing-box")
+            # disabled by default -> no close calls at all
+            m_close.reset_mock()
+            adapter5 = self._FakeAdapter(probe_results={"HK-01": (None, "c"), "SG-02": (100, "c"), "JP-03": (80, "c")})
+            prof5 = self._profile(nodes)
+            ctl5 = gw_smartselect.SmartSelectController(adapter=adapter5, time_fn=lambda: 1000.0)
+            ctl5.step(prof5, "sing-box", True, now_ts=1000.0)
+            ctl5.step(prof5, "sing-box", True, now_ts=1030.0)
+            self.assertEqual(ctl5.current_node, "JP-03")
+            self.assertFalse(m_close.called)
+
+
+class TestDiagHealthAndApiEndpoints(unittest.TestCase):
+    """Batch 2 (Layer 2+3): gw_diag routing trace / ruleset cache / bypass route
+    overview, web_system health aggregation & cgroup memory budget, and the
+    authenticated diag API routes on appliance-web."""
+
+    # ------------------------------------------------------------------ helpers
+    @staticmethod
+    def _nodes():
+        return [
+            {"tag": "n-hk", "name": "HK 01", "enabled": True, "in_urltest": True,
+             "type": "shadowsocks", "server": "10.10.0.1", "server_port": 8388,
+             "method": "aes-256-gcm", "password": "s"},
+            {"tag": "n-us", "name": "US 01", "enabled": True, "in_urltest": True,
+             "type": "shadowsocks", "server": "10.10.0.2", "server_port": 8388,
+             "method": "aes-256-gcm", "password": "s"},
+        ]
+
+    @staticmethod
+    def _profile():
+        prof = sb_profile.default_gateway_profile("sing-box")
+        prof["nodes"] = TestDiagHealthAndApiEndpoints._nodes()
+        return sb_profile.normalize_gateway_profile(prof)
+
+    def _stack(self, prof, telemetry=None, bird_state=None, nchn_text=None, ss_status=None):
+        import contextlib
+        stack = contextlib.ExitStack()
+        stack.enter_context(mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof))
+        stack.enter_context(mock.patch.object(gw_telemetry, "get_proxy_telemetry",
+                                              return_value=telemetry if telemetry is not None else {}))
+        stack.enter_context(mock.patch.object(metrics_logs_mgr, "read_bird_status",
+                                              return_value=bird_state or {"available": False, "state": "stopped"}))
+        if ss_status is not None:
+            stack.enter_context(mock.patch.object(gw_smartselect, "get_smart_select_status", return_value=ss_status))
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        nchn = tmp / "nchnroutes.conf"
+        if nchn_text is not None:
+            nchn.write_text(nchn_text, encoding="utf-8")
+        stack.enter_context(mock.patch.object(gw_diag, "BIRD_NCHNROUTES_FILE", nchn))
+        return stack
+
+    # ------------------------------------------------------------------ trace: inputs
+    def test_trace_input_validation_and_url_stripping(self):
+        prof = self._profile()
+        for bad in ("", "   ", "bad host!", "ex ample.com", "x" * 260, "http://[bad"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                gw_diag.trace_routing_target(bad)
+        with self.assertRaises(ValueError):
+            gw_diag.trace_routing_target("example.com", source_ip="not-an-ip")
+        # Scheme / port / bracket stripping + case folding
+        self.assertEqual(gw_diag._clean_target("https://Example.COM:443/a/b"), "example.com")
+        self.assertEqual(gw_diag._clean_target("http://10.0.0.1:8443/"), "10.0.0.1")
+        self.assertEqual(gw_diag._clean_target("[2001:DB8::1]:80"), "2001:db8::1")
+        self.assertEqual(gw_diag._clean_target("nas.lan:8080"), "nas.lan")
+        with self._stack(prof):
+            res = gw_diag.trace_routing_target("https://API.OpenAI.com:443/v1/chat", source_ip="192.168.1.5")
+            self.assertEqual(res["target"], "api.openai.com")
+            self.assertEqual(res["source_ip"], "192.168.1.5")
+            self.assertEqual(res["kind"], "domain")
+            self.assertEqual(res["engine"], "sing-box")
+
+    # ------------------------------------------------------------------ trace: stages
+    def test_trace_dns_hosts_hit_and_miss(self):
+        prof = self._profile()
+        prof["dns"]["hosts"] = [
+            {"domain": "nas.lan", "ips": ["192.168.1.10", "10.0.0.5"], "enabled": True},
+            {"domain": "off.lan", "ips": ["10.0.0.9"], "enabled": False},
+        ]
+        with self._stack(prof):
+            res = gw_diag.trace_routing_target("http://NAS.LAN:8080/share")
+            self.assertEqual(res["target"], "nas.lan")
+            self.assertEqual(res["dns_host_match"], {"domain": "nas.lan", "ips": ["192.168.1.10", "10.0.0.5"]})
+            step = next(s for s in res["steps"] if s["stage"] == "dns_hosts")
+            self.assertTrue(step["matched"])
+            self.assertIn("192.168.1.10", step["detail"])
+            # disabled host entry never matches
+            res2 = gw_diag.trace_routing_target("off.lan")
+            self.assertIsNone(res2["dns_host_match"])
+            step2 = next(s for s in res2["steps"] if s["stage"] == "dns_hosts")
+            self.assertFalse(step2["matched"])
+            # simple routing disabled -> selector fallback
+            self.assertFalse(res2["simple_routing_enabled"])
+            self.assertEqual(res2["final_outbound"], "proxy")
+
+    def test_trace_private_ip_goes_direct(self):
+        prof = self._profile()
+        prof["simple_routing"]["enabled"] = True
+        with self._stack(prof, telemetry={"selected_now": "n-us", "group_now": {}}):
+            res = gw_diag.trace_routing_target("192.168.1.5")
+            self.assertEqual(res["kind"], "ip")
+            self.assertEqual(res["final_outbound"], "direct")
+            self.assertEqual(res["effective_node"], "direct")
+            self.assertTrue(next(s for s in res["steps"] if s["stage"] == "private_ip")["matched"])
+            # [ipv6]:port loopback form -> direct too
+            res2 = gw_diag.trace_routing_target("[::1]:8080")
+            self.assertEqual(res2["final_outbound"], "direct")
+            self.assertEqual(res2["effective_node"], "direct")
+
+    def test_trace_force_device_override_truncates(self):
+        prof = self._profile()
+        sr = prof["simple_routing"]
+        sr["enabled"] = True
+        sr["rules"] = []
+        sr["device_overrides"] = [
+            {"id": "tv", "name": "TV", "source_ip_cidr": ["192.168.1.50/32"],
+             "target": "block", "mode": "force", "enabled": True},
+            {"id": "off", "name": "Off", "source_ip_cidr": ["192.168.1.51/32"],
+             "target": "n-us", "mode": "force", "enabled": False},
+        ]
+        with self._stack(prof):
+            res = gw_diag.trace_routing_target("example.com", source_ip="192.168.1.50")
+            self.assertEqual(res["final_outbound"], "block")
+            self.assertEqual(res["effective_node"], "block")
+            step = next(s for s in res["steps"] if s["stage"] == "device_override_force")
+            self.assertTrue(step["matched"])
+            self.assertEqual(step["outbound"], "block")
+            # disabled override is skipped -> falls through to the simple-routing default
+            res2 = gw_diag.trace_routing_target("example.com", source_ip="192.168.1.51")
+            self.assertEqual(res2["final_outbound"], "proxy")
+            step2 = next(s for s in res2["steps"] if s["stage"] == "device_override_force")
+            self.assertFalse(step2["matched"])
+
+    def test_trace_simple_rules_exact_and_builtin_hint(self):
+        prof = self._profile()
+        sr = prof["simple_routing"]
+        sr["enabled"] = True
+        sr["default_outbound"] = "proxy"
+        sr["rules"] = [{
+            "id": "sr-test", "name": "Test Rule", "enabled": True, "target": "n-us",
+            "fallback": "", "fakedns": True, "detour": "",
+            "builtin_sets": ["openai"], "custom_ruleset_urls": [],
+            "domains": ["full:api.openai.com", "keyword:claude", "regexp:^api\\.(openai|chatgpt)\\.com$", "youtube.com"],
+            "ips": ["1.1.1.0/24"],
+        }]
+        telemetry = {"selected_now": "n-us", "group_now": {}, "nodes": {}}
+        with self._stack(prof, telemetry=telemetry):
+            # exact full: domain
+            res = gw_diag.trace_routing_target("https://api.openai.com/v1/chat")
+            self.assertEqual(res["final_outbound"], "n-us")
+            self.assertEqual(res["effective_node"], "n-us")
+            self.assertEqual(res["matched_rule"]["id"], "sr-test")
+            self.assertEqual(res["matched_rule"]["match_confidence"], "exact")
+            # exact bare-suffix domain (www.youtube.com matches youtube.com)
+            res_yt = gw_diag.trace_routing_target("www.youtube.com")
+            self.assertEqual(res_yt["final_outbound"], "n-us")
+            self.assertEqual(res_yt["matched_rule"]["match_confidence"], "exact")
+            # exact IP-in-CIDR (1.1.1.1 is public; 198.51.100.0/24 would hit the private-direct guard)
+            res_ip = gw_diag.trace_routing_target("1.1.1.1")
+            self.assertEqual(res_ip["final_outbound"], "n-us")
+            self.assertEqual(res_ip["matched_rule"]["match_confidence"], "exact")
+            # builtin-set heuristic (chatgpt.com is in the openai suffix map)
+            res_h = gw_diag.trace_routing_target("chatgpt.com")
+            self.assertEqual(res_h["final_outbound"], "n-us")
+            self.assertEqual(res_h["matched_rule"]["match_confidence"], "ruleset_hint")
+            # no match -> simple-routing default outbound
+            res_n = gw_diag.trace_routing_target("example.org")
+            self.assertIsNone(res_n["matched_rule"])
+            self.assertEqual(res_n["final_outbound"], "proxy")
+
+    def test_trace_builtin_cn_and_private_hints(self):
+        prof = self._profile()
+        sr = prof["simple_routing"]
+        sr["enabled"] = True
+        sr["rules"] = [{
+            "id": "sr-cn", "name": "CN Direct", "enabled": True, "target": "direct",
+            "builtin_sets": ["geolocation-cn", "geoip-cn"], "domains": [], "ips": [],
+        }]
+        nchn = "route 8.8.8.0/24 unreachable;\n"
+        with self._stack(prof, nchn_text=nchn):
+            # .cn suffix heuristic
+            res = gw_diag.trace_routing_target("www.taobao.cn")
+            self.assertEqual(res["final_outbound"], "direct")
+            self.assertEqual(res["matched_rule"]["match_confidence"], "ruleset_hint")
+            # public IPv4 absent from nchnroutes => China-side heuristic hit
+            res2 = gw_diag.trace_routing_target("223.5.5.5")
+            self.assertEqual(res2["final_outbound"], "direct")
+            self.assertEqual(res2["matched_rule"]["match_confidence"], "ruleset_hint")
+            # public IPv4 present in nchnroutes (non-China) => no hint
+            res3 = gw_diag.trace_routing_target("8.8.8.8")
+            self.assertEqual(res3["final_outbound"], "proxy")
+            self.assertIsNone(res3["matched_rule"])
+
+    def test_trace_default_device_override(self):
+        prof = self._profile()
+        sr = prof["simple_routing"]
+        sr["enabled"] = True
+        sr["rules"] = []
+        sr["device_overrides"] = [
+            {"id": "console", "name": "Console", "source_ip_cidr": ["192.168.1.99/32"],
+             "target": "n-hk", "mode": "default", "enabled": True},
+        ]
+        with self._stack(prof):
+            res = gw_diag.trace_routing_target("example.com", source_ip="192.168.1.99")
+            self.assertEqual(res["final_outbound"], "n-hk")
+            self.assertEqual(res["effective_node"], "n-hk")
+            self.assertTrue(next(s for s in res["steps"] if s["stage"] == "device_override_default")["matched"])
+            # unmatched source -> default outbound
+            res2 = gw_diag.trace_routing_target("example.com", source_ip="192.168.1.98")
+            self.assertEqual(res2["final_outbound"], "proxy")
+            self.assertFalse(next(s for s in res2["steps"] if s["stage"] == "device_override_default")["matched"])
+
+    def test_trace_final_smart_select_takeover_and_node_resolution(self):
+        prof = self._profile()
+        prof["smart_select"]["enabled"] = True
+        prof["smart_select"]["takeover_default"] = True
+        # state snapshot active node wins
+        with self._stack(prof, telemetry={"group_now": {}, "selected_now": ""},
+                         ss_status={"state": {"active_node": "n-us", "current_node": "n-us"}}):
+            res = gw_diag.trace_routing_target("example.com")
+            self.assertEqual(res["final_outbound"], "smart-select")
+            self.assertEqual(res["effective_node"], "n-us")
+        # telemetry group_now fallback when the state snapshot is empty
+        with self._stack(prof, telemetry={"group_now": {"smart-select": "n-hk"}, "selected_now": ""},
+                         ss_status={"state": {}}):
+            res2 = gw_diag.trace_routing_target("example.com")
+            self.assertEqual(res2["effective_node"], "n-hk")
+        # no active node anywhere -> warning + group tag kept
+        with self._stack(prof, telemetry={"group_now": {}, "selected_now": ""},
+                         ss_status={"state": {}}):
+            res3 = gw_diag.trace_routing_target("example.com")
+            self.assertEqual(res3["effective_node"], "smart-select")
+            self.assertTrue(any("smart-select" in w for w in res3["warnings"]))
+        # takeover disabled -> selector fallback with telemetry selected node
+        prof["smart_select"]["takeover_default"] = False
+        with self._stack(prof, telemetry={"group_now": {}, "selected_now": "n-us"},
+                         ss_status={"state": {"active_node": "n-hk"}}):
+            res4 = gw_diag.trace_routing_target("example.com")
+            self.assertEqual(res4["final_outbound"], "proxy")
+            self.assertEqual(res4["effective_node"], "n-us")
+
+    def test_trace_urltest_group_resolution_and_empty_warning(self):
+        prof = self._profile()
+        sr = prof["simple_routing"]
+        sr["enabled"] = True
+        sr["default_outbound"] = "auto"
+        # healthy group: telemetry reports the elected node
+        with self._stack(prof, telemetry={"group_now": {"auto": "n-hk"}, "selected_now": ""}):
+            res = gw_diag.trace_routing_target("example.com")
+            self.assertEqual(res["final_outbound"], "auto")
+            self.assertEqual(res["effective_node"], "n-hk")
+        # empty manual group (default 'auto' has no manual_nodes) -> warning
+        prof_empty = self._profile()
+        prof_empty["urltest_groups"] = [
+            {"tag": "empty-grp", "match_mode": "manual", "pattern": "", "exclude": "",
+             "manual_nodes": [], "mode": "http", "url": "https://www.gstatic.com/generate_204",
+             "interval": "5m", "tolerance": 50, "final": ""},
+        ]
+        prof_empty["simple_routing"]["enabled"] = True
+        prof_empty["simple_routing"]["default_outbound"] = "empty-grp"
+        with self._stack(prof_empty, telemetry={"group_now": {}, "selected_now": ""}):
+            res2 = gw_diag.trace_routing_target("example.com")
+            self.assertEqual(res2["final_outbound"], "empty-grp")
+            self.assertTrue(any("empty-grp" in w for w in res2["warnings"]))
+
+    def test_trace_bird_nchnroutes_prefix_matching(self):
+        prof = self._profile()
+        nchn = (
+            "# managed by appliance\n"
+            "route 8.8.8.0/24 unreachable;\n"
+            'route 8.8.0.0/16 via "br-transit";\n'
+            "route 1.0.0.0/24 via 10.254.0.2;\n"
+            "garbage line should be skipped\n"
+        )
+        bird_state = {"running": True, "available": True, "state": "established", "prefixes_exported": 3}
+        with self._stack(prof, bird_state=bird_state, nchn_text=nchn):
+            res = gw_diag.trace_routing_target("8.8.8.5")
+            b = res["bird"]
+            self.assertTrue(b["checked"])
+            self.assertTrue(b["matched"])
+            self.assertEqual(b["prefix"], "8.8.8.0/24")  # most-specific wins
+            self.assertEqual(b["action"], "gateway_via_bird")
+            self.assertTrue(b["bird_enabled"])
+            self.assertEqual(b["total_prefixes"], 3)
+            # less-specific /16 hit (8.8.200.5 is inside 8.8.0.0/16 but not 8.8.8.0/24)
+            res2 = gw_diag.trace_routing_target("8.8.200.5")
+            self.assertEqual(res2["bird"]["prefix"], "8.8.0.0/16")
+            # no hit -> direct to router
+            res3 = gw_diag.trace_routing_target("9.9.9.9")
+            self.assertFalse(res3["bird"]["matched"])
+            self.assertEqual(res3["bird"]["action"], "direct_to_router")
+            # domain target -> BIRD verdict deferred to the resolved IP
+            res4 = gw_diag.trace_routing_target("example.com")
+            self.assertFalse(res4["bird"]["checked"])
+            self.assertEqual(res4["bird"]["action"], "depends_on_dns_ip")
+            # IPv6 target -> nchnroutes is IPv4-only
+            res5 = gw_diag.trace_routing_target("2606:4700::1111")
+            self.assertTrue(res5["bird"]["checked"])
+            self.assertFalse(res5["bird"]["matched"])
+            self.assertIn("IPv4", res5["bird"].get("note", ""))
+
+    # ------------------------------------------------------------------ ruleset cache
+    def test_get_ruleset_cache_status(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            dyn = td / "dynamic"
+            (dyn / "geosite").mkdir(parents=True)
+            (dyn / "geoip-cn.srs").write_bytes(b"x" * 1234)
+            (dyn / "cache.db").write_bytes(b"db")
+            (dyn / "geosite" / "cn.srs").write_bytes(b"cn" * 10)
+            sbcfg = td / "config.json"
+            sbcfg.write_text(json.dumps({"route": {"rule_sets": [
+                {"tag": "geoip-cn", "format": "binary", "url": "https://example.org/geoip-cn.srs",
+                 "download_detour": "auto"},
+                {"tag": "missing-rs", "url": "https://example.org/missing.srs"},
+                "string-tag",
+            ]}}), encoding="utf-8")
+            nchn = td / "nchnroutes.conf"
+            nchn.write_text("route 1.0.0.0/24 unreachable;\nroute 2.0.0.0/24 via \"br-transit\";\n",
+                            encoding="utf-8")
+            with mock.patch.object(gw_diag, "DYNAMIC_DIR", dyn), \
+                 mock.patch.object(gw_diag, "SINGBOX_CONFIG_FILE", sbcfg), \
+                 mock.patch.object(gw_diag, "BIRD_NCHNROUTES_FILE", nchn):
+                st = gw_diag.get_ruleset_cache_status()
+            self.assertEqual(st["dynamic_dir"], str(dyn))
+            self.assertTrue(st["bird_routes"]["exists"])
+            self.assertEqual(st["bird_routes"]["prefixes"], 2)
+            self.assertEqual(st["bird_routes"]["size_bytes"], nchn.stat().st_size)
+            rs = {r["tag"]: r for r in st["declared_rule_sets"]}
+            self.assertEqual(rs["geoip-cn"]["url"], "https://example.org/geoip-cn.srs")
+            self.assertTrue(rs["geoip-cn"]["cached"])
+            self.assertEqual(rs["geoip-cn"]["cache_size_bytes"], 1234)
+            self.assertFalse(rs["missing-rs"]["cached"])
+            self.assertEqual(rs["string-tag"]["tag"], "string-tag")
+            names = {f["name"] for f in st["dynamic_files"]}
+            self.assertIn("geoip-cn.srs", names)
+            self.assertIn("cache.db", names)
+            self.assertIn(os.path.join("geosite", "cn.srs"), names)
+            self.assertEqual(st["total_bytes"], 1234 + 2 + 20)
+
+    def test_refresh_ruleset_cache_sync_ok_and_sync_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            dyn = Path(td) / "dynamic"
+            dyn.mkdir()
+            (dyn / "cache.db").write_bytes(b"db", )
+            sbcfg = Path(td) / "missing-config.json"
+            nchn = Path(td) / "missing.conf"
+            with mock.patch.object(gw_diag, "DYNAMIC_DIR", dyn), \
+                 mock.patch.object(gw_diag, "SINGBOX_CONFIG_FILE", sbcfg), \
+                 mock.patch.object(gw_diag, "BIRD_NCHNROUTES_FILE", nchn), \
+                 mock.patch.object(pm_boot, "sync_cache", return_value={"ok": True, "changed": True, "message": "synced"}) as m_sync:
+                res = gw_diag.refresh_ruleset_cache(engine="sing-box")
+            m_sync.assert_called_once_with(force=True)
+            self.assertEqual(res["sync_result"], {"ok": True, "changed": True, "message": "synced"})
+            self.assertEqual(res["dynamic_dir"], str(dyn))
+            self.assertFalse(nchn.exists())
+            self.assertFalse(res["bird_routes"]["exists"])
+            # sync failure degrades to a warning instead of breaking the API
+            with mock.patch.object(gw_diag, "DYNAMIC_DIR", dyn), \
+                 mock.patch.object(gw_diag, "SINGBOX_CONFIG_FILE", sbcfg), \
+                 mock.patch.object(gw_diag, "BIRD_NCHNROUTES_FILE", nchn), \
+                 mock.patch.object(pm_boot, "sync_cache", side_effect=RuntimeError("usb gone")):
+                res2 = gw_diag.refresh_ruleset_cache()
+            self.assertFalse(res2["sync_result"]["ok"])
+            self.assertIn("usb gone", res2["sync_result"]["message"])
+
+    # ------------------------------------------------------------------ bypass overview
+    def test_get_bypass_route_overview(self):
+        def make_run(table200, rules, malformed=False, main_count=0):
+            def _run(cmd, timeout=30):
+                import subprocess as sp
+                argv = [str(c) for c in cmd]
+                if malformed:
+                    return sp.CompletedProcess(argv, 0, "not json", "")
+                if argv[:3] == ["ip", "-j", "rule"]:
+                    payload = rules
+                elif argv[:5] == ["ip", "-j", "route", "show", "table"] and argv[5] == "200":
+                    payload = table200
+                elif argv[:5] == ["ip", "-j", "route", "show", "table"] and argv[5] == "main":
+                    payload = [{"dst": "default", "prefix": 0}] * main_count
+                else:
+                    payload = []
+                return sp.CompletedProcess(argv, 0, json.dumps(payload), "")
+            return _run
+
+        bird_overview = {"status": {"available": True, "state": "established"}, "nchnroutes_prefixes": 5}
+        with mock.patch.object(gw_common, "_run", side_effect=make_run(
+                [{"dst": "default", "table": 200}], [{"dst": "all", "priority": 0, "lookup": "200"}])), \
+             mock.patch.object(gw_bird, "get_bird_overview", return_value=bird_overview), \
+             mock.patch.object(metrics_logs_mgr, "read_bird_status", return_value={"state": "established"}), \
+             mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"active_engine": "none", "running": False}):
+            ov = gw_diag.get_bypass_route_overview()
+        self.assertTrue(ov["tproxy_ready"])
+        self.assertEqual(len(ov["table_200"]), 1)
+        self.assertEqual(ov["bird"]["overview"], bird_overview)
+        self.assertEqual(ov["bird"]["status"]["state"], "established")
+        self.assertEqual(ov["proxy"]["active_engine"], "none")
+
+        # empty table 200 + no fwmark/lookup-200 rule + no engine -> not ready
+        with mock.patch.object(gw_common, "_run", side_effect=make_run(
+                [], [{"dst": "all", "priority": 0, "lookup": "main"}])), \
+             mock.patch.object(gw_bird, "get_bird_overview", return_value={}), \
+             mock.patch.object(metrics_logs_mgr, "read_bird_status", return_value={}), \
+             mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"active_engine": "none", "running": False}):
+            ov2 = gw_diag.get_bypass_route_overview()
+        self.assertFalse(ov2["tproxy_ready"])
+
+        # sing-box-ebpf running counts as ready even with empty routing tables
+        with mock.patch.object(gw_common, "_run", side_effect=make_run([], [])), \
+             mock.patch.object(gw_bird, "get_bird_overview", return_value={}), \
+             mock.patch.object(metrics_logs_mgr, "read_bird_status", return_value={}), \
+             mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                               return_value={"active_engine": "sing-box-ebpf", "running": True}):
+            ov3 = gw_diag.get_bypass_route_overview()
+        self.assertTrue(ov3["tproxy_ready"])
+
+        # malformed `ip -j` output degrades to empty lists without raising
+        with mock.patch.object(gw_common, "_run", side_effect=make_run([], [], malformed=True)), \
+             mock.patch.object(gw_bird, "get_bird_overview", return_value={}), \
+             mock.patch.object(metrics_logs_mgr, "read_bird_status", return_value={}), \
+             mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={}):
+            ov4 = gw_diag.get_bypass_route_overview()
+        self.assertEqual(ov4["ip_rules"], [])
+        self.assertEqual(ov4["table_200"], [])
+        self.assertEqual(ov4["main_routes"], [])
+
+        # main route list is capped at 100 entries
+        with mock.patch.object(gw_common, "_run", side_effect=make_run([], [], main_count=150)), \
+             mock.patch.object(gw_bird, "get_bird_overview", return_value={}), \
+             mock.patch.object(metrics_logs_mgr, "read_bird_status", return_value={}), \
+             mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={}):
+            ov5 = gw_diag.get_bypass_route_overview()
+        self.assertEqual(len(ov5["main_routes"]), 100)
+
+    # ------------------------------------------------------------------ web_system health
+    def test_get_cgroup_memory_budget(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            cg = td / "system.slice"
+            cg.mkdir()
+            u1 = cg / "appliance-web.service"
+            u1.mkdir()
+            (u1 / "memory.current").write_text("1048576\n", encoding="utf-8")
+            (u1 / "memory.max").write_text("67108864\n", encoding="utf-8")
+            (u1 / "memory.events").write_text("high 3\nlow 0\noom 1\noom_kill 2\n", encoding="utf-8")
+            u2 = cg / "sing-box.service"
+            u2.mkdir()
+            (u2 / "memory.current").write_text("20971520\n", encoding="utf-8")
+            (u2 / "memory.max").write_text("max\n", encoding="utf-8")
+            (u2 / "memory.events").write_text("oom_kill 0\n", encoding="utf-8")
+            meminfo = td / "meminfo"
+            meminfo.write_text("MemTotal:       16384000 kB\nMemFree:        1000 kB\nMemAvailable:  8192000 kB\n",
+                               encoding="utf-8")
+            fake_sv = mock.Mock(f_frsize=4096, f_bsize=4096, f_blocks=1000000, f_bavail=600000, f_bfree=700000)
+            with mock.patch.object(web_system, "CGROUP_SLICE_DIR", cg), \
+                 mock.patch.object(web_system, "PROC_MEMINFO_FILE", meminfo), \
+                 mock.patch.object(os, "statvfs", return_value=fake_sv):
+                b = web_system.get_cgroup_memory_budget()
+            host = b["host"]
+            self.assertEqual(host["total_bytes"], 16384000 * 1024)
+            self.assertEqual(host["available_bytes"], 8192000 * 1024)
+            self.assertEqual(host["used_bytes"], (16384000 - 8192000) * 1024)
+            self.assertEqual(host["used_pct"], 50.0)
+            self.assertEqual(len(b["tmpfs"]), 2)
+            self.assertEqual(b["tmpfs"][0]["path"], "/run/vm")
+            self.assertEqual(b["tmpfs"][0]["total_bytes"], 1000000 * 4096)
+            self.assertEqual(b["tmpfs"][0]["free_bytes"], 600000 * 4096)
+            svc = {s["unit"]: s for s in b["services"]}
+            aw = svc["appliance-web.service"]
+            self.assertTrue(aw["active"])
+            self.assertEqual(aw["current_bytes"], 1048576)
+            self.assertEqual(aw["max_bytes"], 67108864)
+            self.assertEqual(aw["pct"], 1.6)
+            self.assertEqual(aw["oom"], 1)
+            self.assertEqual(aw["oom_kill"], 2)
+            sb = svc["sing-box.service"]
+            self.assertTrue(sb["active"])
+            self.assertIsNone(sb["max_bytes"])
+            self.assertIsNone(sb["pct"])
+            # units without a cgroup directory degrade to inactive zeros
+            bird = svc["bird.service"]
+            self.assertFalse(bird["active"])
+            self.assertEqual(bird["current_bytes"], 0)
+            self.assertEqual(bird["pct"], None)
+            self.assertEqual(len(b["services"]), 6)
+
+    def test_get_runtime_degradations_all_blocks(self):
+        prof = self._profile()
+        prof["simple_routing"]["enabled"] = True
+        # mid/late group matching zero nodes (no `final` rescue) -> empty-group warn;
+        # the stock first 'auto' group is exempt (compile-time fallback semantics).
+        prof["urltest_groups"].append({
+            "tag": "extra-grp", "match_mode": "manual", "pattern": "", "exclude": "",
+            "manual_nodes": [], "mode": "http", "url": "https://www.gstatic.com/generate_204",
+            "interval": "5m", "tolerance": 50, "final": "",
+        })
+        with tempfile.TemporaryDirectory() as td:
+            bird_conf = Path(td) / "bird.conf"
+            bird_conf.write_text("", encoding="utf-8")
+            mem_budget = {
+                "host": {"total_bytes": 16 * 1024 ** 3, "available_bytes": 100 * 1024 * 1024,
+                         "used_bytes": 0, "used_pct": 0.0},
+                "tmpfs": [],
+                "services": [
+                    {"unit": "sing-box.service", "active": True, "current_bytes": 90,
+                     "max_bytes": 100, "pct": 90.0, "oom": 0, "oom_kill": 3},
+                    {"unit": "bird.service", "active": False, "current_bytes": 0,
+                     "max_bytes": None, "pct": None, "oom": 0, "oom_kill": 0},
+                ],
+            }
+            with mock.patch.object(pm_boot, "get_preload_status",
+                                   return_value={"tier2": "none", "bins": [], "images": [],
+                                                 "warnings": ["Tier 2 cache.tar.gz skipped: corrupt"]}), \
+                 mock.patch.object(metrics_logs_mgr, "read_boot_status",
+                                   return_value={"status": "degraded", "degraded": True, "message": "USB slow"}), \
+                 mock.patch.object(metrics_logs_mgr, "read_bird_status",
+                                   return_value={"available": True, "state": "stopped", "prefixes_exported": 0}), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"active_engine": "none", "running": False,
+                                                 "sing_box_installed": True, "mirage_rs_installed": False,
+                                                 "bpffs_mounted": True, "sb_ebpf_ready": True}), \
+                 mock.patch.object(persistence_mgr, "load_autostart",
+                                   return_value={"vms": [], "wg_clients": [], "proxy_engine": "sing-box"}), \
+                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof), \
+                 mock.patch.object(ota_mgr, "get_ota_status",
+                                   return_value={"signature_enforced": False, "pubkey_count": 0}), \
+                 mock.patch.object(web_system, "BIRD_CONF_FILE", bird_conf), \
+                 mock.patch.object(web_system, "get_cgroup_memory_budget", return_value=mem_budget):
+                degs = web_system.get_runtime_degradations()
+            by_id = {}
+            for d in degs:
+                by_id.setdefault(d["id"], []).append(d)
+            self.assertIn("preload-warn-1", by_id)
+            self.assertEqual(by_id["preload-warn-1"][0]["severity"], "warn")
+            self.assertEqual(by_id["preload-warn-1"][0]["tab"], "system")
+            self.assertEqual(by_id["preload-warn-1"][0]["subtab"], "sys-maint")
+            self.assertEqual(by_id["boot-degraded"][0]["severity"], "err")
+            self.assertEqual(by_id["boot-degraded"][0]["tab"], "system")
+            bird_d = by_id["bird-not-established"][0]
+            self.assertEqual(bird_d["severity"], "warn")
+            self.assertEqual((bird_d["tab"], bird_d["subtab"]), ("gateway", "gw-bird"))
+            proxy_d = by_id["proxy-not-running"][0]
+            self.assertEqual(proxy_d["severity"], "err")
+            self.assertEqual((proxy_d["tab"], proxy_d["subtab"]), ("gateway", "gw-proxy"))
+            self.assertIn("ota-sig-not-enforced", by_id)
+            self.assertEqual(by_id["ota-sig-not-enforced"][0]["severity"], "info")
+            self.assertEqual(by_id["ota-sig-not-enforced"][0]["subtab"], "sys-ota")
+            # empty urltest group (gateway/gw-simple); first 'auto' group exempt
+            self.assertNotIn("urltest-empty-auto", by_id)
+            empty_grp = [d for d in by_id.get("urltest-empty-extra-grp", []) if d["subtab"] == "gw-simple"]
+            self.assertTrue(empty_grp)
+            self.assertEqual(empty_grp[0]["severity"], "warn")
+            # memory: oom_kill err + pct>=85 warn + low available warn, all overview tab
+            oom_d = by_id["oom-kill-sing-box.service"][0]
+            self.assertEqual(oom_d["severity"], "err")
+            self.assertEqual(oom_d["tab"], "overview")
+            pct_d = by_id["mem-high-sing-box.service"][0]
+            self.assertEqual(pct_d["severity"], "warn")
+            self.assertEqual(pct_d["tab"], "overview")
+            self.assertIn("mem-low", by_id)
+            self.assertEqual(by_id["mem-low"][0]["severity"], "warn")
+            for d in degs:
+                self.assertIn(d["severity"], ("err", "warn", "info"))
+                self.assertIn("tab", d)
+                self.assertIn("subtab", d)
+
+    def test_get_runtime_degradations_clean_and_failing_block_isolation(self):
+        # clean fleet -> empty list
+        prof = self._profile()
+        healthy_budget = {
+            "host": {"total_bytes": 16 * 1024 ** 3, "available_bytes": 8 * 1024 ** 3,
+                     "used_bytes": 0, "used_pct": 0.0},
+            "tmpfs": [],
+            "services": [
+                {"unit": "appliance-web.service", "active": True, "current_bytes": 10,
+                 "max_bytes": 1000, "pct": 1.0, "oom": 0, "oom_kill": 0},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            bird_conf = Path(td) / "bird.conf"
+            bird_conf.write_text("", encoding="utf-8")
+            with mock.patch.object(pm_boot, "get_preload_status",
+                                   return_value={"tier2": "ok", "bins": [], "images": [], "warnings": []}), \
+                 mock.patch.object(metrics_logs_mgr, "read_boot_status",
+                                   return_value={"status": "ok", "degraded": False, "message": ""}), \
+                 mock.patch.object(metrics_logs_mgr, "read_bird_status",
+                                   return_value={"available": True, "state": "established", "prefixes_exported": 9}), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"active_engine": "sing-box", "running": True,
+                                                 "bpffs_mounted": True, "sb_ebpf_ready": True}), \
+                 mock.patch.object(persistence_mgr, "load_autostart",
+                                   return_value={"vms": [], "wg_clients": [], "proxy_engine": "sing-box"}), \
+                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof), \
+                 mock.patch.object(ota_mgr, "get_ota_status",
+                                   return_value={"signature_enforced": True, "pubkey_count": 1}), \
+                 mock.patch.object(web_system, "BIRD_CONF_FILE", bird_conf), \
+                 mock.patch.object(web_system, "get_cgroup_memory_budget", return_value=healthy_budget):
+                degs = web_system.get_runtime_degradations()
+            self.assertEqual(degs, [])
+        # a single exploding collector must not block the rest
+        with mock.patch.object(pm_boot, "get_preload_status", side_effect=RuntimeError("boom")), \
+             mock.patch.object(metrics_logs_mgr, "read_boot_status",
+                               return_value={"degraded": True, "message": "x"}), \
+             mock.patch.object(metrics_logs_mgr, "read_bird_status", return_value={}), \
+             mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"active_engine": "none", "running": False}), \
+             mock.patch.object(persistence_mgr, "load_autostart", return_value={"proxy_engine": ""}), \
+             mock.patch.object(gw_profile, "load_gateway_profile", side_effect=RuntimeError("nope")), \
+             mock.patch.object(ota_mgr, "get_ota_status", return_value={"signature_enforced": True}), \
+             mock.patch.object(web_system, "BIRD_CONF_FILE", Path("/nonexistent-bird.conf")), \
+             mock.patch.object(web_system, "get_cgroup_memory_budget", side_effect=RuntimeError("nope")):
+            degs = web_system.get_runtime_degradations()
+        ids = {d["id"] for d in degs}
+        self.assertIn("boot-degraded", ids)
+        self.assertNotIn("preload-warn-1", ids)
+
+    def test_get_system_health_cache_and_invalidate(self):
+        calls = {"deg": 0, "mb": 0}
+
+        def fake_deg():
+            calls["deg"] += 1
+            return [{"id": "x", "severity": "warn"}]
+
+        def fake_mb():
+            calls["mb"] += 1
+            return {"host": {}, "tmpfs": [], "services": []}
+
+        web_system.invalidate_status_cache()
+        with mock.patch.object(web_system, "get_runtime_degradations", fake_deg), \
+             mock.patch.object(web_system, "get_cgroup_memory_budget", fake_mb):
+            h1 = web_system.get_system_health()
+            self.assertEqual(set(h1.keys()), {"degradations", "memory_budget", "ts"})
+            self.assertIsInstance(h1["ts"], int)
+            h2 = web_system.get_system_health()
+            self.assertEqual((calls["deg"], calls["mb"]), (1, 1))  # cached within TTL
+            self.assertEqual(h2, h1)
+            h3 = web_system.get_system_health(force_refresh=True)
+            self.assertEqual((calls["deg"], calls["mb"]), (2, 2))  # force bypasses cache
+            web_system.invalidate_status_cache()
+            web_system.get_system_health()
+            self.assertEqual((calls["deg"], calls["mb"]), (3, 3))  # invalidation clears health cache
+            # returned payload is a deep copy (mutation cannot poison the cache)
+            h3["degradations"].append({"id": "poison"})
+            h4 = web_system.get_system_health()
+            self.assertEqual(len(h4["degradations"]), 1)
+
+    # ------------------------------------------------------------------ HTTP API matrix
+    def _http_req(self, port, method, path, headers=None, body=None):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            h = dict(headers or {})
+            data = None
+            if body is not None:
+                data = json.dumps(body).encode() if not isinstance(body, bytes) else body
+                h.setdefault("Content-Length", str(len(data)))
+                if not isinstance(body, bytes):
+                    h.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=data, headers=h)
+            r = conn.getresponse()
+            payload = json.loads(r.read().decode()) if r.getheader("Content-Type", "").startswith("application/json") else None
+            return r.status, payload
+        finally:
+            conn.close()
+
+    def test_diag_api_auth_matrix_and_payloads(self):
+        import threading
+        web = _load_appliance_web()
+        get_routes = (
+            "/api/system/health",
+            "/api/proxy/connections",
+            "/api/proxy/devices",
+            "/api/proxy/rulesets",
+            "/api/gateway/routes-overview",
+        )
+        post_routes = (
+            "/api/proxy/connections/close",
+            "/api/proxy/devices/alias",
+            "/api/proxy/routing/trace",
+            "/api/proxy/rulesets/sync",
+            "/api/proxy/select",
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            marker = td / "initialized"
+            store = td / "run" / "sessions.json"
+            httpd = web.ReusableThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(0))
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            saved = (web.INIT_MARKER, web_auth.SESSION_STORE, dict(web_auth.SESSIONS))
+            try:
+                web.INIT_MARKER = marker
+                web_auth.SESSION_STORE = store
+                web_auth.SESSIONS.clear()
+
+                # --- unauthenticated: every new route must be rejected (401) ---
+                marker.write_text("1")
+                for p in get_routes:
+                    st, _ = self._http_req(port, "GET", p)
+                    self.assertEqual(st, 401, f"unauth GET {p}")
+                for p in post_routes:
+                    st, _ = self._http_req(port, "POST", p, body=b"")
+                    self.assertEqual(st, 401, f"unauth POST {p}")
+
+                tok = web.create_session()
+                cookie = {"Cookie": f"appliance_sid={tok}"}
+
+                # --- authenticated: all routes return 200 JSON through mocks ---
+                with mock.patch.object(web_system, "get_system_health",
+                                       return_value={"degradations": [], "memory_budget": {}, "ts": 7}) as m_health, \
+                     mock.patch.object(gw_telemetry, "get_live_connections",
+                                       return_value={"connections": []}) as m_conns, \
+                     mock.patch.object(gw_telemetry, "list_lan_devices",
+                                       return_value={"devices": []}) as m_devices, \
+                     mock.patch.object(gw_diag, "get_ruleset_cache_status",
+                                       return_value={"dynamic_dir": "/x"}) as m_rulesets, \
+                     mock.patch.object(gw_diag, "get_bypass_route_overview",
+                                       return_value={"tproxy_ready": True}), \
+                     mock.patch.object(gw_telemetry, "close_connections",
+                                       return_value={"ok": True, "closed": 0}) as m_close, \
+                     mock.patch.object(gw_telemetry, "save_device_alias",
+                                       return_value={"aliases": {}}) as m_alias, \
+                     mock.patch.object(gw_diag, "trace_routing_target",
+                                       return_value={"target": "example.com", "kind": "domain"}) as m_trace, \
+                     mock.patch.object(gw_diag, "refresh_ruleset_cache",
+                                       return_value={"sync_result": {"ok": True}}) as m_sync, \
+                     mock.patch.object(gw_telemetry, "select_proxy_node",
+                                       return_value={"ok": True}) as m_select:
+                    st, payload = self._http_req(port, "GET", "/api/system/health?force=1", cookie)
+                    self.assertEqual(st, 200)
+                    self.assertIn("degradations", payload)
+                    m_health.assert_called_with(force_refresh=True)
+                    st, _ = self._http_req(port, "GET", "/api/system/health", cookie)
+                    self.assertEqual(st, 200)
+                    m_health.assert_called_with(force_refresh=False)
+
+                    st, payload = self._http_req(
+                        port, "GET",
+                        "/api/proxy/connections?q=chat&outbound=n-us&source_ip=192.168.1.5&limit=5&engine=sing-box",
+                        cookie)
+                    self.assertEqual(st, 200)
+                    m_conns.assert_called_with(engine="sing-box", q="chat", outbound="n-us",
+                                               source_ip="192.168.1.5", limit=5)
+
+                    st, _ = self._http_req(port, "GET", "/api/proxy/devices?engine=sing-box", cookie)
+                    self.assertEqual(st, 200)
+                    m_devices.assert_called_with(engine="sing-box")
+
+                    st, payload = self._http_req(port, "GET", "/api/proxy/rulesets?engine=sing-box", cookie)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(payload, {"dynamic_dir": "/x"})
+                    m_rulesets.assert_called_with(engine="sing-box")
+
+                    st, payload = self._http_req(port, "GET", "/api/gateway/routes-overview", cookie)
+                    self.assertEqual(st, 200)
+                    self.assertTrue(payload["tproxy_ready"])
+
+                    st, payload = self._http_req(port, "POST", "/api/proxy/connections/close",
+                                                 cookie, body={"id": "c1", "group_tag": "auto",
+                                                               "source_ip": "192.168.1.5",
+                                                               "all": False, "engine": "sing-box"})
+                    self.assertEqual(st, 200)
+                    m_close.assert_called_with(conn_id="c1", group_tag="auto", source_ip="192.168.1.5",
+                                               close_all=False, engine="sing-box")
+
+                    st, _ = self._http_req(port, "POST", "/api/proxy/devices/alias",
+                                           cookie, body={"key": "192.168.1.5", "alias": "TV", "note": "living room"})
+                    self.assertEqual(st, 200)
+                    m_alias.assert_called_with(key="192.168.1.5", alias="TV", note="living room")
+
+                    st, payload = self._http_req(port, "POST", "/api/proxy/routing/trace",
+                                                 cookie, body={"target": "example.com",
+                                                               "source_ip": "192.168.1.5", "engine": ""})
+                    self.assertEqual(st, 200)
+                    self.assertEqual(payload["kind"], "domain")
+                    m_trace.assert_called_with(target="example.com", source_ip="192.168.1.5", engine="")
+
+                    st, _ = self._http_req(port, "POST", "/api/proxy/rulesets/sync",
+                                           cookie, body={"engine": "sing-box"})
+                    self.assertEqual(st, 200)
+                    m_sync.assert_called_with(engine="sing-box")
+
+                    st, _ = self._http_req(port, "POST", "/api/proxy/select",
+                                           cookie, body={"group": "proxy", "node": "n-hk",
+                                                         "engine": "", "close_conns": True})
+                    self.assertEqual(st, 200)
+                    m_select.assert_called_with(group_tag="proxy", node_tag="n-hk", engine="",
+                                                close_conns=True)
+                    # close_conns omitted -> defaults to False
+                    st, _ = self._http_req(port, "POST", "/api/proxy/select",
+                                           cookie, body={"group": "proxy", "node": "n-us"})
+                    self.assertEqual(st, 200)
+                    m_select.assert_called_with(group_tag="proxy", node_tag="n-us", engine="",
+                                                close_conns=False)
+            finally:
+                httpd.shutdown()
+                th.join(timeout=5)
+                httpd.server_close()
+                web.INIT_MARKER, web_auth.SESSION_STORE, saved_sessions = saved
+                web_auth.SESSIONS.clear()
+                web_auth.SESSIONS.update(saved_sessions)
+
+    def test_diag_routes_source_scan(self):
+        src = (SBIN_DIR / "appliance-web").read_text(encoding="utf-8")
+        self.assertIn("import gw_diag", src)
+        for route in ("/api/system/health", "/api/proxy/connections", "/api/proxy/devices",
+                      "/api/proxy/rulesets", "/api/gateway/routes-overview",
+                      "/api/proxy/connections/close", "/api/proxy/devices/alias",
+                      "/api/proxy/routing/trace", "/api/proxy/rulesets/sync"):
+            idx = src.find(f'if path == "{route}":')
+            self.assertGreater(idx, -1, route)
+            block = src[idx:idx + 1400]
+            self.assertIn("self._require_auth()", block, route)
+            self.assertNotIn("_require_preinit_or_auth", block, route)
+        self.assertIn("gw_diag.trace_routing_target", src)
+        self.assertIn("gw_diag.get_ruleset_cache_status", src)
+        self.assertIn("gw_diag.refresh_ruleset_cache", src)
+        self.assertIn("gw_diag.get_bypass_route_overview", src)
+        self.assertIn("close_conns=bool(data.get(\"close_conns\", False))", src)
+
+
+class TestObservabilityAndRoutingUi(unittest.TestCase):
+    """Batch 3 (Layer 4): Overview degradations/cgroup memory budget, Gateway Activity
+    (trace/connections/LAN devices), Simple Routing device overrides / static DNS hosts /
+    ruleset cache, Smart Select backoff/stall/close toggles, and BIRD bypass overview."""
+
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
+    def test_observability_and_routing_html_ids_present(self):
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        self.assertNotIn("\r", html, "index.html must stay pure LF")
+        for hid in (
+            "ovDegradationsCard", "ovDegCount", "ovDegList",
+            "ovMemBudgetCard", "ovMemServicesGrid",
+            "sub-gw-activity", "gwTraceCard", "gwTraceTarget", "gwTraceSource", "btnGwTrace", "gwTraceResult",
+            "gwConnsCard", "gwConnSearch", "gwConnOutFilter", "gwConnSrcFilter",
+            "btnGwConnPause", "btnGwConnRefresh", "btnGwConnCloseAll", "gwConnsBody",
+            "gwDevicesCard", "btnGwDevRefresh", "gwDevicesBody", "modalDevAlias",
+            "srDevicesCard", "srDeviceCountPill", "btnSrAddDevice", "srDevicesBody", "modalSrDevice",
+            "srDnsHostsWrap", "srHostDomain", "srHostIps", "btnSrAddHost", "srDnsHostsList",
+            "srRulesetsCard", "btnSrRefreshRulesets", "btnSrSyncRulesets", "srRulesetsBody",
+            "ssBackoffEnabled", "ssStallTriggerEnabled", "ssCloseConnsOnSwitch",
+            "gwSelCloseConns", "birdBypassCard", "btnBirdBypassRefresh", "birdBypassBody",
+        ):
+            self.assertIn(f'id="{hid}"', html, f"index.html missing id={hid}")
+        self.assertIn('data-sub="gw-activity"', html)
+
+    def test_observability_and_routing_js_wiring(self):
+        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("\r", js, "app.js must stay pure LF")
+        for token in (
+            "/api/system/health",
+            "/api/proxy/connections",
+            "/api/proxy/connections/close",
+            "/api/proxy/devices",
+            "/api/proxy/devices/alias",
+            "/api/proxy/routing/trace",
+            "/api/proxy/rulesets",
+            "/api/proxy/rulesets/sync",
+            "/api/gateway/routes-overview",
+            '"gw-activity"',
+            "device_overrides",
+            "srDnsHostsDraft",
+            "ssBackoffEnabled",
+            "ssStallTriggerEnabled",
+            "ssCloseConnsOnSwitch",
+            "gwSelCloseConns",
+            "close_conns",
+        ):
+            self.assertIn(token, js, f"app.js missing {token}")
+
+    def test_observability_css_and_rose_pine_palette_clean(self):
+        css = (self.WEB_SHARE / "app.css").read_text(encoding="utf-8")
+        self.assertNotIn("\r", css, "app.css must stay pure LF")
+        for cls in (
+            ".ov-deg-list", ".ov-deg-item", ".ov-mem-grid", ".ov-mem-svc",
+            ".gw-trace-steps", ".gw-trace-step", ".bird-bypass-grid",
+            ".sr-dns-hosts-wrap", ".sr-dns-host-row", ".ss-pool-chip.is-backoff",
+        ):
+            self.assertIn(cls, css, f"app.css missing {cls}")
+        for legacy in ("#2563eb", "#3b82f6", "#0a0f17", "#10b981", "#ef4444", "#fca5a5"):
+            self.assertNotIn(legacy, css.lower(), f"app.css leaked legacy hex {legacy}")
+
+    def test_i18n_parity_and_zero_missing_html_js_keys(self):
+        import re as _re
+        i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("\r", i18n, "i18n.js must stay pure LF")
+        m_zh = _re.search(r"\bzh\s*:\s*\{", i18n)
+        m_en = _re.search(r"\ben\s*:\s*\{", i18n)
+        self.assertTrue(m_zh and m_en)
+        a, b = sorted([m_zh.start(), m_en.start()])
+        key_re = _re.compile(r"^\s*[\"']?([A-Za-z0-9_]+)[\"']?\s*:", _re.M)
+        k_first = set(key_re.findall(i18n[a:b])) - {"en", "zh"}
+        k_second = set(key_re.findall(i18n[b:])) - {"en", "zh"}
+        self.assertEqual(k_first ^ k_second, set(), "i18n EN/ZH parity broken")
+        used = set(_re.findall(r'data-i18n(?:-placeholder|-title)?="([a-zA-Z0-9_]+)"', html))
+        used |= set(_re.findall(r"""\bt\(\s*["']([a-zA-Z0-9_]+)["']\s*\)""", js))
+        used |= {"gw_conns_empty", "gw_conns_engine_stopped"}
+        self.assertEqual(sorted(used - k_first), [], "Missing EN keys referenced in HTML/JS")
+        self.assertEqual(sorted(used - k_second), [], "Missing ZH keys referenced in HTML/JS")
+
+
+class TestLogsPolicyAndDegradationI18n(unittest.TestCase):
+    """Batch A: degradation i18n key payloads, the volatile-journald / per-service
+    LogNamespace policy manager (logs_policy_mgr), namespace/since log query
+    filters, and the authenticated log policy/maintenance HTTP API routes."""
+
+    # ---------------------------------------------------------------- helpers
+    @staticmethod
+    def _profile():
+        prof = sb_profile.default_gateway_profile("sing-box")
+        prof["nodes"] = [
+            {"tag": "n-hk", "name": "HK 01", "enabled": True, "in_urltest": True,
+             "type": "shadowsocks", "server": "10.10.0.1", "server_port": 8388,
+             "method": "aes-256-gcm", "password": "s"},
+        ]
+        prof["urltest_groups"].append({
+            "tag": "extra-grp", "match_mode": "manual", "pattern": "", "exclude": "",
+            "manual_nodes": [], "mode": "http", "url": "https://www.gstatic.com/generate_204",
+            "interval": "5m", "tolerance": 50, "final": "",
+        })
+        return sb_profile.normalize_gateway_profile(prof)
+
+    @staticmethod
+    def _http_req(port, method, path, headers=None, body=None):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            h = dict(headers or {})
+            data = None
+            if body is not None:
+                data = json.dumps(body).encode() if not isinstance(body, bytes) else body
+                h.setdefault("Content-Length", str(len(data)))
+                if not isinstance(body, bytes):
+                    h.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=data, headers=h)
+            r = conn.getresponse()
+            payload = json.loads(r.read().decode()) if r.getheader("Content-Type", "").startswith("application/json") else None
+            return r.status, payload
+        finally:
+            conn.close()
+
+    # ------------------------------------------------- degradation i18n payloads
+    def test_runtime_degradations_carry_i18n_keys_and_params(self):
+        prof = self._profile()
+        mem_budget = {
+            "host": {"total_bytes": 16 * 1024 ** 3, "available_bytes": 100 * 1024 * 1024,
+                     "used_bytes": 0, "used_pct": 0.0},
+            "tmpfs": [],
+            "services": [
+                {"unit": "sing-box.service", "active": True, "current_bytes": 90,
+                 "max_bytes": 100, "pct": 90.0, "oom": 0, "oom_kill": 3},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            bird_conf = Path(td) / "bird.conf"
+            bird_conf.write_text("", encoding="utf-8")
+            with mock.patch.object(pm_boot, "get_preload_status",
+                                   return_value={"tier2": "none", "bins": [], "images": [],
+                                                 "warnings": ["Tier 2 cache.tar.gz skipped: corrupt"]}), \
+                 mock.patch.object(metrics_logs_mgr, "read_boot_status",
+                                   return_value={"status": "degraded", "degraded": True, "message": "USB slow"}), \
+                 mock.patch.object(metrics_logs_mgr, "read_bird_status",
+                                   return_value={"available": True, "state": "stopped", "prefixes_exported": 0}), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"active_engine": "none", "running": False,
+                                                 "bpffs_mounted": True, "sb_ebpf_ready": True}), \
+                 mock.patch.object(persistence_mgr, "load_autostart",
+                                   return_value={"vms": [], "wg_clients": [], "proxy_engine": "sing-box"}), \
+                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof), \
+                 mock.patch.object(ota_mgr, "get_ota_status",
+                                   return_value={"signature_enforced": False, "pubkey_count": 0}), \
+                 mock.patch.object(web_system, "BIRD_CONF_FILE", bird_conf), \
+                 mock.patch.object(web_system, "get_cgroup_memory_budget", return_value=mem_budget):
+                degs = web_system.get_runtime_degradations()
+        by_id = {}
+        for d in degs:
+            by_id.setdefault(d["id"], []).append(d)
+        self.assertTrue(degs)
+        for d in degs:
+            # legacy fields stay for backward compatibility
+            self.assertIsInstance(d.get("title"), str)
+            self.assertTrue(d["title"], d["id"])
+            self.assertIsInstance(d.get("detail"), str)
+            self.assertTrue(d["detail"], d["id"])
+            # new i18n triplet is always present and well-formed
+            self.assertIsInstance(d.get("title_key"), str)
+            self.assertTrue(d["title_key"], d["id"])
+            self.assertIsInstance(d.get("detail_key"), str)
+            self.assertTrue(d["detail_key"], d["id"])
+            self.assertIsInstance(d.get("params"), dict)
+        # per-collector key mappings
+        pw = by_id["preload-warn-1"][0]
+        self.assertEqual((pw["title_key"], pw["detail_key"]), ("ov_deg_preload_title", "ov_deg_preload_detail"))
+        self.assertEqual(pw["params"], {"message": "Tier 2 cache.tar.gz skipped: corrupt"})
+        bd = by_id["boot-degraded"][0]
+        self.assertEqual((bd["title_key"], bd["detail_key"]), ("ov_deg_boot_title", "ov_deg_boot_detail"))
+        self.assertEqual(bd["params"], {"message": "USB slow"})
+        br = by_id["bird-not-established"][0]
+        self.assertEqual((br["title_key"], br["detail_key"]), ("ov_deg_bird_title", "ov_deg_bird_detail"))
+        self.assertEqual(br["params"], {"state": "stopped", "prefixes": 0})
+        pr = by_id["proxy-not-running"][0]
+        self.assertEqual(pr["title_key"], "ov_deg_proxy_down_title")
+        self.assertEqual(pr["detail_key"], "ov_deg_proxy_down_autostart_detail")
+        self.assertEqual(pr["params"], {"engine": "sing-box"})
+        ut = by_id["urltest-empty-extra-grp"][0]
+        self.assertEqual((ut["title_key"], ut["detail_key"]),
+                         ("ov_deg_urltest_empty_title", "ov_deg_urltest_empty_detail"))
+        self.assertEqual(ut["params"], {"group": "extra-grp", "mode": "manual"})
+        ota = by_id["ota-sig-not-enforced"][0]
+        self.assertEqual((ota["title_key"], ota["detail_key"]),
+                         ("ov_deg_ota_unsigned_title", "ov_deg_ota_unsigned_detail"))
+        self.assertEqual(ota["params"], {})
+        oom = by_id["oom-kill-sing-box.service"][0]
+        self.assertEqual((oom["title_key"], oom["detail_key"]), ("ov_deg_oom_title", "ov_deg_oom_detail"))
+        self.assertEqual(oom["params"], {"unit": "sing-box.service", "oom_kill": 3, "oom": 0})
+        mh = by_id["mem-high-sing-box.service"][0]
+        self.assertEqual((mh["title_key"], mh["detail_key"]),
+                         ("ov_deg_mem_high_title", "ov_deg_mem_high_detail"))
+        self.assertEqual(mh["params"], {"unit": "sing-box.service", "pct": 90.0})
+        ml = by_id["mem-low"][0]
+        self.assertEqual((ml["title_key"], ml["detail_key"]),
+                         ("ov_deg_mem_low_title", "ov_deg_mem_low_detail"))
+        self.assertEqual(ml["params"], {"avail_mb": 100.0})
+
+    def test_boot_degraded_generic_key_when_message_empty(self):
+        prof = self._profile()
+        prof["urltest_groups"] = []
+        healthy_budget = {
+            "host": {"total_bytes": 16 * 1024 ** 3, "available_bytes": 8 * 1024 ** 3,
+                     "used_bytes": 0, "used_pct": 0.0},
+            "tmpfs": [],
+            "services": [],
+        }
+        with tempfile.TemporaryDirectory() as td:
+            bird_conf = Path(td) / "bird.conf"
+            bird_conf.write_text("", encoding="utf-8")
+            with mock.patch.object(pm_boot, "get_preload_status",
+                                   return_value={"warnings": []}), \
+                 mock.patch.object(metrics_logs_mgr, "read_boot_status",
+                                   return_value={"status": "", "message": "", "degraded": True}), \
+                 mock.patch.object(metrics_logs_mgr, "read_bird_status",
+                                   return_value={"available": True, "state": "established", "prefixes_exported": 9}), \
+                 mock.patch.object(metrics_logs_mgr, "read_proxy_status",
+                                   return_value={"active_engine": "none", "running": False}), \
+                 mock.patch.object(persistence_mgr, "load_autostart", return_value={"proxy_engine": ""}), \
+                 mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof), \
+                 mock.patch.object(ota_mgr, "get_ota_status",
+                                   return_value={"signature_enforced": True, "pubkey_count": 1}), \
+                 mock.patch.object(web_system, "BIRD_CONF_FILE", bird_conf), \
+                 mock.patch.object(web_system, "get_cgroup_memory_budget", return_value=healthy_budget):
+                degs = web_system.get_runtime_degradations()
+        ids = {d["id"]: d for d in degs}
+        self.assertEqual(set(ids), {"boot-degraded"})
+        bd = ids["boot-degraded"]
+        self.assertEqual(bd["title_key"], "ov_deg_boot_title")
+        self.assertEqual(bd["detail_key"], "ov_deg_boot_detail_generic")
+        self.assertEqual(bd["params"], {})
+        self.assertEqual(bd["detail"], "boot hydration reported degraded state")
+
+    # ------------------------------------------------- logs_policy_mgr: validation
+    def test_default_log_policy_and_validation_boundaries(self):
+        mgr = logs_policy_mgr
+        pol = mgr.default_log_policy()
+        self.assertEqual(pol["schema_version"], 1)
+        self.assertEqual(pol["global"]["max_size_mb"], 24)
+        self.assertEqual(pol["global"]["shard_size_mb"], 4)
+        self.assertEqual(pol["global"]["max_shards"], 16)
+        self.assertEqual(pol["global"]["max_level"], "info")
+        self.assertTrue(pol["global"]["compress"])
+        self.assertEqual(pol["services"], {})
+        # defaults round-trip through validation untouched
+        self.assertEqual(mgr.validate_log_policy(pol), pol)
+        # managed registry shape
+        self.assertEqual(list(mgr.MANAGED_LOG_SERVICES)[0], "sing-box")
+        self.assertEqual(len(mgr.MANAGED_LOG_SERVICES), 9)
+        for key, spec in mgr.MANAGED_LOG_SERVICES.items():
+            self.assertTrue(spec["unit"].endswith(".service"))
+            self.assertTrue(spec["namespace"].startswith("app-"))
+            self.assertEqual(len(spec["defaults"]), 3)
+        # happy path with one enabled service: omitted fields fall back to service defaults
+        raw = {
+            "global": {"max_size_mb": 32, "shard_size_mb": 4, "max_shards": 16,
+                       "rotate_interval": "1day", "retention": "7day", "max_level": "warning",
+                       "compress": False},
+            "services": {"sing-box": {"enabled": True}},
+        }
+        ok = mgr.validate_log_policy(raw)
+        rule = ok["services"]["sing-box"]
+        self.assertTrue(rule["enabled"])
+        self.assertEqual((rule["max_size_mb"], rule["shard_size_mb"], rule["max_shards"]), (16, 2, 8))
+        self.assertEqual(rule["rotate_interval"], "")
+        self.assertEqual(rule["retention"], "")
+        self.assertEqual(rule["max_level"], "info")
+        self.assertTrue(rule["compress"])
+        # RAM cap: exactly 256 MB passes, 320 MB rejected
+        mgr.validate_log_policy({"global": {"max_size_mb": 128},
+                                 "services": {"sing-box": {"enabled": True, "max_size_mb": 64},
+                                              "mirage-rs": {"enabled": True, "max_size_mb": 64}}})
+        with self.assertRaises(ValueError):
+            mgr.validate_log_policy({"global": {"max_size_mb": 128},
+                                     "services": {"sing-box": {"enabled": True, "max_size_mb": 64},
+                                                  "mirage-rs": {"enabled": True, "max_size_mb": 64},
+                                                  "appliance-web": {"enabled": True, "max_size_mb": 64}}})
+        # disabled services do not count against the cap
+        mgr.validate_log_policy({"global": {"max_size_mb": 128},
+                                 "services": {k: {"enabled": False, "max_size_mb": 64}
+                                              for k in ("sing-box", "mirage-rs", "appliance-web")}})
+        # shard > max rejected (global + service level)
+        with self.assertRaises(ValueError):
+            mgr.validate_log_policy({"global": {"max_size_mb": 4, "shard_size_mb": 8}})
+        with self.assertRaises(ValueError):
+            mgr.validate_log_policy({"services": {"bird": {"enabled": True, "max_size_mb": 2,
+                                                           "shard_size_mb": 4}}})
+        # unknown service / enum / range violations
+        with self.assertRaises(ValueError):
+            mgr.validate_log_policy({"services": {"nginx": {"enabled": True}}})
+        for bad in ({"rotate_interval": "2h"}, {"retention": "1month"}, {"max_level": "trace"},
+                    {"max_size_mb": 3}, {"max_size_mb": 129}, {"shard_size_mb": 33},
+                    {"max_shards": 1}, {"max_shards": 101}, {"compress": "yes"},
+                    {"max_size_mb": "24"}, {"max_size_mb": True}):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                mgr.validate_log_policy({"global": bad})
+        for bad in ({"max_size_mb": 65}, {"max_size_mb": 1}, {"max_shards": 51}, {"max_shards": 1},
+                    {"rotate_interval": "30m"}, {"retention": "30day"}, {"max_level": "panic"},
+                    {"shard_size_mb": 17}):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                mgr.validate_log_policy({"services": {"ssh": {"enabled": True, **bad}}})
+        # structural rejections
+        with self.assertRaises(ValueError):
+            mgr.validate_log_policy([])
+        with self.assertRaises(ValueError):
+            mgr.validate_log_policy({"global": "x"})
+        with self.assertRaises(ValueError):
+            mgr.validate_log_policy({"services": []})
+        with self.assertRaises(ValueError):
+            mgr.validate_log_policy({"services": {"ssh": "x"}})
+
+    def test_load_log_policy_falls_back_on_missing_or_corrupt(self):
+        with tempfile.TemporaryDirectory() as td:
+            pf = Path(td) / "log-policy.json"
+            with mock.patch.object(logs_policy_mgr, "LOG_POLICY_FILE", pf):
+                self.assertEqual(logs_policy_mgr.load_log_policy(), logs_policy_mgr.default_log_policy())
+                pf.write_text("{not json", encoding="utf-8")
+                self.assertEqual(logs_policy_mgr.load_log_policy(), logs_policy_mgr.default_log_policy())
+                pf.write_text(json.dumps({"global": {"max_size_mb": 999}, "services": {}}), encoding="utf-8")
+                self.assertEqual(logs_policy_mgr.load_log_policy(), logs_policy_mgr.default_log_policy())
+                good = logs_policy_mgr.validate_log_policy({"services": {"ssh": {"enabled": True}}})
+                pf.write_text(json.dumps(good), encoding="utf-8")
+                loaded = logs_policy_mgr.load_log_policy()
+                self.assertTrue(loaded["services"]["ssh"]["enabled"])
+
+    # ------------------------------------------------- logs_policy_mgr: rendering
+    def test_render_journald_conf_always_volatile(self):
+        txt = logs_policy_mgr.render_journald_conf(
+            {"max_size_mb": 16, "shard_size_mb": 2, "max_shards": 8,
+             "rotate_interval": "", "retention": "1day", "max_level": "err", "compress": False})
+        self.assertIn("[Journal]", txt)
+        self.assertIn("Storage=volatile", txt)
+        self.assertIn("RuntimeMaxUse=16M", txt)
+        self.assertIn("RuntimeMaxFileSize=2M", txt)
+        self.assertIn("RuntimeMaxFiles=8", txt)
+        self.assertIn("MaxFileSec=0", txt)
+        self.assertIn("MaxRetentionSec=1day", txt)
+        self.assertIn("MaxLevelStore=err", txt)
+        self.assertIn("Compress=no", txt)
+        txt2 = logs_policy_mgr.render_journald_conf({"max_size_mb": 4}, comment="hello")
+        self.assertTrue(txt2.startswith("# hello\n"))
+        self.assertIn("Storage=volatile", txt2)
+        self.assertIn("Compress=yes", txt2)
+        self.assertIn("MaxFileSec=0", txt2)
+
+    # ------------------------------------------------- logs_policy_mgr: files
+    def test_apply_log_policy_files_only_create_and_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            etc_systemd = root / "etc" / "systemd"
+            unit_dir = etc_systemd / "system"
+            with mock.patch.object(logs_policy_mgr, "ETC_SYSTEMD_DIR", etc_systemd), \
+                 mock.patch.object(logs_policy_mgr, "SYSTEMD_UNIT_DIR", unit_dir), \
+                 mock.patch.object(logs_policy_mgr, "JOURNALD_VOLATILE_CONF", root / "volatile.conf"):
+                policy = logs_policy_mgr.validate_log_policy({
+                    "global": {"max_size_mb": 24},
+                    "services": {"sing-box": {"enabled": True}, "ssh": {"enabled": False}},
+                })
+                res = logs_policy_mgr.apply_log_policy_files_only(policy)
+                # global volatile conf is always materialized
+                gconf = root / "volatile.conf"
+                self.assertTrue(gconf.is_file())
+                self.assertIn("Storage=volatile", gconf.read_text(encoding="utf-8"))
+                self.assertIn(str(gconf), res["written"])
+                # enabled service: instance conf + LogNamespace drop-in
+                ns_conf = etc_systemd / "journald@app-sing-box.conf"
+                dropin = unit_dir / "sing-box.service.d" / "90-appliance-log-policy.conf"
+                self.assertTrue(ns_conf.is_file())
+                self.assertIn("Storage=volatile", ns_conf.read_text(encoding="utf-8"))
+                self.assertEqual(dropin.read_text(encoding="utf-8"),
+                                 "[Service]\nLogNamespace=app-sing-box\n")
+                # stale files of a disabled service are cleaned, foreign drop-ins survive
+                stale_ns = etc_systemd / "journald@app-ssh.conf"
+                stale_d = unit_dir / "ssh.service.d"
+                stale_d.mkdir(parents=True)
+                stale_ns.write_text("stale", encoding="utf-8")
+                (stale_d / "90-appliance-log-policy.conf").write_text("stale", encoding="utf-8")
+                (stale_d / "oom.conf").write_text("[Service]\nOOMScoreAdjust=-500\n", encoding="utf-8")
+                res2 = logs_policy_mgr.apply_log_policy_files_only(policy)
+                self.assertFalse(stale_ns.exists())
+                self.assertFalse((stale_d / "90-appliance-log-policy.conf").exists())
+                self.assertTrue((stale_d / "oom.conf").is_file())  # non-empty dir must survive
+                self.assertTrue(stale_d.is_dir())
+                self.assertIn(str(stale_ns), res2["removed"])
+                # flip sing-box off: drop-in removed and empty .d dir pruned
+                policy["services"]["sing-box"]["enabled"] = False
+                logs_policy_mgr.apply_log_policy_files_only(policy)
+                self.assertFalse(ns_conf.exists())
+                self.assertFalse(dropin.exists())
+                self.assertFalse((unit_dir / "sing-box.service.d").exists())
+
+    # ------------------------------------------------- logs_policy_mgr: RAM scan
+    def test_scan_journal_ram_usage_buckets(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            jdir = root / "journal"
+            mid = "0123456789abcdef0123456789abcdef"
+            mid_file = root / "machine-id"
+            mid_file.write_text(mid + "\n", encoding="utf-8")
+            dflt = jdir / mid
+            nsdir = jdir / f"{mid}.app-sing-box"
+            other = jdir / "unrelated-dir"
+            for d in (dflt, nsdir, other):
+                d.mkdir(parents=True)
+            (dflt / "system.journal").write_bytes(b"x" * 1000)
+            (dflt / "system@aaaa.journal").write_bytes(b"x" * 2000)
+            (dflt / "notes.txt").write_bytes(b"ignored")
+            (nsdir / "sing-box.journal").write_bytes(b"x" * 500)
+            (nsdir / "sing-box@bbbb.journal").write_bytes(b"x" * 1500)
+            (other / "junk.journal").write_bytes(b"x" * 9999)
+            with mock.patch.object(logs_policy_mgr, "RUN_JOURNAL_DIR", jdir), \
+                 mock.patch.object(logs_policy_mgr, "MACHINE_ID_FILE", mid_file):
+                usage = logs_policy_mgr.scan_journal_ram_usage()
+            self.assertEqual(set(usage["by_namespace"]), {"default", "app-sing-box"})
+            d = usage["by_namespace"]["default"]
+            self.assertEqual(d["total_shards"], 2)
+            self.assertEqual(d["active_shards"], 1)
+            self.assertEqual(d["archived_shards"], 1)
+            self.assertEqual(d["logical_bytes"], 3000)
+            self.assertGreaterEqual(d["used_bytes"], 3000)
+            self.assertGreater(d["oldest_ts"], 0)
+            self.assertGreaterEqual(d["newest_ts"], d["oldest_ts"])
+            n = usage["by_namespace"]["app-sing-box"]
+            self.assertEqual(n["total_shards"], 2)
+            self.assertEqual(n["active_shards"], 1)
+            self.assertEqual(n["archived_shards"], 1)
+            self.assertEqual(usage["total_shards"], 4)
+            self.assertGreaterEqual(usage["total_used_bytes"], 5000)
+            # missing machine-id: any <32-hex> dir maps to default, <32-hex>.<ns> to its namespace
+            mid_file.unlink()
+            fake = jdir / ("a" * 32)
+            fake.mkdir()
+            (fake / "system.journal").write_bytes(b"x" * 10)
+            with mock.patch.object(logs_policy_mgr, "RUN_JOURNAL_DIR", jdir), \
+                 mock.patch.object(logs_policy_mgr, "MACHINE_ID_FILE", root / "missing-machine-id"):
+                usage2 = logs_policy_mgr.scan_journal_ram_usage()
+            self.assertEqual(set(usage2["by_namespace"]),
+                             {"default", "app-sing-box"})  # "unrelated-dir" still skipped
+            self.assertEqual(usage2["by_namespace"]["default"]["total_shards"], 3)
+            # empty / missing journal dir degrades to zeros
+            with mock.patch.object(logs_policy_mgr, "RUN_JOURNAL_DIR", root / "nope"), \
+                 mock.patch.object(logs_policy_mgr, "MACHINE_ID_FILE", root / "missing-machine-id"):
+                usage3 = logs_policy_mgr.scan_journal_ram_usage()
+            self.assertEqual(usage3, {"by_namespace": {}, "total_used_bytes": 0, "total_shards": 0})
+
+    # ------------------------------------------------- logs_policy_mgr: maintenance
+    def test_run_log_maintenance_builds_journalctl_commands(self):
+        calls = []
+        fake_sub = mock.Mock()
+
+        def fake_run(cmd, **kwargs):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "ok", "")
+
+        fake_sub.run.side_effect = fake_run
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            with mock.patch.object(logs_policy_mgr, "subprocess", fake_sub), \
+                 mock.patch.object(logs_policy_mgr, "RUN_JOURNAL_DIR", root / "no-journal"), \
+                 mock.patch.object(logs_policy_mgr, "MACHINE_ID_FILE", root / "no-machine-id"), \
+                 mock.patch.object(logs_policy_mgr, "get_log_storage_overview",
+                                   return_value={"summary": {"storage_mode": "volatile"}}):
+                res = logs_policy_mgr.run_log_maintenance("default", "rotate")
+                self.assertTrue(res["ok"])
+                self.assertEqual((res["target"], res["action"]), ("default", "rotate"))
+                self.assertEqual(res["overview"]["summary"]["storage_mode"], "volatile")
+                self.assertEqual(calls, [["journalctl", "--rotate"]])
+                calls.clear()
+                # specific managed namespace -> --namespace=<ns>
+                res = logs_policy_mgr.run_log_maintenance("app-sing-box", "vacuum_size", 8)
+                self.assertEqual(calls, [["journalctl", "--namespace=app-sing-box", "--vacuum-size=8M"]])
+                calls.clear()
+                logs_policy_mgr.run_log_maintenance("default", "vacuum_files", 3)
+                self.assertEqual(calls, [["journalctl", "--vacuum-files=3"]])
+                calls.clear()
+                # "all" with nothing in RAM -> default only
+                logs_policy_mgr.run_log_maintenance("all", "rotate")
+                self.assertEqual(calls, [["journalctl", "--rotate"]])
+                calls.clear()
+                # "all" fans out to default + every namespace present in RAM
+                jdir = root / "journal"
+                fake_mid = "b" * 32
+                (jdir / fake_mid).mkdir(parents=True)
+                (jdir / f"{fake_mid}.app-bird").mkdir(parents=True)
+                (jdir / "garbage").mkdir()
+                with mock.patch.object(logs_policy_mgr, "RUN_JOURNAL_DIR", jdir), \
+                     mock.patch.object(logs_policy_mgr, "MACHINE_ID_FILE", root / "no-machine-id"):
+                    logs_policy_mgr.run_log_maintenance("all", "rotate")
+                self.assertEqual(calls, [["journalctl", "--rotate"],
+                                         ["journalctl", "--namespace=app-bird", "--rotate"]])
+                calls.clear()
+                # clear: rotate, then vacuum-files=1, falling back to vacuum-size=1M
+                def fail_files_vacuum(cmd, **kwargs):
+                    calls.append(list(cmd))
+                    if "--vacuum-files=1" in cmd:
+                        return subprocess.CompletedProcess(cmd, 1, "", "vacuum failed")
+                    return subprocess.CompletedProcess(cmd, 0, "ok", "")
+                fake_sub.run.side_effect = fail_files_vacuum
+                res = logs_policy_mgr.run_log_maintenance("default", "clear")
+                self.assertTrue(res["ok"])
+                self.assertEqual(calls, [["journalctl", "--rotate"],
+                                         ["journalctl", "--vacuum-files=1"],
+                                         ["journalctl", "--vacuum-size=1M"]])
+                calls.clear()
+                fake_sub.run.side_effect = fake_run
+                # validation: bad target / action / values
+                for bad in (("nope", "rotate", None), ("default", "wipe", None),
+                            ("default", "vacuum_size", 0), ("default", "vacuum_size", 257),
+                            ("default", "vacuum_size", "abc"), ("default", "vacuum_size", None),
+                            ("default", "vacuum_files", 0), ("default", "vacuum_files", 101)):
+                    with self.assertRaises(ValueError, msg=repr(bad)):
+                        logs_policy_mgr.run_log_maintenance(*bad)
+                self.assertEqual(calls, [])  # rejected calls never reach journalctl
+
+    # ------------------------------------------------- logs_policy_mgr: restart
+    def test_restart_managed_service(self):
+        # appliance-web is restarted via a detached systemd-run timer (deferred)
+        fake_sub = mock.Mock()
+        fake_sub.run.return_value = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(logs_policy_mgr, "subprocess", fake_sub):
+            res = logs_policy_mgr.restart_managed_service("appliance-web")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["deferred"])
+            args = fake_sub.run.call_args[0][0]
+            self.assertEqual(args[:3], ["systemd-run", "--on-active=1s", "--unit=appliance-web-logns-restart"])
+            self.assertIn("systemctl", args)
+            self.assertIn("appliance-web.service", args)
+        # systemd-run unavailable -> graceful --no-block fallback
+        fake_sub = mock.Mock()
+        fake_sub.run.side_effect = FileNotFoundError("no systemd-run")
+        with mock.patch.object(logs_policy_mgr, "subprocess", fake_sub):
+            res = logs_policy_mgr.restart_managed_service("appliance-web")
+            self.assertTrue(res["deferred"])
+            fake_sub.Popen.assert_called_once()
+            self.assertEqual(fake_sub.Popen.call_args[0][0][:3],
+                             ["systemctl", "restart", "--no-block"])
+        # regular service: synchronous restart + overview; clean failure -> RuntimeError
+        fake_sub = mock.Mock()
+        fake_sub.run.return_value = subprocess.CompletedProcess([], 0, "", "")
+        with mock.patch.object(logs_policy_mgr, "subprocess", fake_sub), \
+             mock.patch.object(logs_policy_mgr, "get_log_storage_overview", return_value={"summary": {}}):
+            res = logs_policy_mgr.restart_managed_service("sing-box")
+            self.assertFalse(res["deferred"])
+            self.assertEqual(res["unit"], "sing-box.service")
+            self.assertIn("overview", res)
+            self.assertEqual(fake_sub.run.call_args[0][0], ["systemctl", "restart", "sing-box.service"])
+        fake_sub = mock.Mock()
+        fake_sub.run.return_value = subprocess.CompletedProcess([], 1, "", "Job failed")
+        with mock.patch.object(logs_policy_mgr, "subprocess", fake_sub):
+            with self.assertRaises(RuntimeError):
+                logs_policy_mgr.restart_managed_service("bird")
+        with self.assertRaises(ValueError):
+            logs_policy_mgr.restart_managed_service("nginx")
+
+    # ------------------------------------------------- logs_policy_mgr: save/apply
+    def test_save_and_apply_log_policy_roundtrip(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            policy_file = root / "log-policy.json"
+            etc_systemd = root / "etc" / "systemd"
+            unit_dir = etc_systemd / "system"
+            fake_sub = mock.Mock()
+            fake_sub.run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(logs_policy_mgr, "LOG_POLICY_FILE", policy_file), \
+                 mock.patch.object(logs_policy_mgr, "ETC_SYSTEMD_DIR", etc_systemd), \
+                 mock.patch.object(logs_policy_mgr, "SYSTEMD_UNIT_DIR", unit_dir), \
+                 mock.patch.object(logs_policy_mgr, "JOURNALD_VOLATILE_CONF", root / "volatile.conf"), \
+                 mock.patch.object(logs_policy_mgr, "RUN_JOURNAL_DIR", root / "no-journal"), \
+                 mock.patch.object(logs_policy_mgr, "MACHINE_ID_FILE", root / "no-machine-id"), \
+                 mock.patch.object(logs_policy_mgr, "get_service_live_namespace",
+                                   return_value={"active": False, "active_state": "", "live_namespace": ""}), \
+                 mock.patch.object(persistence_mgr, "CONFIG_LOCK_FILE", root / "config.lock"), \
+                 mock.patch.object(logs_policy_mgr, "subprocess", fake_sub):
+                res = logs_policy_mgr.save_and_apply_log_policy({
+                    "global": {"max_size_mb": 24},
+                    "services": {"sing-box": {"enabled": True}},
+                })
+            self.assertTrue(res["saved"])
+            self.assertEqual(res["restart_pending_services"], [])
+            self.assertEqual(len(res["services"]), 9)
+            self.assertEqual(res["summary"]["storage_mode"], "volatile")
+            self.assertTrue(policy_file.is_file())
+            saved = json.loads(policy_file.read_text(encoding="utf-8"))
+            self.assertTrue(saved["services"]["sing-box"]["enabled"])
+            ns_conf = etc_systemd / "journald@app-sing-box.conf"
+            dropin = unit_dir / "sing-box.service.d" / "90-appliance-log-policy.conf"
+            self.assertTrue(ns_conf.is_file())
+            self.assertIn("Storage=volatile", ns_conf.read_text(encoding="utf-8"))
+            self.assertIn("LogNamespace=app-sing-box", dropin.read_text(encoding="utf-8"))
+            # invalid payload is rejected before anything is written
+            with self.assertRaises(ValueError):
+                logs_policy_mgr.save_and_apply_log_policy({"services": {"nginx": {"enabled": True}}})
+
+    # ------------------------------------------------- metrics_logs_mgr.query_logs
+    def test_query_logs_namespace_and_since_filters(self):
+        captured = {}
+
+        def fake_run(cmd, timeout=8):
+            captured["cmd"] = list(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "line one\nline two\n", "")
+
+        with mock.patch.object(metrics_logs_mgr, "_run", side_effect=fake_run):
+            res = metrics_logs_mgr.query_logs(namespace="all", since="all")
+            self.assertIn("--namespace=*", captured["cmd"])
+            self.assertNotIn("--since", captured["cmd"])
+            self.assertEqual((res["since"], res["namespace"]), ("all", "all"))
+            self.assertEqual(res["line_count"], 2)
+            self.assertEqual(res["content"], "line one\nline two\n")
+            res = metrics_logs_mgr.query_logs(namespace="default", since="1h")
+            self.assertNotIn("--namespace", captured["cmd"])
+            self.assertNotIn("--namespace=*", captured["cmd"])
+            self.assertEqual(captured["cmd"][captured["cmd"].index("--since") + 1], "1 hour ago")
+            res = metrics_logs_mgr.query_logs(namespace="app-sing-box", since="6h")
+            idx = captured["cmd"].index("--namespace")
+            self.assertEqual(captured["cmd"][idx + 1], "app-sing-box")
+            self.assertEqual(captured["cmd"][captured["cmd"].index("--since") + 1], "6 hours ago")
+            self.assertEqual((res["since"], res["namespace"]), ("6h", "app-sing-box"))
+            # appliance-smart-select unit mapping
+            metrics_logs_mgr.query_logs(unit="appliance-smart-select")
+            self.assertIn("appliance-smart-select.service", captured["cmd"])
+            # None / empty inputs normalize to defaults
+            res = metrics_logs_mgr.query_logs(since=None, namespace=None)
+            self.assertEqual((res["since"], res["namespace"]), ("all", "all"))
+            # response contract (legacy keys preserved)
+            self.assertEqual(set(res), {"unit", "priority", "since", "namespace", "lines",
+                                        "line_count", "content"})
+            # bad namespace / since rejected
+            with self.assertRaises(ValueError):
+                metrics_logs_mgr.query_logs(namespace="bogus-ns")
+            with self.assertRaises(ValueError):
+                metrics_logs_mgr.query_logs(since="90d")
+            # empty journal -> placeholder + zero line_count
+            with mock.patch.object(metrics_logs_mgr, "_run",
+                                   return_value=subprocess.CompletedProcess([], 0, "", "")):
+                res = metrics_logs_mgr.query_logs()
+            self.assertEqual(res["line_count"], 0)
+            self.assertEqual(res["content"], "(no matching log entries)")
+
+    # ------------------------------------------------- HTTP API integration
+    def test_logs_policy_api_auth_and_payloads(self):
+        import threading
+        web = _load_appliance_web()
+        get_routes = ("/api/logs/policy",)
+        post_routes = ("/api/logs/policy", "/api/logs/maintenance", "/api/logs/policy/restart-unit")
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            marker = td / "initialized"
+            store = td / "run" / "sessions.json"
+            httpd = web.ReusableThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(0))
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            saved = (web.INIT_MARKER, web_auth.SESSION_STORE, dict(web_auth.SESSIONS))
+            try:
+                web.INIT_MARKER = marker
+                web_auth.SESSION_STORE = store
+                web_auth.SESSIONS.clear()
+                marker.write_text("1")
+
+                # --- unauthenticated: every log route must be rejected (401) ---
+                for p in get_routes:
+                    st, _ = self._http_req(port, "GET", p)
+                    self.assertEqual(st, 401, f"unauth GET {p}")
+                for p in post_routes:
+                    st, _ = self._http_req(port, "POST", p, body=b"")
+                    self.assertEqual(st, 401, f"unauth POST {p}")
+                st, _ = self._http_req(port, "GET", "/api/logs?since=1h&namespace=app-sing-box")
+                self.assertEqual(st, 401)
+
+                tok = web.create_session()
+                cookie = {"Cookie": f"appliance_sid={tok}"}
+
+                overview = {"policy": {}, "summary": {"storage_mode": "volatile"}, "services": []}
+                with mock.patch.object(logs_policy_mgr, "get_log_storage_overview",
+                                       return_value=overview) as m_get, \
+                     mock.patch.object(logs_policy_mgr, "save_and_apply_log_policy",
+                                       return_value={"saved": True, "restart_pending_services": []}) as m_save, \
+                     mock.patch.object(logs_policy_mgr, "run_log_maintenance",
+                                       return_value={"ok": True, "target": "all",
+                                                     "action": "rotate"}) as m_maint, \
+                     mock.patch.object(logs_policy_mgr, "restart_managed_service",
+                                       return_value={"ok": True, "deferred": True}) as m_restart, \
+                     mock.patch.object(metrics_logs_mgr, "query_logs",
+                                       return_value={"unit": "all", "content": "x"}) as m_qlogs:
+                    # GET /api/logs/policy
+                    st, payload = self._http_req(port, "GET", "/api/logs/policy", cookie)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(payload, overview)
+                    m_get.assert_called_once()
+
+                    # POST /api/logs/policy (save + apply)
+                    st, payload = self._http_req(port, "POST", "/api/logs/policy", cookie,
+                                                 body={"global": {"max_size_mb": 32}, "services": {}})
+                    self.assertEqual(st, 200)
+                    m_save.assert_called_once()
+                    self.assertEqual(m_save.call_args[0][0]["global"]["max_size_mb"], 32)
+                    # invalid policy body -> 400
+                    m_save.side_effect = ValueError("Unknown managed log service: nginx")
+                    st, _ = self._http_req(port, "POST", "/api/logs/policy", cookie,
+                                           body={"services": {"nginx": {"enabled": True}}})
+                    self.assertEqual(st, 400)
+                    m_save.side_effect = None
+                    m_save.return_value = {"saved": True}
+                    # malformed JSON body -> 400 (global E-11 auth-before-parse gate)
+                    st, _ = self._http_req(port, "POST", "/api/logs/policy", cookie, body=b"{bad json")
+                    self.assertEqual(st, 400)
+
+                    # POST /api/logs/maintenance
+                    st, payload = self._http_req(port, "POST", "/api/logs/maintenance", cookie,
+                                                 body={"target": "all", "action": "rotate"})
+                    self.assertEqual(st, 200)
+                    self.assertEqual(m_maint.call_args[0], ("all", "rotate", None))
+                    st, payload = self._http_req(port, "POST", "/api/logs/maintenance", cookie,
+                                                 body={"target": "app-sing-box", "action": "vacuum_size",
+                                                       "value": 8})
+                    self.assertEqual(st, 200)
+                    self.assertEqual(m_maint.call_args[0], ("app-sing-box", "vacuum_size", 8))
+                    m_maint.side_effect = ValueError("Unsupported log maintenance target: nope")
+                    st, _ = self._http_req(port, "POST", "/api/logs/maintenance", cookie,
+                                           body={"target": "nope", "action": "rotate"})
+                    self.assertEqual(st, 400)
+                    m_maint.side_effect = None
+
+                    # POST /api/logs/policy/restart-unit
+                    st, payload = self._http_req(port, "POST", "/api/logs/policy/restart-unit", cookie,
+                                                 body={"service": "sing-box"})
+                    self.assertEqual(st, 200)
+                    m_restart.assert_called_with("sing-box")
+                    m_restart.side_effect = RuntimeError("systemctl restart failed")
+                    st, _ = self._http_req(port, "POST", "/api/logs/policy/restart-unit", cookie,
+                                           body={"service": "sing-box"})
+                    self.assertEqual(st, 500)
+                    m_restart.side_effect = ValueError("Unknown managed log service: nginx")
+                    st, _ = self._http_req(port, "POST", "/api/logs/policy/restart-unit", cookie,
+                                           body={"service": "nginx"})
+                    self.assertEqual(st, 400)
+                    m_restart.side_effect = None
+
+                    # GET /api/logs passthrough of since/namespace query params
+                    st, payload = self._http_req(port, "GET", "/api/logs?since=1h&namespace=app-sing-box", cookie)
+                    self.assertEqual(st, 200)
+                    kwargs = m_qlogs.call_args[1]
+                    self.assertEqual(kwargs["since"], "1h")
+                    self.assertEqual(kwargs["namespace"], "app-sing-box")
+                    # invalid since -> 400 via query_logs ValueError
+                    m_qlogs.side_effect = ValueError("Unsupported since filter: 90d")
+                    st, _ = self._http_req(port, "GET", "/api/logs?since=90d", cookie)
+                    self.assertEqual(st, 400)
+                    m_qlogs.side_effect = None
+                    # download route also receives since/namespace
+                    st, _ = self._http_req(port, "GET", "/api/logs/download?since=24h&namespace=default", cookie)
+                    self.assertEqual(st, 200)
+                    kwargs = m_qlogs.call_args[1]
+                    self.assertEqual(kwargs["since"], "24h")
+                    self.assertEqual(kwargs["namespace"], "default")
+            finally:
+                httpd.shutdown()
+                th.join(timeout=5)
+                httpd.server_close()
+                web.INIT_MARKER, web_auth.SESSION_STORE, saved_sessions = saved
+                web_auth.SESSIONS.clear()
+                web_auth.SESSIONS.update(saved_sessions)
+
+    # ------------------------------------------------- Batch B: frontend UI
+    def test_batch_b_html_ids_present_and_legacy_removed(self):
+        html = (REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web/index.html").read_text(encoding="utf-8")
+        self.assertNotIn("\r", html, "index.html must stay pure LF")
+        for hid in (
+            "modalWebTerminal", "modalWebTerminalDialog", "termStatusBadge", "termTargetSel",
+            "btnConnectTerm", "btnDisconnectTerm", "btnTermMaximize", "btnTermClose",
+            "termContainer", "termKeysBar", "termLiveDot", "btnQuickTerm", "btnMobileTerm",
+            "modalLogPolicy", "modalLogPolicyTitle", "lpServiceKey", "lpEnabled", "lpMaxMb",
+            "lpShardMb", "lpMaxShards", "lpRotate", "lpRetention", "lpLevel", "lpCompress",
+            "lpBudgetHint", "lpModalMsg", "btnCancelLogPolicyModal", "btnSaveServiceLogPolicy",
+            "btnCloseLogPolicyModal",
+            "sub-con-logs", "sub-con-log-policy", "logsSummaryStrip", "logsSumUsed",
+            "logsSumBudget", "logsSumShards", "logsSumIsolated", "btnGoLogPolicy",
+            "logLiveTail", "logWrapToggle", "btnCopyLogs", "btnRefreshLogs", "btnDownloadLogs",
+            "logUnit", "logNamespace", "logPriority", "logSince", "logLines", "logQuery",
+            "logMetaLine", "logViewer",
+            "logBudgetCard", "logStorageModeBadge", "btnLogRotateAll", "btnLogClearAll",
+            "logBudgetText", "logBudgetBar",
+            "logGlobalPolicyCard", "logGlobalUsage", "btnLogRotateDefault", "btnLogClearDefault",
+            "btnSaveLogGlobal", "logGlobMaxMb", "logGlobShardMb", "logGlobMaxShards",
+            "logGlobRotate", "logGlobRetention", "logGlobLevel", "logGlobCompress", "logPolicyMsg",
+            "logServicesPolicyCard", "btnRefreshLogPolicy", "logServicesPolicyTable",
+            "logServicesPolicyBody",
+        ):
+            self.assertIn(f'id="{hid}"', html, f"index.html missing id={hid}")
+        self.assertNotIn('id="sub-con-term"', html, "legacy inline terminal subtab must be gone")
+        self.assertIn('data-sub="con-logs"', html)
+        self.assertIn('data-sub="con-log-policy"', html)
+        self.assertIn('data-i18n="nav_console"', html)
+        # the log explorer exposes every managed namespace + the smart-select unit
+        for ns in ("app-sing-box", "app-mirage-rs", "app-web", "app-smart-select", "app-bird",
+                   "app-libvirtd", "app-nftables", "app-networkd", "app-ssh"):
+            self.assertIn(f'<option value="{ns}">', html, f"index.html missing namespace option {ns}")
+        self.assertIn('<option value="appliance-smart-select">appliance-smart-select</option>', html)
+
+    def test_batch_b_app_js_wiring(self):
+        js = (REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web/app.js").read_text(encoding="utf-8")
+        self.assertNotIn("\r", js, "app.js must stay pure LF")
+        for token in (
+            "/api/logs/policy",
+            "/api/logs/maintenance",
+            "/api/logs/policy/restart-unit",
+            "openTerminalModal",
+            "closeTerminalModal",
+            "isTerminalModalOpen",
+            "updateTermStatusUi",
+            "renderLogPolicyOverview",
+            "openLogPolicyModal",
+            "restartLogService",
+            "runLogMaint",
+            "title_key",
+            "detail_key",
+            "i18nKeyExists",
+        ):
+            self.assertIn(token, js, f"app.js missing {token}")
+        # xterm Escape/Tab passthrough guards: the terminal modal must not
+        # swallow Escape (vim/less) or Tab (shell completion) while focused.
+        self.assertGreaterEqual(js.count('activeModalId === "modalWebTerminal" && _inXterm'), 2)
+        self.assertIn('closest(".xterm")', js)
+        # Alt+T global toggle for the terminal modal
+        self.assertIn('e.key.toLowerCase() === "t"', js)
+
+    def test_batch_b_css_classes_and_palette(self):
+        css = (REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web/app.css").read_text(encoding="utf-8")
+        self.assertNotIn("\r", css, "app.css must stay pure LF")
+        for cls in (
+            ".term-quick-btn", ".term-btn-dot", ".modal-dialog.modal-terminal",
+            ".is-maximized", ".term-modal-head", ".logs-summary-strip",
+            ".logs-summary-item", ".log-filter-grid", ".log-viewer.is-wrap",
+            ".log-viewer.is-nowrap", ".log-policy-rule-pill",
+        ):
+            self.assertIn(cls, css, f"app.css missing {cls}")
+        for legacy in ("#2563eb", "#3b82f6", "#0a0f17", "#10b981", "#ef4444", "#fca5a5"):
+            self.assertNotIn(legacy, css.lower(), f"app.css leaked legacy hex {legacy}")
+        # Modal/auth input surface override must use background-color (never background
+        # shorthand), otherwise it resets <select> chevron repeat/size/position in light
+        # mode and wipes the chevron in dark mode.
+        import re as _re
+        m_modal_ctrl = _re.search(
+            r"\.modal-dialog\s+:is\(input,\s*select,\s*textarea\)[^{]*\{([^}]*)\}",
+            css,
+        )
+        self.assertIsNotNone(m_modal_ctrl, "missing modal control surface rule")
+        self.assertIn("background-color:", m_modal_ctrl.group(1))
+        self.assertIsNone(
+            _re.search(r"(?<![-\w])background\s*:", m_modal_ctrl.group(1)),
+            "modal control rule must not use background shorthand (clobbers select chevron)",
+        )
+
+    def test_batch_b_i18n_parity_and_degradation_keys(self):
+        import re as _re
+        share = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+        i18n = (share / "i18n.js").read_text(encoding="utf-8")
+        html = (share / "index.html").read_text(encoding="utf-8")
+        js = (share / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("\r", i18n, "i18n.js must stay pure LF")
+        m_zh = _re.search(r"\bzh\s*:\s*\{", i18n)
+        m_en = _re.search(r"\ben\s*:\s*\{", i18n)
+        self.assertTrue(m_zh and m_en)
+        a, b = sorted([m_zh.start(), m_en.start()])
+        key_re = _re.compile(r"^\s*[\"']?([A-Za-z0-9_]+)[\"']?\s*:", _re.M)
+        k_first = set(key_re.findall(i18n[a:b])) - {"en", "zh"}
+        k_second = set(key_re.findall(i18n[b:])) - {"en", "zh"}
+        self.assertEqual(k_first ^ k_second, set(), "i18n EN/ZH parity broken")
+        # zero missing data-i18n / t(...) keys referenced from HTML/JS
+        used = set(_re.findall(r'data-i18n(?:-placeholder|-title)?="([a-zA-Z0-9_]+)"', html))
+        used |= set(_re.findall(r"""\bt\(\s*["']([a-zA-Z0-9_]+)["']\s*\)""", js))
+        self.assertEqual(sorted(used - k_first), [], "Missing EN keys referenced in HTML/JS")
+        self.assertEqual(sorted(used - k_second), [], "Missing ZH keys referenced in HTML/JS")
+        # every degradation title_key/detail_key emitted by web_system.py exists
+        # in BOTH en and zh, with matching {param} placeholders
+        src = (LIB_DIR / "web_system.py").read_text(encoding="utf-8")
+        deg_keys = set(_re.findall(r'"(ov_deg_[a-z0-9_]+)"', src))
+        self.assertTrue(deg_keys)
+        for k in sorted(deg_keys):
+            self.assertIn(k, k_first, f"missing EN degradation key {k}")
+            self.assertIn(k, k_second, f"missing ZH degradation key {k}")
+        for k in ("ov_deg_sev_err", "ov_deg_sev_warn", "ov_deg_sev_info"):
+            self.assertIn(k, k_first)
+            self.assertIn(k, k_second)
+        # placeholder parity: {x} tokens in EN and ZH values must match per key
+        en_vals = dict(_re.findall(r"^\s*([a-z0-9_]+):\s*\"((?:[^\"\\]|\\.)*)\"", i18n[a:b], _re.M))
+        zh_vals = dict(_re.findall(r"^\s*([a-z0-9_]+):\s*\"((?:[^\"\\]|\\.)*)\"", i18n[b:], _re.M))
+        for k in sorted(deg_keys | {"ov_deg_sev_err", "ov_deg_sev_warn", "ov_deg_sev_info"}):
+            en_ph = set(_re.findall(r"\{(\w+)\}", en_vals.get(k, "")))
+            zh_ph = set(_re.findall(r"\{(\w+)\}", zh_vals.get(k, "")))
+            self.assertEqual(en_ph, zh_ph, f"placeholder mismatch for {k}")
+        # backend params are all covered by the EN template placeholders
+        backend_params = {
+            "ov_deg_preload_detail": {"message"},
+            "ov_deg_boot_detail": {"message"},
+            "ov_deg_bird_detail": {"state", "prefixes"},
+            "ov_deg_proxy_down_active_detail": {"engine"},
+            "ov_deg_proxy_down_autostart_detail": {"engine"},
+            "ov_deg_ebpf_detail": {"bpffs", "ready"},
+            "ov_deg_urltest_empty_detail": {"group", "mode"},
+            "ov_deg_oom_detail": {"unit", "oom_kill", "oom"},
+            "ov_deg_mem_high_detail": {"unit", "pct"},
+            "ov_deg_mem_low_detail": {"avail_mb"},
+            "ov_deg_oom_title": {"unit"},
+            "ov_deg_mem_high_title": {"unit"},
+        }
+        for k, params in backend_params.items():
+            en_ph = set(_re.findall(r"\{(\w+)\}", en_vals.get(k, "")))
+            self.assertEqual(en_ph, params, f"EN placeholders for {k} do not match web_system.py params")
+
+    # ------------------------------------------------- route source scan
+    def test_logs_routes_source_scan(self):
+        src = (SBIN_DIR / "appliance-web").read_text(encoding="utf-8")
+        self.assertIn("import logs_policy_mgr", src)
+        for route in ("/api/logs/policy", "/api/logs/maintenance", "/api/logs/policy/restart-unit"):
+            idx = src.find(f'if path == "{route}":')
+            self.assertGreater(idx, -1, route)
+            block = src[idx:idx + 900]
+            self.assertIn("self._require_auth()", block, route)
+            self.assertNotIn("_require_preinit_or_auth", block, route)
+        self.assertIn("logs_policy_mgr.get_log_storage_overview()", src)
+        self.assertIn("logs_policy_mgr.save_and_apply_log_policy(data)", src)
+        self.assertIn("logs_policy_mgr.run_log_maintenance(", src)
+        self.assertIn("logs_policy_mgr.restart_managed_service(", src)
+        self.assertIn('since=(qs.get("since") or ["all"])[0]', src)
+        self.assertIn('namespace=(qs.get("namespace") or ["all"])[0]', src)
+        # boot hook reconciles the persisted policy before journald starts
+        hook = (SBIN_DIR / "appliance-apply-credentials.sh").read_text(encoding="utf-8")
+        self.assertIn("logs_policy_mgr.apply_log_policy_files_only()", hook)
+        self.assertIn("log-policy.json", hook)
+        # manifest parity: log-policy.json sits right after devices.json in both copies
+        manifest = json.loads((REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest").read_text(encoding="utf-8"))
+        paths = manifest["tier1_paths"]
+        self.assertIn("etc/appliance/log-policy.json", paths)
+        self.assertEqual(paths[paths.index("etc/appliance/devices.json") + 1], "etc/appliance/log-policy.json")
+        self.assertEqual(manifest, persistence_mgr.DEFAULT_MANIFEST)
 
 
 if __name__ == "__main__":

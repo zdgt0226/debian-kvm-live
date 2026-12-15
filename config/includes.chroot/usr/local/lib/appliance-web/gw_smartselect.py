@@ -42,6 +42,9 @@ MAX_LOG_ENTRIES = 150
 
 DEFAULT_PROBE_URL = "https://www.gstatic.com/generate_204"
 
+# Exponential per-node failure backoff ladder: 5m -> 15m -> 1h (capped).
+BACKOFF_LADDER_SEC = (300, 900, 3600)
+
 log = applog.get_logger(__name__)
 
 
@@ -194,6 +197,32 @@ class SmartSelectAdapter:
         except Exception:
             pass
         return {"active_node": active_node, "total_bytes": max(0, total_bytes), "nodes": nodes}
+
+    def read_active_node_traffic(self, engine: str, api_base: str, group_tag: str, node_tag: str) -> dict:
+        """Lightweight traffic stats for the node currently selected in ``group_tag``:
+        {"active_conns": int, "tx_bytes": int, "rx_bytes": int}, aggregated from the
+        Clash API /connections chains. Returns zeros on any failure (e.g. mirage-rs
+        without a /connections endpoint or a stopped engine)."""
+        base = str(api_base or "").rstrip("/")
+        node = str(node_tag or "").strip()
+        out = {"active_conns": 0, "tx_bytes": 0, "rx_bytes": 0}
+        if not node:
+            return out
+        try:
+            cd = gw_telemetry._http_json(f"{base}/connections", timeout=2.5)
+        except Exception:
+            return out
+        conns = cd.get("connections") if isinstance(cd, dict) else None
+        for c in conns or []:
+            if not isinstance(c, dict):
+                continue
+            chains = [str(x) for x in (c.get("chains") or []) if str(x).strip()]
+            if node not in chains:
+                continue
+            out["active_conns"] += 1
+            out["tx_bytes"] += _safe_int(c.get("upload"))
+            out["rx_bytes"] += _safe_int(c.get("download"))
+        return out
 
     def probe_node(self, engine: str, api_base: str, node_obj: dict, probe_url: str, timeout_ms: int,
                    snap_nodes: dict = None, force_active: bool = False) -> tuple:
@@ -502,6 +531,13 @@ class SmartSelectController:
         self.logs = deque(maxlen=MAX_LOG_ENTRIES)
         self.node_delays = {}
         self._last_silent_log_ts = 0.0
+        self._node_fail_streaks = {}
+        self._node_backoff_until = {}
+        self._stall_node = ""
+        self._stall_tx_prev = None
+        self._stall_rx_prev = None
+        self._stall_streak = 0
+        self._ss_cfg_sig = None
         self.probing = {"active": False, "mode": "live", "done": 0, "total": 0, "started_at": 0.0}
 
     # -- helpers ----------------------------------------------------------------
@@ -510,6 +546,32 @@ class SmartSelectController:
         entry = {"ts": ts, "iso": _iso_utc(ts), "event": str(event), "message": str(message)[:500]}
         self.logs.append(entry)
         log.info("smart-select [%s] %s", entry["event"], entry["message"])
+
+    def _close_connections_after_switch(self, engine: str, now: float) -> None:
+        """Best-effort cleanup of connections stuck on the old node after a
+        successful hot-switch (close_conns_on_switch). Disconnection failures
+        must NEVER affect the switch outcome; only the closed count is logged."""
+        try:
+            res = gw_telemetry.close_connections(group_tag=sb_profile.SMART_SELECT_TAG, engine=engine)
+            self._log("info", f"close_conns_on_switch: closed {int(res.get('closed') or 0)} connection(s) after switch.", now)
+        except Exception as exc:
+            log.warning("Smart Select post-switch connection close failed: %s", exc)
+
+    def _record_probe_result(self, tag: str, delay_ms, now: float) -> None:
+        """Track per-node consecutive failures & the exponential backoff ladder
+        (5m -> 15m -> 1h, capped); a successful probe clears the node's
+        streak/backoff state."""
+        tag = str(tag or "").strip()
+        if not tag:
+            return
+        if delay_ms is not None:
+            self._node_fail_streaks.pop(tag, None)
+            self._node_backoff_until.pop(tag, None)
+            return
+        streak = self._node_fail_streaks.get(tag, 0) + 1
+        self._node_fail_streaks[tag] = streak
+        idx = min(streak, len(BACKOFF_LADDER_SEC)) - 1
+        self._node_backoff_until[tag] = now + BACKOFF_LADDER_SEC[idx]
 
     def _snapshot(self, now: float, engine: str, running: bool, smart_cfg: dict, pool_info: dict) -> dict:
         return {
@@ -526,6 +588,15 @@ class SmartSelectController:
             "win_streak": self.win_streak,
             "fail_streak": self.fail_streak,
             "failback_streak": self.failback_streak,
+            "node_backoff": {
+                tag: {
+                    "fails": self._node_fail_streaks.get(tag, 0),
+                    "until": until,
+                    "remaining_sec": max(0, round(until - now, 1)),
+                }
+                for tag, until in self._node_backoff_until.items()
+                if until > now
+            },
             "candidates": list(pool_info.get("candidates") or []),
             "excluded": [dict(e) for e in (pool_info.get("excluded") or [])],
             "node_delays": {k: dict(v) for k, v in self.node_delays.items()},
@@ -557,6 +628,13 @@ class SmartSelectController:
         profile = profile if isinstance(profile, dict) else {}
         raw_ss = profile.get("smart_select")
         smart_cfg = raw_ss if isinstance(raw_ss, dict) and raw_ss else sb_profile.default_smart_select()
+        # Manual force-optimize (immediate probe) or a reloaded/changed smart_select
+        # configuration clears every node backoff state.
+        cfg_sig = json.dumps(smart_cfg, ensure_ascii=False, sort_keys=True, default=str)
+        if force_optimize or (self._ss_cfg_sig is not None and cfg_sig != self._ss_cfg_sig):
+            self._node_fail_streaks.clear()
+            self._node_backoff_until.clear()
+        self._ss_cfg_sig = cfg_sig
         compat = _compat_nodes_for_engine(profile, eng)
         compat_by_tag = {str(n.get("tag") or "").strip(): n for n in compat if str(n.get("tag") or "").strip()}
         pool_info = sb_profile.filter_smart_select_candidates(smart_cfg, compat)
@@ -598,6 +676,39 @@ class SmartSelectController:
         self.last_bytes_ts = now
         self.last_bw_kbps = bw_kbps
 
+        # Stall trigger (#5): active traffic that keeps sending but never receives
+        # across consecutive healthy cycles hints at a broken upstream path; force
+        # an immediate evaluation, bypassing the optimize interval & comfort silence.
+        stall_force = False
+        if bool(smart_cfg.get("stall_trigger_enabled", False)) and running and self.current_node:
+            try:
+                traf = self.adapter.read_active_node_traffic(eng, api_base, sb_profile.SMART_SELECT_TAG, self.current_node)
+            except Exception:
+                traf = None
+            if isinstance(traf, dict) and _safe_int(traf.get("active_conns")) > 0:
+                tx = _safe_int(traf.get("tx_bytes"))
+                rx = _safe_int(traf.get("rx_bytes"))
+                if self._stall_tx_prev is None or self._stall_node != self.current_node:
+                    self._stall_streak = 0
+                d_tx = tx - self._stall_tx_prev if self._stall_tx_prev is not None else 0
+                d_rx = rx - self._stall_rx_prev if self._stall_rx_prev is not None else 0
+                self._stall_node = self.current_node
+                self._stall_tx_prev = tx
+                self._stall_rx_prev = rx
+                if d_tx > 1024 and d_rx <= 0:
+                    self._stall_streak += 1
+                else:
+                    self._stall_streak = 0
+                if self._stall_streak >= 2:
+                    self._stall_streak = 0
+                    stall_force = True
+                    self._log(
+                        "warn",
+                        f"stall_hint: '{self.current_node}' sent {d_tx} B but received 0 B "
+                        "across 2 cycles; forcing immediate evaluation.",
+                        now,
+                    )
+
         probe_url = str(smart_cfg.get("probe_url") or DEFAULT_PROBE_URL)
         probe_timeout_ms = _safe_int(smart_cfg.get("probe_timeout_ms"), 4000)
         snap_nodes = snap.get("nodes") if isinstance(snap.get("nodes"), dict) else {}
@@ -613,6 +724,7 @@ class SmartSelectController:
             "method": _method,
             "ts": now,
         }
+        self._record_probe_result(self.current_node, delay, now)
         if delay is None:
             self.fail_streak += 1
             fail_threshold = _safe_int(smart_cfg.get("fail_threshold"), 2)
@@ -627,6 +739,7 @@ class SmartSelectController:
                 best_ms = None
                 for t in standby:
                     ms = _probe_ms(results.get(t))
+                    self._record_probe_result(t, ms, now)
                     if ms is not None and (best_ms is None or ms < best_ms):
                         best_tag, best_ms = t, ms
                 if best_tag:
@@ -647,6 +760,8 @@ class SmartSelectController:
                         f"switched to '{best_tag}' ({best_ms} ms).",
                         now,
                     )
+                    if bool(smart_cfg.get("close_conns_on_switch", False)):
+                        self._close_connections_after_switch(eng, now)
                     self.fail_streak = 0
                     self.win_streak = 0
                     self.win_candidate = ""
@@ -681,15 +796,29 @@ class SmartSelectController:
         if strategy == "failover_sticky":
             return self._step_sticky(running, now, eng, api_base, smart_cfg, pool_info, baseline,
                                      compat_by_tag, probe_url, probe_timeout_ms, snap_nodes, force_optimize,
-                                     delay, on_progress)
+                                     delay, on_progress, stall_force)
         return self._step_latency(running, now, eng, api_base, smart_cfg, pool_info, candidates,
                                   compat_by_tag, probe_url, probe_timeout_ms, snap_nodes, delay, force_optimize,
-                                  on_progress)
+                                  on_progress, stall_force)
 
     def _probe_pool_tracked(self, now, eng, running, smart_cfg, pool_info, api_base, candidates,
-                            compat_by_tag, probe_url, probe_timeout_ms, snap_nodes, on_progress) -> dict:
-        """Probe the candidate pool while streaming live progress (self.probing + on_progress)."""
-        self.probing = {"active": True, "mode": "live", "done": 0, "total": len(candidates), "started_at": now}
+                            compat_by_tag, probe_url, probe_timeout_ms, snap_nodes, on_progress,
+                            force: bool = False) -> dict:
+        """Probe the candidate pool while streaming live progress (self.probing + on_progress).
+
+        With ``backoff_enabled`` (and not a manual ``force`` probe), nodes inside
+        their exponential backoff window are skipped; when that would leave no
+        non-active standby to probe (or everything skipped), an emergency
+        fallback probes the full candidate list anyway."""
+        probe_candidates = list(candidates)
+        if (not force) and bool(smart_cfg.get("backoff_enabled", True)):
+            backoff_set = {t for t in candidates if self._node_backoff_until.get(t, 0.0) > now}
+            if backoff_set:
+                filtered = [t for t in candidates if t not in backoff_set]
+                if not any(t != self.current_node for t in filtered):
+                    filtered = list(candidates)
+                probe_candidates = filtered
+        self.probing = {"active": True, "mode": "live", "done": 0, "total": len(probe_candidates), "started_at": now}
         if callable(on_progress):
             try:
                 on_progress(self._snapshot(now, eng, running, smart_cfg, pool_info))
@@ -709,7 +838,7 @@ class SmartSelectController:
         try:
             return self.adapter.probe_pool(
                 eng, api_base,
-                [self._node_obj_for(compat_by_tag, t) for t in candidates],
+                [self._node_obj_for(compat_by_tag, t) for t in probe_candidates],
                 probe_url, probe_timeout_ms, snap_nodes=snap_nodes,
                 on_progress=_pool_progress,
             )
@@ -718,9 +847,9 @@ class SmartSelectController:
 
     def _step_sticky(self, running, now, eng, api_base, smart_cfg, pool_info, baseline,
                      compat_by_tag, probe_url, probe_timeout_ms, snap_nodes, force_optimize,
-                     delay=None, on_progress=None) -> dict:
+                     delay=None, on_progress=None, stall_force=False) -> dict:
         if self.current_node == baseline:
-            if not force_optimize:
+            if not (force_optimize or stall_force):
                 self.state_mode = "comfort_silent"
                 self.failback_streak = 0
                 return self._snapshot(now, eng, running, smart_cfg, pool_info)
@@ -729,10 +858,11 @@ class SmartSelectController:
             candidates = list(pool_info.get("candidates") or [])
             results = self._probe_pool_tracked(now, eng, running, smart_cfg, pool_info, api_base,
                                                candidates, compat_by_tag, probe_url, probe_timeout_ms,
-                                               snap_nodes, on_progress)
+                                               snap_nodes, on_progress, force=force_optimize)
             for tag, res in (results or {}).items():
                 ms, m = (_probe_ms(res), (res[1] if isinstance(res, (tuple, list)) and len(res) > 1 else None))
                 self.node_delays[str(tag)] = {"delay_ms": ms, "method": m, "ts": now}
+                self._record_probe_result(str(tag), ms, now)
             best_tag = ""
             best_ms = None
             reachable = 0
@@ -784,6 +914,8 @@ class SmartSelectController:
                         f"failed back from '{old_node}'.",
                         now,
                     )
+                    if bool(smart_cfg.get("close_conns_on_switch", False)):
+                        self._close_connections_after_switch(eng, now)
                     self.failback_streak = 0
                     self.current_node = baseline
                     self.last_delay_ms = int(base_delay)
@@ -799,26 +931,27 @@ class SmartSelectController:
 
     def _step_latency(self, running, now, eng, api_base, smart_cfg, pool_info, candidates,
                       compat_by_tag, probe_url, probe_timeout_ms, snap_nodes, delay, force_optimize,
-                      on_progress=None) -> dict:
+                      on_progress=None, stall_force=False) -> dict:
         comfort_ms = _safe_int(smart_cfg.get("comfort_ms"), 130)
-        if not force_optimize and delay is not None and delay <= comfort_ms:
+        if not (force_optimize or stall_force) and delay is not None and delay <= comfort_ms:
             # Comfort zone: do not touch the path (and do not probe the pool at all).
             self.state_mode = "comfort_silent"
             self.win_streak = 0
             self.win_candidate = ""
             return self._snapshot(now, eng, running, smart_cfg, pool_info)
         optimize_interval = _safe_int(smart_cfg.get("optimize_interval_sec"), 600)
-        if not (force_optimize or self.last_optimize_ts == 0 or (now - self.last_optimize_ts) >= optimize_interval):
+        if not (force_optimize or stall_force or self.last_optimize_ts == 0 or (now - self.last_optimize_ts) >= optimize_interval):
             self.state_mode = "running"
             return self._snapshot(now, eng, running, smart_cfg, pool_info)
 
         self.last_optimize_ts = now
         results = self._probe_pool_tracked(now, eng, running, smart_cfg, pool_info, api_base,
                                            candidates, compat_by_tag, probe_url, probe_timeout_ms,
-                                           snap_nodes, on_progress)
+                                           snap_nodes, on_progress, force=force_optimize)
         for tag, res in (results or {}).items():
             ms, m = (_probe_ms(res), (res[1] if isinstance(res, (tuple, list)) and len(res) > 1 else None))
             self.node_delays[str(tag)] = {"delay_ms": ms, "method": m, "ts": now}
+            self._record_probe_result(str(tag), ms, now)
 
         best_tag = ""
         best_ms = None
@@ -864,6 +997,8 @@ class SmartSelectController:
                         f"Switched '{old_node}' -> '{best_tag}' ({cur_ms} -> {best_ms} ms, -{rel_pct:.0f}%).",
                         now,
                     )
+                    if bool(smart_cfg.get("close_conns_on_switch", False)):
+                        self._close_connections_after_switch(eng, now)
                     self.win_candidate = ""
                     self.win_streak = 0
                     self.state_mode = "running"
@@ -919,6 +1054,7 @@ def _empty_state() -> dict:
         "win_streak": 0,
         "fail_streak": 0,
         "failback_streak": 0,
+        "node_backoff": {},
         "candidates": [],
         "excluded": [],
         "node_delays": {},

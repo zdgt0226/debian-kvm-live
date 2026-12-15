@@ -300,6 +300,7 @@ def default_simple_routing() -> dict:
                 "ips": [],
             },
         ],
+        "device_overrides": [],
     }
 
 
@@ -324,6 +325,9 @@ def default_smart_select() -> dict:
         "failback_stable_rounds": 3,
         "probe_url": "https://www.gstatic.com/generate_204",
         "probe_timeout_ms": 4000,
+        "backoff_enabled": True,
+        "stall_trigger_enabled": False,
+        "close_conns_on_switch": False,
     }
 
 
@@ -364,6 +368,9 @@ def _normalize_smart_select(raw) -> dict:
     probe_url = str(raw.get("probe_url") or "").strip()
     if re.match(r"^https?://\S+$", probe_url):
         out["probe_url"] = probe_url
+    out["backoff_enabled"] = bool(raw.get("backoff_enabled", True))
+    out["stall_trigger_enabled"] = bool(raw.get("stall_trigger_enabled", False))
+    out["close_conns_on_switch"] = bool(raw.get("close_conns_on_switch", False))
     return out
 
 
@@ -435,6 +442,95 @@ def filter_smart_select_candidates(smart_cfg: dict, compat_nodes: list) -> dict:
         "total_compat": len(compat_tags),
         "baseline_pinned": baseline_pinned,
     }
+
+
+def _normalize_cidr_list(raw, max_items: int = 64) -> list:
+    """Normalize a list of IPv4/IPv6 CIDR strings (bare single IPs become /32 or /128)."""
+    out = []
+    seen = set()
+    for item in _normalize_str_list(raw, max_items=max_items):
+        try:
+            net_str = str(ipaddress.ip_network(item, strict=False))
+        except ValueError:
+            continue
+        if net_str not in seen:
+            seen.add(net_str)
+            out.append(net_str)
+    return out
+
+
+def _normalize_domain_like(raw) -> str:
+    """Lowercase-validate a domain or single-label hostname; '' when invalid."""
+    s = str(raw or "").strip().lower().rstrip(".")
+    if not s or len(s) > 253:
+        return ""
+    labels = s.split(".")
+    if len(labels) > 126:
+        return ""
+    for lab in labels:
+        if not re.match(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$", lab):
+            return ""
+    return s
+
+
+def _normalize_host_ips(raw, max_items: int = 16) -> list:
+    """Normalize a list of bare IPv4/IPv6 address strings (dedup, canonical form)."""
+    out = []
+    seen = set()
+    if not isinstance(raw, list):
+        return out
+    for item in raw[:max_items]:
+        s = str(item or "").strip()
+        try:
+            addr = str(ipaddress.ip_address(s))
+        except ValueError:
+            continue
+        if addr not in seen:
+            seen.add(addr)
+            out.append(addr)
+    return out
+
+
+def _normalize_device_overrides(raw) -> list:
+    """Normalize simple_routing device_overrides (LAN source-CIDR routing overrides).
+
+    Entries without at least one valid source CIDR are dropped; names/notes are
+    length-clamped; ids are sanitized & deduplicated like simple-routing rules.
+    """
+    out = []
+    if not isinstance(raw, list):
+        return out
+    seen_ids = set()
+    for idx, d in enumerate(raw[:128]):
+        if not isinstance(d, dict):
+            continue
+        raw_id = re.sub(r"[^a-z0-9_-]", "-", str(d.get("id") or f"sr-dev-{idx + 1}").strip().lower()).strip("-")[:64]
+        if not raw_id or not re.match(r"^[a-z0-9]", raw_id):
+            raw_id = f"sr-dev-{idx + 1}"
+        rid = raw_id
+        seq = 2
+        while rid in seen_ids:
+            rid = f"{raw_id[:56]}-{seq}"
+            seq += 1
+        seen_ids.add(rid)
+        name = str(d.get("name") or rid).strip()[:64] or rid
+        cidrs = _normalize_cidr_list(d.get("source_ip_cidr"), max_items=64)
+        if not cidrs:
+            continue
+        target = str(d.get("target") or "default").strip() or "default"
+        mode = str(d.get("mode") or "force").strip().lower()
+        if mode not in ("force", "default"):
+            mode = "force"
+        out.append({
+            "id": rid,
+            "name": name,
+            "source_ip_cidr": cidrs,
+            "target": target,
+            "mode": mode,
+            "enabled": bool(d.get("enabled", True)),
+            "note": str(d.get("note") or "").strip()[:128],
+        })
+    return out
 
 
 def _normalize_str_list(raw, max_items: int = 256) -> list:
@@ -527,6 +623,7 @@ def _normalize_simple_routing(raw) -> dict:
                 "ips": ips_norm,
             })
         out["rules"] = norm_rules
+    out["device_overrides"] = _normalize_device_overrides(raw.get("device_overrides"))
     return out
 
 def default_gateway_profile(engine: str = "sing-box") -> dict:
@@ -571,6 +668,7 @@ def default_gateway_profile(engine: str = "sing-box") -> dict:
             "auto_classify": True,
             "cache_enabled": True,
             "rules": [],
+            "hosts": [],
         },
         "subscriptions": [],
         "groups": {
@@ -848,6 +946,26 @@ def normalize_gateway_profile(raw: dict) -> dict:
             out["dns"]["direct_servers"] = ["223.5.5.5"]
         if not isinstance(out["dns"].get("rules"), list):
             out["dns"]["rules"] = []
+        hosts_raw = out["dns"].get("hosts")
+        hosts_out = []
+        seen_dom = set()
+        if isinstance(hosts_raw, list):
+            for h in hosts_raw[:256]:
+                if not isinstance(h, dict):
+                    continue
+                dom = _normalize_domain_like(h.get("domain"))
+                if not dom or dom in seen_dom:
+                    continue
+                ips = _normalize_host_ips(h.get("ips"))
+                if not ips:
+                    continue
+                seen_dom.add(dom)
+                hosts_out.append({
+                    "domain": dom,
+                    "ips": ips,
+                    "enabled": bool(h.get("enabled", True)),
+                })
+        out["dns"]["hosts"] = hosts_out
         out["dns"]["mirror_route_rules"] = bool(out["dns"].get("mirror_route_rules", True))
         out["dns"]["fakeip_range"] = _normalize_fakeip_cidr(out["dns"].get("fakeip_range"))
 

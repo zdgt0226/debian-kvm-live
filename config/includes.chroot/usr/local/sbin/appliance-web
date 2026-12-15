@@ -44,9 +44,11 @@ import gw_profile
 import gw_subs
 import gw_telemetry
 import gw_bird
+import gw_diag
 import gw_proxy
 import gw_ssshare
 import gw_smartselect
+import logs_policy_mgr
 import metrics_logs_mgr
 import net_diag_mgr
 import network_mgr
@@ -819,6 +821,16 @@ def make_handler(web_port):
                 self._send_json(200, get_system_status(web_port=web_port))
                 return
 
+            if path == "/api/system/health":
+                if not self._require_auth():
+                    return
+                force = (qs.get("force") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                try:
+                    self._send_json(200, web_system.get_system_health(force_refresh=force))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
             if path == "/api/pipeline/status":
                 if not self._require_auth():
                     return
@@ -840,6 +852,8 @@ def make_handler(web_port):
                         priority=(qs.get("priority") or ["all"])[0],
                         lines=(qs.get("lines") or ["200"])[0],
                         query=(qs.get("q") or [""])[0],
+                        since=(qs.get("since") or ["all"])[0],
+                        namespace=(qs.get("namespace") or ["all"])[0],
                     )
                     self._send_json(200, res)
                 except ValueError as exc:
@@ -855,6 +869,8 @@ def make_handler(web_port):
                         priority=(qs.get("priority") or ["all"])[0],
                         lines=(qs.get("lines") or ["1000"])[0],
                         query=(qs.get("q") or [""])[0],
+                        since=(qs.get("since") or ["all"])[0],
+                        namespace=(qs.get("namespace") or ["all"])[0],
                     )
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -863,6 +879,15 @@ def make_handler(web_port):
                 stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
                 fname = f"{socket.gethostname()}-{res['unit']}-{stamp}.log"
                 self._send_bytes_download(body, fname, mime="text/plain; charset=utf-8")
+                return
+
+            if path == "/api/logs/policy":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, logs_policy_mgr.get_log_storage_overview())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
                 return
 
             if path == "/api/network/state":
@@ -1085,6 +1110,52 @@ def make_handler(web_port):
                 refresh_ip = (qs.get("refresh_ip") or ["0"])[0].strip().lower() in ("1", "true", "yes")
                 try:
                     self._send_json(200, gw_ssshare.get_ss_share_overview(refresh_ip=refresh_ip))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/connections":
+                if not self._require_auth():
+                    return
+                try:
+                    limit = int((qs.get("limit") or ["200"])[0])
+                except (TypeError, ValueError):
+                    limit = 200
+                try:
+                    self._send_json(200, gw_telemetry.get_live_connections(
+                        engine=(qs.get("engine") or [""])[0].strip(),
+                        q=(qs.get("q") or [""])[0].strip(),
+                        outbound=(qs.get("outbound") or [""])[0].strip(),
+                        source_ip=(qs.get("source_ip") or [""])[0].strip(),
+                        limit=limit,
+                    ))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/devices":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, gw_telemetry.list_lan_devices(engine=(qs.get("engine") or [""])[0].strip()))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/rulesets":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, gw_diag.get_ruleset_cache_status(engine=(qs.get("engine") or [""])[0].strip()))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/gateway/routes-overview":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, gw_diag.get_bypass_route_overview())
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
@@ -1580,6 +1651,46 @@ def make_handler(web_port):
                 return
 
             if not self._require_auth():
+                return
+
+            if path == "/api/logs/policy":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, logs_policy_mgr.save_and_apply_log_policy(data))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/logs/maintenance":
+                if not self._require_auth():
+                    return
+                try:
+                    res = logs_policy_mgr.run_log_maintenance(
+                        str(data.get("target", "all")),
+                        str(data.get("action", "rotate")),
+                        data.get("value"),
+                    )
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/logs/policy/restart-unit":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, logs_policy_mgr.restart_managed_service(str(data.get("service", ""))))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except RuntimeError as exc:
+                    self._send_json(500, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
                 return
 
             if path == "/api/save-config":
@@ -2126,15 +2237,74 @@ def make_handler(web_port):
                 return
 
             if path == "/api/proxy/select":
+                if not self._require_auth():
+                    return
                 try:
                     res = gw_telemetry.select_proxy_node(
                         group_tag=str(data.get("group", "")).strip(),
                         node_tag=str(data.get("node", "")).strip(),
                         engine=str(data.get("engine", "")).strip(),
+                        close_conns=bool(data.get("close_conns", False)),
                     )
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/connections/close":
+                if not self._require_auth():
+                    return
+                try:
+                    res = gw_telemetry.close_connections(
+                        conn_id=str(data.get("id", "")).strip(),
+                        group_tag=str(data.get("group_tag", "")).strip(),
+                        source_ip=str(data.get("source_ip", "")).strip(),
+                        close_all=bool(data.get("all", False)),
+                        engine=str(data.get("engine", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/devices/alias":
+                if not self._require_auth():
+                    return
+                try:
+                    res = gw_telemetry.save_device_alias(
+                        key=str(data.get("key", "")).strip(),
+                        alias=str(data.get("alias", "")).strip(),
+                        note=str(data.get("note", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/routing/trace":
+                if not self._require_auth():
+                    return
+                try:
+                    res = gw_diag.trace_routing_target(
+                        target=str(data.get("target", "")),
+                        source_ip=str(data.get("source_ip", "")).strip(),
+                        engine=str(data.get("engine", "")).strip(),
+                    )
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/proxy/rulesets/sync":
+                if not self._require_auth():
+                    return
+                try:
+                    res = gw_diag.refresh_ruleset_cache(engine=str(data.get("engine", "")).strip())
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
                 return
 
             if path == "/api/proxy/uninstall":

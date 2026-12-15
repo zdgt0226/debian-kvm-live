@@ -11,6 +11,13 @@
 
 ---
 
+## 〇、UI 设计原则（全局）
+
+- **以布局自解释，避免冗余次级标签与描述**（`Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.`）：界面语义优先由视觉层级、间距、分组与控件状态形态传达，而非叠加次级标签或重复说明文字；能用布局说清的，不再追加文字。
+- 落地时保持与既有 Doona Rosé Pine 令牌体系一致，且 EN/ZH 文案键 100% 对称。
+
+---
+
 ## 一、honk 策略组语义与我们的现状对照
 
 | 维度 | honk（dae 系） | 我们（sing-box/mirage-rs 双引擎）· 现状 |

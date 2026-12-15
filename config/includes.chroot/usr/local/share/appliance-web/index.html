@@ -4,11 +4,11 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="color-scheme" content="dark light">
-<meta name="theme-color" id="metaThemeColor" content="#0a0f17">
+<meta name="theme-color" id="metaThemeColor" content="#232136">
 <title>Debian KVM Live Appliance</title>
 <link rel="stylesheet" href="/static/app.css">
 <link rel="stylesheet" href="/static/xterm/xterm.css">
-<script>(function(){var t=localStorage.getItem("appliance_theme");if(t==="light"||t==="dark"){document.documentElement.dataset.theme=t;var m=document.getElementById("metaThemeColor");if(m)m.content=t==="light"?"#ffffff":"#0a0f17";}})();</script>
+<script>(function(){var t=localStorage.getItem("appliance_theme");if(t==="light"||t==="dark"){document.documentElement.dataset.theme=t;var m=document.getElementById("metaThemeColor");if(m)m.content=t==="light"?"#faf4ed":"#232136";}})();</script>
 </head>
 <body>
 
@@ -140,8 +140,8 @@
         <span data-i18n="nav_vms">Virtual Machines</span>
       </button>
       <button type="button" class="nav-item" data-tab="console">
-        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
-        <span data-i18n="nav_console">Terminal &amp; Logs</span>
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+        <span data-i18n="nav_console">System Logs</span>
       </button>
       <button type="button" class="nav-item" data-tab="system">
         <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
@@ -176,7 +176,7 @@
         </div>
       </div>
       <div class="topbar-actions">
-        <button type="button" class="btn btn-secondary btn-sm" id="btnQuickTerm" title="Open Web Terminal">&gt;_</button>
+        <button type="button" class="btn btn-secondary btn-sm term-quick-btn" id="btnQuickTerm" data-i18n-title="term_quick_title" title="Open Web Terminal"><span class="term-btn-dot" id="termLiveDot" aria-hidden="true"></span><span>&gt;_</span></button>
         <button type="button" class="btn btn-ok btn-sm" id="btnSaveTop" data-i18n="btn_save_usb">Save to USB</button>
         <button type="button" class="btn btn-secondary btn-sm theme-toggle" aria-label="Toggle theme"></button>
         <button type="button" class="btn btn-secondary btn-sm lang-toggle">EN/中</button>
@@ -201,6 +201,15 @@
           <strong data-i18n="ov_preload_warn">Boot preload warnings</strong>
           <ul id="preloadWarnList" style="margin:6px 0 0 18px; padding:0;"></ul>
         </div>
+        <section class="card hidden" id="ovDegradationsCard">
+          <div class="card-head">
+            <div class="row" style="gap:8px; flex-wrap:wrap;">
+              <h2 data-i18n="ov_deg_title">Runtime Degradations</h2>
+              <span class="badge warn" id="ovDegCount">0</span>
+            </div>
+          </div>
+          <div id="ovDegList" class="ov-deg-list"></div>
+        </section>
         <div class="bento-4">
           <div class="bento-card">
             <div class="bento-head"><span class="bento-title" data-i18n="ov_host">System</span><span class="badge ok" id="stBootBadge">RAM Live</span></div>
@@ -264,6 +273,23 @@
             <div class="muted" id="stUnsavedSummary">On-demand telemetry · zero background daemon</div>
           </div>
         </div>
+
+        <section class="card" id="ovMemBudgetCard">
+          <div class="card-head">
+            <div class="row" style="gap:8px; flex-wrap:wrap;">
+              <h2 data-i18n="ov_mem_title">Memory Budget (cgroup v2)</h2>
+            </div>
+          </div>
+          <div class="meter-row">
+            <div class="meter-head"><span data-i18n="ov_mem_host">Host RAM</span><span class="mono" id="ovMemHostPct">0%</span></div>
+            <div class="meter-bar"><div class="meter-fill" id="ovMemHostFill" style="width:0%;"></div></div>
+            <div class="meter-sub"><span id="ovMemHostUsed">-</span><span id="ovMemHostAvail">-</span></div>
+          </div>
+          <div class="lbl" style="margin:10px 0 6px;" data-i18n="ov_mem_services">Service Cgroups</div>
+          <div id="ovMemServicesGrid" class="ov-mem-grid"></div>
+          <div class="lbl" style="margin:10px 0 6px;" data-i18n="ov_mem_tmpfs">tmpfs Mounts</div>
+          <div id="ovMemTmpfsList"></div>
+        </section>
 
         <section class="card">
           <div class="card-head">
@@ -1040,7 +1066,7 @@
           <div class="modal-backdrop hidden" id="modalFwDeleteTable">
             <div class="modal-dialog">
               <div class="sb-modal-head">
-                <h2 style="margin:0; font-size:15px; color:#fca5a5;" data-i18n="fw_del_tbl_title">Delete Built-in / System Table</h2>
+                <h2 style="margin:0; font-size:15px; color:var(--err-text);" data-i18n="fw_del_tbl_title">Delete Built-in / System Table</h2>
                 <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
               </div>
               <div id="fwDelTblBody"></div>
@@ -1211,6 +1237,7 @@
           <button type="button" class="subtab" data-sub="gw-smart" data-i18n="sub_gw_smart">Smart Select</button>
           <button type="button" class="subtab" data-sub="gw-ss" data-i18n="sub_gw_ss">Shadowsocks Share</button>
           <button type="button" class="subtab" data-sub="gw-bird" data-i18n="sub_gw_bird">BIRD 2 BGP</button>
+          <button type="button" class="subtab" data-sub="gw-activity" data-i18n="sub_gw_activity">Activity</button>
         </div>
 
         <!-- Sub 3A: Streamlined Transparent Gateway (Fixed TPROXY/eBPF · Subscriptions · Nodes & Monitor · Routing) -->
@@ -1341,6 +1368,7 @@
                 </div>
                 <div class="gw-sel-controls">
                   <select id="gwSelQuickPick"></select>
+                  <label class="check-row" style="margin:0;"><input type="checkbox" id="gwSelCloseConns"><span data-i18n="gw_sel_close_conns">Close old connections</span></label>
                   <button type="button" class="btn btn-secondary btn-sm" id="btnGwSelApply" data-i18n="gw_hot_switch">Switch</button>
                   <button type="button" class="btn btn-primary btn-sm" id="btnGwAddGroup" data-i18n="gw_add_ut_group">+ URLTest Group</button>
                 </div>
@@ -1664,6 +1692,17 @@
                   <button type="button" class="btn btn-secondary btn-sm sr-mirror-chip" data-mirror="">Direct</button>
                 </div>
               </div>
+
+              <div id="srDnsHostsWrap" class="sr-dns-hosts-wrap">
+                <div class="lbl" style="margin:0 0 2px;" data-i18n="sr_dns_hosts_title">Static DNS Hosts</div>
+                <div class="muted" style="font-size:12px; margin-bottom:8px;" data-i18n="sr_dns_hosts_desc">Pin domains to fixed IPs for LAN services (NAS, router, printers). Evaluated before all routing rules.</div>
+                <div class="row" style="gap:6px; flex-wrap:wrap; margin-bottom:8px;">
+                  <input type="text" id="srHostDomain" class="mono" style="flex:1; min-width:160px;" data-i18n-placeholder="sr_host_domain_ph" placeholder="domain (e.g. nas.lan)">
+                  <input type="text" id="srHostIps" class="mono" style="flex:1; min-width:180px;" data-i18n-placeholder="sr_host_ips_ph" placeholder="IPs, comma separated">
+                  <button type="button" class="btn btn-secondary btn-sm" id="btnSrAddHost" data-i18n="sr_host_add">Add Host</button>
+                </div>
+                <div id="srDnsHostsList"></div>
+              </div>
             </div>
           </section>
 
@@ -1709,6 +1748,48 @@
                 <tbody id="srRulesBody"></tbody>
               </table>
             </div>
+          </section>
+
+          <section class="card" id="srDevicesCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="sr_devices_title">Per-Device Routing Overrides</h2>
+                <span class="bento-pill" id="srDeviceCountPill">0</span>
+              </div>
+              <div class="row" style="gap:6px;">
+                <button type="button" class="btn btn-primary btn-sm" id="btnSrAddDevice" data-i18n="sr_dev_btn_add">+ Device</button>
+              </div>
+            </div>
+            <p class="muted" style="margin:0 0 10px;" data-i18n="sr_devices_desc">Pin specific LAN devices (by source CIDR) to a forced outbound or a fallback default. Force entries are evaluated before simple routing rules.</p>
+            <div class="table-wrap">
+              <table class="resp">
+                <thead>
+                  <tr>
+                    <th style="width:42px;" data-i18n="sr_col_on">On</th>
+                    <th data-i18n="sr_dev_col_name">Name</th>
+                    <th data-i18n="sr_dev_col_cidrs">Source CIDRs</th>
+                    <th style="width:110px;" data-i18n="sr_dev_col_mode">Mode</th>
+                    <th style="width:200px;" data-i18n="sr_dev_target_lbl">Target Outbound</th>
+                    <th style="width:160px; text-align:right;" data-i18n="fw_col_actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="srDevicesBody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="card" id="srRulesetsCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="sr_rulesets_title">Tier 2 Rule-Set Cache</h2>
+              </div>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnSrRefreshRulesets" data-i18n="btn_refresh">Refresh</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnSrSyncRulesets" data-i18n="sr_rulesets_sync">Sync to USB Now</button>
+              </div>
+            </div>
+            <p class="muted" style="margin:0 0 10px;" data-i18n="sr_rulesets_desc">BIRD nchnroutes prefix table, sing-box declared rule-sets and the local dynamic cache (Tier 2, USB-synced).</p>
+            <div id="srRulesetsBody"><div class="muted" data-i18n="sr_rulesets_empty">No ruleset data available.</div></div>
           </section>
         </div>
 
@@ -1846,6 +1927,11 @@
               <label class="lbl" data-i18n="ss_probe_url">Probe URL</label>
               <input type="text" id="ssProbeUrl" class="mono" placeholder="https://www.gstatic.com/generate_204">
             </div>
+            <div class="row" style="gap:18px; flex-wrap:wrap; margin-top:12px;">
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="ssBackoffEnabled" checked><span data-i18n="ss_backoff_enabled">Exponential Backoff for Failed Nodes (5m → 15m → 1h)</span></label>
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="ssStallTriggerEnabled"><span data-i18n="ss_stall_trigger">Stall-Triggered Early Probe</span></label>
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="ssCloseConnsOnSwitch"><span data-i18n="ss_close_conns_switch">Close Old Connections After Switch</span></label>
+            </div>
           </section>
         </div>
 
@@ -1955,6 +2041,20 @@
             </div>
             <div id="gwBirdMsg" class="alert" role="status" aria-live="polite"></div>
             <pre id="gwBirdRaw" class="code"></pre>
+          </section>
+
+          <section class="card" id="birdBypassCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="bird_bypass_title">Policy Routing &amp; Bypass Overview</h2>
+                <span class="badge warn" id="birdBypassTproxy">-</span>
+              </div>
+              <div class="row" style="gap:6px;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnBirdBypassRefresh" data-i18n="btn_refresh">Refresh</button>
+              </div>
+            </div>
+            <p class="muted" style="margin:0 0 10px;" data-i18n="bird_bypass_desc">ip rule / table 200 / main routes plus the TPROXY readiness verdict.</p>
+            <div id="birdBypassBody"><div class="muted" data-i18n="bird_bypass_empty">No routing data.</div></div>
           </section>
 
           <div id="modalBirdRosScript" class="modal-backdrop hidden" role="dialog" aria-modal="true">
@@ -2137,6 +2237,88 @@
                   </tr>
                 </thead>
                 <tbody id="ssBlBody"></tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+
+        <!-- Sub 3A-3: Live Activity (Batch 3) — routing trace, live connections & LAN devices -->
+        <div id="sub-gw-activity" class="hidden">
+          <section class="card" id="gwTraceCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="gw_trace_title">Routing Decision Trace</h2>
+              </div>
+            </div>
+            <p class="muted" style="margin:0 0 10px;" data-i18n="gw_trace_desc">Simulate the full routing decision for a domain, IP or URL against the live profile, BIRD state and per-device overrides.</p>
+            <div class="row" style="gap:6px; flex-wrap:wrap; margin-bottom:10px;">
+              <input type="text" id="gwTraceTarget" class="mono" style="flex:1; min-width:200px;" data-i18n-placeholder="gw_trace_ph" placeholder="domain, IP or URL">
+              <select id="gwTraceSource" style="width:auto; min-width:150px;"></select>
+              <button type="button" class="btn btn-primary btn-sm" id="btnGwTrace" data-i18n="gw_trace_btn">Trace</button>
+            </div>
+            <div id="gwTraceResult" class="gw-trace-result"><div class="muted" data-i18n="gw_trace_hint">Enter a target above and click Trace.</div></div>
+          </section>
+
+          <section class="card" id="gwConnsCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="gw_conns_title">Live Connections</h2>
+                <span class="bento-pill" id="gwConnsCount">0</span>
+                <span class="muted mono" id="gwConnsTotals" style="font-size:11px;"></span>
+              </div>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-danger btn-sm" id="btnGwConnCloseAll" data-i18n="gw_conns_close_all">Close All</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnGwConnPause" data-i18n="gw_conns_pause">Pause</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnGwConnRefresh" data-i18n="btn_refresh">Refresh</button>
+              </div>
+            </div>
+            <div class="row" style="gap:6px; flex-wrap:wrap; margin-bottom:10px;">
+              <input type="text" id="gwConnSearch" style="flex:1; min-width:180px;" data-i18n-placeholder="gw_conns_search_ph" placeholder="Filter by host, IP, alias, rule...">
+              <select id="gwConnOutFilter" style="width:auto; min-width:140px;"></select>
+              <select id="gwConnSrcFilter" style="width:auto; min-width:140px;"></select>
+            </div>
+            <div class="table-wrap">
+              <table class="resp">
+                <thead>
+                  <tr>
+                    <th data-i18n="gw_conns_col_source">Source Device</th>
+                    <th data-i18n="gw_conns_col_target">Target</th>
+                    <th data-i18n="gw_conns_col_rule">Matched Rule</th>
+                    <th data-i18n="gw_conns_col_outbound">Outbound / Node</th>
+                    <th style="width:150px;" data-i18n="gw_conns_col_traffic">Traffic ↑ / ↓</th>
+                    <th style="width:64px; text-align:right;" data-i18n="fw_col_actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="gwConnsBody"></tbody>
+              </table>
+            </div>
+          </section>
+
+          <section class="card" id="gwDevicesCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="gw_devices_title">LAN Devices &amp; Aliases</h2>
+              </div>
+              <div class="row" style="gap:6px;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnGwDevRefresh" data-i18n="btn_refresh">Refresh</button>
+              </div>
+            </div>
+            <p class="muted" style="margin:0 0 10px;" data-i18n="gw_devices_desc">Kernel neighbors plus live per-device traffic. Set an alias or jump straight to a per-device routing override.</p>
+            <div class="table-wrap">
+              <table class="resp">
+                <thead>
+                  <tr>
+                    <th data-i18n="gw_dev_col_alias">Alias</th>
+                    <th data-i18n="gw_dev_col_ip">IP</th>
+                    <th data-i18n="gw_dev_col_mac">MAC</th>
+                    <th data-i18n="gw_dev_col_iface">Interface / State</th>
+                    <th style="width:90px;" data-i18n="gw_dev_col_conns">Active Conns</th>
+                    <th style="width:130px;" data-i18n="gw_dev_col_traffic">Traffic</th>
+                    <th data-i18n="gw_dev_col_domains">Top Domains</th>
+                    <th style="width:180px; text-align:right;" data-i18n="fw_col_actions">Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="gwDevicesBody"></tbody>
               </table>
             </div>
           </section>
@@ -2429,7 +2611,7 @@
         <div class="modal-backdrop hidden" id="modalGwBatchDel">
           <div class="modal-dialog">
             <div class="sb-modal-head">
-              <h2 style="margin:0; font-size:15px; color:#fca5a5;" data-i18n="gw_batch_del_title">Confirm Batch Delete Nodes</h2>
+              <h2 style="margin:0; font-size:15px; color:var(--err-text);" data-i18n="gw_batch_del_title">Confirm Batch Delete Nodes</h2>
               <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
             </div>
             <div id="gwBatchDelSummary" style="margin:10px 0 8px; font-size:13px;"></div>
@@ -2899,6 +3081,83 @@
           </div>
         </div>
 
+        <!-- Batch 3: LAN device alias modal -->
+        <div id="modalDevAlias" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+          <div class="modal-dialog" style="max-width:460px;">
+            <div class="sb-modal-head">
+              <h2 style="margin:0; font-size:15px;" data-i18n="gw_dev_alias_title">Device Alias</h2>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+            </div>
+            <div class="modal-body">
+              <div class="field" style="margin:0 0 10px;">
+                <label class="lbl" data-i18n="gw_dev_alias_key_lbl">Device Key</label>
+                <input type="text" id="devAliasKey" class="mono" readonly>
+              </div>
+              <div class="field" style="margin:0 0 10px;">
+                <label class="lbl" data-i18n="gw_dev_col_alias">Alias</label>
+                <input type="text" id="devAliasName" maxlength="64" data-i18n-placeholder="gw_dev_alias_name_ph" placeholder="e.g. TV Room">
+              </div>
+              <div class="field" style="margin:0 0 10px;">
+                <label class="lbl" data-i18n="sr_dev_note_lbl">Note</label>
+                <input type="text" id="devAliasNote" maxlength="128" data-i18n-placeholder="gw_dev_alias_note_ph" placeholder="Optional note">
+              </div>
+              <p class="muted" style="margin:0 0 12px; font-size:12px;" data-i18n="gw_dev_alias_del_hint">Empty alias removes it on save.</p>
+              <div class="row" style="gap:6px; justify-content:flex-end;">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnSaveDevAlias" data-i18n="gw_dev_alias_save">Save Alias</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Batch 3: per-device routing override modal -->
+        <div id="modalSrDevice" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+          <div class="modal-dialog" style="max-width:560px;">
+            <div class="sb-modal-head">
+              <h2 style="margin:0; font-size:15px;" data-i18n="sr_dev_modal_title">Device Routing Override</h2>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+            </div>
+            <div class="modal-body">
+              <div class="field" style="margin:0 0 10px;">
+                <label class="lbl" data-i18n="sr_dev_pick_lbl">Known Device</label>
+                <select id="srDevPickKnown"></select>
+              </div>
+              <div class="grid-2" style="margin-bottom:10px;">
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="sr_dev_col_name">Name</label>
+                  <input type="text" id="srDevName" maxlength="64" data-i18n-placeholder="sr_dev_name_ph" placeholder="Display name">
+                </div>
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="sr_dev_col_mode">Mode</label>
+                  <select id="srDevMode">
+                    <option value="force" data-i18n="sr_dev_mode_force">Force</option>
+                    <option value="default" data-i18n="sr_dev_mode_default">Default</option>
+                  </select>
+                </div>
+              </div>
+              <div class="field" style="margin:0 0 10px;">
+                <label class="lbl" data-i18n="sr_dev_col_cidrs">Source CIDRs</label>
+                <textarea id="srDevCidrs" rows="2" class="mono" data-i18n-placeholder="sr_dev_cidrs_ph" placeholder="Comma or newline separated"></textarea>
+              </div>
+              <div class="grid-2" style="margin-bottom:10px;">
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="sr_dev_target_lbl">Target Outbound</label>
+                  <select id="srDevTarget"></select>
+                </div>
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="sr_dev_note_lbl">Note</label>
+                  <input type="text" id="srDevNote" maxlength="128" data-i18n-placeholder="sr_dev_note_ph" placeholder="Optional">
+                </div>
+              </div>
+              <label class="check-row" style="margin:0 0 12px;"><input type="checkbox" id="srDevEnabled" checked><span data-i18n="sr_col_on">Enabled</span></label>
+              <div class="row" style="gap:6px; justify-content:flex-end;">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnSaveSrDevice" data-i18n="sr_dev_save">Save Override</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- Smart Select (智能优选) decision logs -->
         <div id="modalSsLogs" class="modal-backdrop hidden" role="dialog" aria-modal="true">
           <div class="modal-dialog modal-lg" style="max-width:780px;">
@@ -3141,50 +3400,31 @@
       <!-- ==================== 5. TERMINAL & LOGS ==================== -->
       <div id="tab-console" class="hidden">
         <div class="subtabs" data-group="console">
-          <button type="button" class="subtab active" data-sub="con-term" data-i18n="sub_term">Web Terminal</button>
-          <button type="button" class="subtab" data-sub="con-logs" data-i18n="sub_logs">System Logs</button>
+          <button type="button" class="subtab active" data-sub="con-logs" data-i18n="sub_logs">System Logs</button>
+          <button type="button" class="subtab" data-sub="con-log-policy" data-i18n="sub_log_policy">Storage &amp; Rotation</button>
         </div>
 
-        <div id="sub-con-term">
-          <section class="card">
-            <div class="card-head">
-              <h2 data-i18n="term_title">Web Terminal &amp; VM Serial Console</h2>
-              <div class="row">
-                <select id="termTargetSel" style="width:auto; min-width:190px;"></select>
-                <button type="button" class="btn btn-primary btn-sm" id="btnConnectTerm">Connect</button>
-                <button type="button" class="btn btn-secondary btn-sm" id="btnDisconnectTerm">Disconnect</button>
-              </div>
-            </div>
-            <div id="termContainer" class="term-native-wrap"></div>
-            <div class="term-keys-bar" id="termKeysBar">
-              <button type="button" class="btn btn-secondary btn-sm" data-tkey="esc">Esc</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-tkey="tab">Tab</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-tkey="ctrlc">Ctrl+C</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-tkey="ctrld">Ctrl+D</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-tkey="ctrlbracket" title="Detach virsh console">Ctrl+]</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-tkey="up">↑</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-tkey="down">↓</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-tkey="enter">Enter</button>
-              <button type="button" class="btn btn-secondary btn-sm" data-tkey="clear">Clear</button>
-            </div>
-            <p class="muted" style="margin:8px 0 0;">
-              Built-in PTY WebSocket (single process, zero extra daemons). Inside VM Serial Console tap <span class="mono">Enter</span> if blank, <span class="mono">Ctrl+]</span> to detach.
-            </p>
-          </section>
-        </div>
-
-        <div id="sub-con-logs" class="hidden">
+        <div id="sub-con-logs">
           <section class="card">
             <div class="card-head">
               <h2 data-i18n="logs_title">System Logs (journald)</h2>
-              <div class="row">
-                <label class="check-row"><input type="checkbox" id="logLiveTail"><span>Live Tail (3s)</span></label>
-                <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshLogs" data-i18n="btn_refresh">Refresh</button>
-                <a class="btn btn-secondary btn-sm" id="btnDownloadLogs" href="/api/logs/download?unit=all&lines=1000">Download .log</a>
-              </div>
             </div>
-            <div class="grid-4" style="margin-bottom:12px;">
-              <div class="field" style="margin:0;"><label class="lbl">Unit / Scope</label>
+            <div id="logsSummaryStrip" class="logs-summary-strip">
+              <div class="logs-summary-item"><span class="k" data-i18n="logs_sum_used">RAM Used</span><span class="v mono" id="logsSumUsed">-</span></div>
+              <div class="logs-summary-item"><span class="k" data-i18n="logs_sum_budget">RAM Budget</span><span class="v mono" id="logsSumBudget">-</span></div>
+              <div class="logs-summary-item"><span class="k" data-i18n="logs_sum_shards">Active/Archived Shards</span><span class="v mono" id="logsSumShards">-</span></div>
+              <div class="logs-summary-item"><span class="k" data-i18n="logs_sum_isolated">Isolated Services</span><span class="v mono" id="logsSumIsolated">-</span></div>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnGoLogPolicy" data-i18n="logs_goto_policy">Storage &amp; Rotation</button>
+            </div>
+            <div class="row" style="flex-wrap:wrap; gap:8px; margin-bottom:12px;">
+              <label class="check-row"><input type="checkbox" id="logLiveTail"><span data-i18n="logs_live_tail">Live Tail (3s)</span></label>
+              <label class="check-row"><input type="checkbox" id="logWrapToggle" checked><span data-i18n="logs_line_wrap">Line Wrap</span></label>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnCopyLogs" data-i18n="logs_btn_copy">Copy</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshLogs" data-i18n="btn_refresh">Refresh</button>
+              <a class="btn btn-secondary btn-sm" id="btnDownloadLogs" href="/api/logs/download?unit=all&lines=300" data-i18n="logs_btn_download">Download .log</a>
+            </div>
+            <div class="log-filter-grid">
+              <div class="field" style="margin:0;"><label class="lbl" for="logUnit" data-i18n="logs_lbl_unit">Unit / Scope</label>
                 <select id="logUnit">
                   <option value="all">All System Logs</option>
                   <option value="kernel">Kernel (dmesg)</option>
@@ -3197,6 +3437,7 @@
                   <option value="mirage-rs">mirage-rs</option>
                   <option value="appliance-web">appliance-web</option>
                   <option value="appliance-vfio">appliance-vfio (PCIe)</option>
+                  <option value="appliance-smart-select">appliance-smart-select</option>
                   <option value="appliance-cache-sync">appliance-cache-sync</option>
                   <option value="appliance-bird-routes">appliance-bird-routes</option>
                   <option value="appliance-sub-sync">appliance-sub-sync</option>
@@ -3208,7 +3449,22 @@
                   <option value="vm-preload">vm-ram-preload</option>
                 </select>
               </div>
-              <div class="field" style="margin:0;"><label class="lbl">Severity</label>
+              <div class="field" style="margin:0;"><label class="lbl" for="logNamespace" data-i18n="logs_lbl_namespace">Log Namespace</label>
+                <select id="logNamespace">
+                  <option value="all" data-i18n="logs_ns_all">All Namespaces</option>
+                  <option value="default" data-i18n="logs_ns_default">Default Namespace</option>
+                  <option value="app-sing-box">app-sing-box</option>
+                  <option value="app-mirage-rs">app-mirage-rs</option>
+                  <option value="app-web">app-web</option>
+                  <option value="app-smart-select">app-smart-select</option>
+                  <option value="app-bird">app-bird</option>
+                  <option value="app-libvirtd">app-libvirtd</option>
+                  <option value="app-nftables">app-nftables</option>
+                  <option value="app-networkd">app-networkd</option>
+                  <option value="app-ssh">app-ssh</option>
+                </select>
+              </div>
+              <div class="field" style="margin:0;"><label class="lbl" for="logPriority" data-i18n="logs_lbl_priority">Severity</label>
                 <select id="logPriority">
                   <option value="all">All</option>
                   <option value="err">Error &amp; Critical</option>
@@ -3216,14 +3472,92 @@
                   <option value="info">Info+</option>
                 </select>
               </div>
-              <div class="field" style="margin:0;"><label class="lbl">Lines</label>
-                <select id="logLines"><option value="100">100</option><option value="300" selected>300</option><option value="1000">1000</option></select>
+              <div class="field" style="margin:0;"><label class="lbl" for="logSince" data-i18n="logs_lbl_since">Time Range</label>
+                <select id="logSince">
+                  <option value="all" data-i18n="logs_since_all">All Time</option>
+                  <option value="15m" data-i18n="logs_since_15m">Last 15 min</option>
+                  <option value="1h" data-i18n="logs_since_1h">Last 1 hour</option>
+                  <option value="6h" data-i18n="logs_since_6h">Last 6 hours</option>
+                  <option value="24h" data-i18n="logs_since_24h">Last 24 hours</option>
+                  <option value="today" data-i18n="logs_since_today">Today</option>
+                </select>
               </div>
-              <div class="field" style="margin:0;"><label class="lbl">Filter Keyword</label>
-                <input type="text" id="logQuery" placeholder="r8168, bird, error...">
+              <div class="field" style="margin:0;"><label class="lbl" for="logLines" data-i18n="logs_lbl_lines">Lines</label>
+                <select id="logLines"><option value="100">100</option><option value="300" selected>300</option><option value="500">500</option><option value="1000">1000</option><option value="2000">2000</option></select>
+              </div>
+              <div class="field" style="margin:0;"><label class="lbl" for="logQuery" data-i18n="logs_lbl_query">Filter Keyword</label>
+                <input type="text" id="logQuery" data-i18n-placeholder="logs_query_ph" placeholder="r8168, bird, error...">
               </div>
             </div>
-            <div id="logViewer" class="log-viewer">Loading logs...</div>
+            <div id="logMetaLine" class="muted mono" style="font-size:11.5px; margin-bottom:8px;">-</div>
+            <div id="logViewer" class="log-viewer is-wrap">Loading logs...</div>
+          </section>
+        </div>
+
+        <div id="sub-con-log-policy" class="hidden">
+          <section class="card" id="logBudgetCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="log_pol_budget_title">Volatile RAM Log Budget</h2>
+                <span class="badge ok" id="logStorageModeBadge" data-i18n="log_pol_volatile_badge">Storage=volatile</span>
+              </div>
+              <div class="row" style="gap:6px;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnLogRotateAll" data-i18n="log_pol_rotate_all">Rotate All</button>
+                <button type="button" class="btn btn-danger btn-sm" id="btnLogClearAll" data-i18n="log_pol_clear_all">Clear All</button>
+              </div>
+            </div>
+            <div class="meter-head"><span class="mono" id="logBudgetText">-</span><span></span></div>
+            <div class="meter-bar"><div class="meter-fill" id="logBudgetBar" style="width:0%;"></div></div>
+          </section>
+
+          <section class="card" id="logGlobalPolicyCard">
+            <div class="card-head">
+              <div class="row" style="gap:8px; flex-wrap:wrap;">
+                <h2 data-i18n="log_pol_global_title">Default Namespace Policy</h2>
+                <span class="bento-pill mono" id="logGlobalUsage">-</span>
+              </div>
+              <div class="row" style="gap:6px;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnLogRotateDefault" data-i18n="log_pol_rotate_default">Rotate</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnLogClearDefault" data-i18n="log_pol_clear_default">Clear</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnSaveLogGlobal" data-i18n="log_pol_save_global">Save Global Policy</button>
+              </div>
+            </div>
+            <div class="grid-3">
+              <div class="field" style="margin:0;"><label class="lbl" for="logGlobMaxMb" data-i18n="log_pol_lbl_max_mb">Max RAM (MB)</label>
+                <input type="number" id="logGlobMaxMb" min="4" max="128" step="1"></div>
+              <div class="field" style="margin:0;"><label class="lbl" for="logGlobShardMb" data-i18n="log_pol_lbl_shard_mb">Shard Size (MB)</label>
+                <input type="number" id="logGlobShardMb" min="1" max="32" step="1"></div>
+              <div class="field" style="margin:0;"><label class="lbl" for="logGlobMaxShards" data-i18n="log_pol_lbl_max_shards">Max Shards</label>
+                <input type="number" id="logGlobMaxShards" min="2" max="100" step="1"></div>
+              <div class="field" style="margin:0;"><label class="lbl" for="logGlobRotate" data-i18n="log_pol_lbl_rotate">Rotate Interval</label>
+                <select id="logGlobRotate"><option value="" data-i18n="log_pol_opt_auto">Automatic</option><option value="1h">1h</option><option value="6h">6h</option><option value="12h">12h</option><option value="1day">1day</option><option value="7day">7day</option></select></div>
+              <div class="field" style="margin:0;"><label class="lbl" for="logGlobRetention" data-i18n="log_pol_lbl_retention">Retention</label>
+                <select id="logGlobRetention"><option value="" data-i18n="log_pol_opt_auto">Automatic</option><option value="6h">6h</option><option value="12h">12h</option><option value="1day">1day</option><option value="3day">3day</option><option value="7day">7day</option><option value="14day">14day</option></select></div>
+              <div class="field" style="margin:0;"><label class="lbl" for="logGlobLevel" data-i18n="log_pol_lbl_level">Max Level</label>
+                <select id="logGlobLevel"><option value="debug">debug</option><option value="info">info</option><option value="notice">notice</option><option value="warning">warning</option><option value="err">err</option></select></div>
+            </div>
+            <label class="check-row" style="margin-top:10px;"><input type="checkbox" id="logGlobCompress"><span data-i18n="log_pol_lbl_compress">Compress archived shards</span></label>
+            <div id="logPolicyMsg" class="alert" role="status" aria-live="polite" style="margin-top:10px;"></div>
+          </section>
+
+          <section class="card" id="logServicesPolicyCard">
+            <div class="card-head">
+              <h2 data-i18n="log_pol_services_title">Per-Service Log Isolation</h2>
+              <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshLogPolicy" data-i18n="btn_refresh">Refresh</button>
+            </div>
+            <p class="muted" style="margin:0 0 12px;" data-i18n="log_pol_services_desc">Each enabled service gets its own RAM journal namespace (LogNamespace) so one chatty unit can never evict another unit's logs. Policies persist to Tier 1 and are re-applied at boot.</p>
+            <div class="table-wrap">
+              <table class="resp" id="logServicesPolicyTable">
+                <thead><tr>
+                  <th data-i18n="log_pol_col_service">Service / Unit</th>
+                  <th data-i18n="log_pol_col_state">Namespace &amp; Live State</th>
+                  <th data-i18n="log_pol_col_ram">RAM Usage &amp; Shards</th>
+                  <th data-i18n="log_pol_col_rule">Size &amp; Sharding Rule</th>
+                  <th data-i18n="log_pol_col_actions">Actions</th>
+                </tr></thead>
+                <tbody id="logServicesPolicyBody"></tbody>
+              </table>
+            </div>
           </section>
         </div>
       </div>
@@ -3269,7 +3603,7 @@
                 <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
               </div>
               <p class="muted" style="margin:10px 0;" data-i18n="export_modal_desc"></p>
-              <p class="muted" style="margin:0 0 10px; color:var(--warn, #d97706);" data-i18n="export_sensitive_warn"></p>
+              <p class="muted" style="margin:0 0 10px; color:var(--warn-text);" data-i18n="export_sensitive_warn"></p>
               <label style="display:flex; align-items:center; gap:8px; margin:0 0 12px; font-size:13px;">
                 <input type="checkbox" id="exportEncryptChk">
                 <span data-i18n="export_encrypt_label">Encrypt with passphrase (openssl AES-256)</span>
@@ -3784,9 +4118,75 @@
 <div id="mobileSheetBackdrop" class="mobile-sheet-backdrop hidden" role="dialog" aria-modal="true" aria-label="More sections">
   <div class="mobile-sheet">
     <button type="button" class="btn btn-secondary" data-sheet-tab="gateway" data-i18n="nav_gateway">Transparent Gateway</button>
-    <button type="button" class="btn btn-secondary" data-sheet-tab="console" data-i18n="nav_console">Terminal &amp; Logs</button>
+    <button type="button" class="btn btn-secondary" id="btnMobileTerm" data-i18n="term_open_btn">Web Terminal</button>
+    <button type="button" class="btn btn-secondary" data-sheet-tab="console" data-i18n="nav_console">System Logs</button>
     <button type="button" class="btn btn-secondary" data-sheet-tab="system" data-i18n="nav_system">Backup &amp; System</button>
     <button type="button" class="btn btn-danger" id="btnLogoutMobile" data-i18n="btn_logout">Sign Out</button>
+  </div>
+</div>
+
+<!-- Web Terminal popup modal (decoupled from tabs; session survives hiding) -->
+<div id="modalWebTerminal" class="modal-backdrop hidden">
+  <div class="modal-dialog modal-terminal" id="modalWebTerminalDialog">
+    <div class="modal-head term-modal-head">
+      <div class="row" style="gap:8px; flex-wrap:wrap; min-width:0;">
+        <h2 data-i18n="term_title">Web Terminal &amp; VM Serial Console</h2>
+        <span id="termStatusBadge" class="badge">Disconnected</span>
+      </div>
+      <div class="row" style="gap:6px; flex-wrap:wrap;">
+        <select id="termTargetSel" style="width:auto; min-width:210px;"></select>
+        <button type="button" class="btn btn-primary btn-sm" id="btnConnectTerm" data-i18n="term_btn_connect">Connect</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnDisconnectTerm" data-i18n="term_btn_disconnect">Disconnect</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnTermMaximize" data-i18n="term_btn_maximize">Maximize</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnTermClose" data-i18n="term_btn_hide">Hide</button>
+      </div>
+    </div>
+    <div id="termContainer" class="term-native-wrap"></div>
+    <div class="term-keys-bar" id="termKeysBar">
+      <button type="button" class="btn btn-secondary btn-sm" data-tkey="esc">Esc</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-tkey="tab">Tab</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-tkey="ctrlc">Ctrl+C</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-tkey="ctrld">Ctrl+D</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-tkey="ctrlbracket" title="Detach virsh console">Ctrl+]</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-tkey="up">↑</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-tkey="down">↓</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-tkey="enter">Enter</button>
+      <button type="button" class="btn btn-secondary btn-sm" data-tkey="clear">Clear</button>
+    </div>
+    <p class="muted" style="margin:8px 0 0; font-size:12px;" data-i18n="term_modal_hint">Built-in PTY WebSocket (single process, zero extra daemons). Hiding this window keeps the session alive in the background. Inside VM Serial Console tap Enter if blank, Ctrl+] to detach.</p>
+  </div>
+</div>
+
+<!-- Per-service log isolation policy modal -->
+<div id="modalLogPolicy" class="modal-backdrop hidden">
+  <div class="modal-dialog">
+    <div class="modal-head">
+      <h2 id="modalLogPolicyTitle">Service Log Policy</h2>
+      <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" id="btnCloseLogPolicyModal">✕</button>
+    </div>
+    <input type="hidden" id="lpServiceKey">
+    <label class="check-row"><input type="checkbox" id="lpEnabled"><span data-i18n="log_pol_enable_isolation">Enable isolated LogNamespace for this service</span></label>
+    <div class="grid-3" style="margin-top:10px;">
+      <div class="field" style="margin:0;"><label class="lbl" for="lpMaxMb" data-i18n="log_pol_lbl_max_mb">Max RAM (MB)</label>
+        <input type="number" id="lpMaxMb" min="2" max="64" step="1"></div>
+      <div class="field" style="margin:0;"><label class="lbl" for="lpShardMb" data-i18n="log_pol_lbl_shard_mb">Shard Size (MB)</label>
+        <input type="number" id="lpShardMb" min="1" max="16" step="1"></div>
+      <div class="field" style="margin:0;"><label class="lbl" for="lpMaxShards" data-i18n="log_pol_lbl_max_shards">Max Shards</label>
+        <input type="number" id="lpMaxShards" min="2" max="50" step="1"></div>
+      <div class="field" style="margin:0;"><label class="lbl" for="lpRotate" data-i18n="log_pol_lbl_rotate">Rotate Interval</label>
+        <select id="lpRotate"><option value="" data-i18n="log_pol_opt_auto">Automatic</option><option value="1h">1h</option><option value="6h">6h</option><option value="12h">12h</option><option value="1day">1day</option><option value="7day">7day</option></select></div>
+      <div class="field" style="margin:0;"><label class="lbl" for="lpRetention" data-i18n="log_pol_lbl_retention">Retention</label>
+        <select id="lpRetention"><option value="" data-i18n="log_pol_opt_auto">Automatic</option><option value="6h">6h</option><option value="12h">12h</option><option value="1day">1day</option><option value="3day">3day</option><option value="7day">7day</option><option value="14day">14day</option></select></div>
+      <div class="field" style="margin:0;"><label class="lbl" for="lpLevel" data-i18n="log_pol_lbl_level">Max Level</label>
+        <select id="lpLevel"><option value="debug">debug</option><option value="info">info</option><option value="notice">notice</option><option value="warning">warning</option><option value="err">err</option></select></div>
+    </div>
+    <label class="check-row" style="margin-top:10px;"><input type="checkbox" id="lpCompress"><span data-i18n="log_pol_lbl_compress">Compress archived shards</span></label>
+    <div id="lpBudgetHint" class="muted mono" style="font-size:12px; margin-top:10px;">-</div>
+    <div id="lpModalMsg" class="alert" role="status" aria-live="polite" style="margin-top:10px;"></div>
+    <div class="row-between" style="margin-top:14px;">
+      <button type="button" class="btn btn-secondary btn-sm" id="btnCancelLogPolicyModal" data-i18n="btn_cancel">Cancel</button>
+      <button type="button" class="btn btn-primary btn-sm" id="btnSaveServiceLogPolicy" data-i18n="log_pol_save_service">Save Policy</button>
+    </div>
   </div>
 </div>
 

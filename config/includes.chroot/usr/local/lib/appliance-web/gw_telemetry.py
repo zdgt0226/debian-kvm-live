@@ -3,6 +3,7 @@ Live proxy telemetry: connection/node aggregation, HTTP & TCPing delay probing (
 """
 
 import concurrent.futures
+import ipaddress
 import json
 import os
 import re
@@ -14,6 +15,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from pathlib import Path
 
 import gw_common
 import gw_binaries
@@ -34,6 +36,8 @@ _LAST_DELAYS = {}   # tag -> {"delay_ms": int|None, "status": "ok"|"timeout"|"er
 
 _GROUP_BEST = {}    # group_tag -> {"node": str, "delay_ms": int|None, "status": "ok"|"timeout", "tested_at": float}
 
+DEVICES_FILE = Path("/etc/appliance/devices.json")
+
 def _api_base_url(profile: dict) -> str:
     listen = str((profile.get("misc") or {}).get("api_listen") or "127.0.0.1:9090").strip()
     if listen.startswith(":"):
@@ -41,6 +45,372 @@ def _api_base_url(profile: dict) -> str:
     elif listen.startswith("0.0.0.0:"):
         listen = "127.0.0.1:" + listen.split(":", 1)[1]
     return f"http://{listen}"
+
+def _conn_int(val) -> int:
+    """Coerce a counter field to a non-negative int (0 on anything else)."""
+    try:
+        v = int(val)
+    except (TypeError, ValueError):
+        return 0
+    return v if v > 0 else 0
+
+def _normalize_device_key(key: str) -> str:
+    """Normalize a device key to a lowercase MAC (aa:bb:cc:dd:ee:ff) or a canonical
+    IPv4/IPv6 address string; '' when the key is neither."""
+    s = str(key or "").strip().lower()
+    if not s:
+        return ""
+    if re.match(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", s):
+        return s
+    try:
+        return str(ipaddress.ip_address(s))
+    except ValueError:
+        return ""
+
+def load_device_aliases() -> dict:
+    """Load the /etc/appliance/devices.json alias map; safe empty defaults on any error."""
+    doc = {"schema_version": 1, "aliases": {}}
+    try:
+        raw = json.loads(DEVICES_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return doc
+    if not isinstance(raw, dict) or not isinstance(raw.get("aliases"), dict):
+        return doc
+    for k, v in raw["aliases"].items():
+        nk = _normalize_device_key(k)
+        if not nk or not isinstance(v, dict):
+            continue
+        doc["aliases"][nk] = {
+            "alias": str(v.get("alias") or "")[:64],
+            "note": str(v.get("note") or "")[:128],
+        }
+    return doc
+
+def save_device_alias(key: str, alias: str = "", note: str = "") -> dict:
+    """Persist one LAN device alias (atomic tmp write + os.replace); a blank
+    alias AND note deletes the key. Raises ValueError for keys that are neither
+    a MAC address nor an IPv4/IPv6 address. Returns the full saved document."""
+    nk = _normalize_device_key(key)
+    if not nk:
+        raise ValueError("Invalid device key: expected a MAC address (aa:bb:cc:dd:ee:ff) or an IPv4/IPv6 address")
+    doc = load_device_aliases()
+    a = str(alias or "").strip()[:64]
+    n = str(note or "").strip()[:128]
+    if not a and not n:
+        doc["aliases"].pop(nk, None)
+    else:
+        doc["aliases"][nk] = {"alias": a, "note": n}
+    DEVICES_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = DEVICES_FILE.with_name(DEVICES_FILE.name + ".tmp")
+    with gw_common._config_lock():
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, DEVICES_FILE)
+    return doc
+
+def _read_kernel_neighbors() -> list:
+    """Parse `ip -j neigh show` into [{ip, mac, iface, state}]; [] on any failure
+    (non-Linux, missing iproute2, timeout or unparseable output)."""
+    try:
+        r = gw_common._run(["ip", "-j", "neigh", "show"], timeout=3)
+    except Exception:
+        return []
+    if getattr(r, "returncode", 1) != 0:
+        return []
+    try:
+        items = json.loads(r.stdout or "[]")
+    except ValueError:
+        return []
+    out = []
+    if not isinstance(items, list):
+        return []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        ip = str(it.get("ip") or it.get("dst") or "").strip()
+        mac = str(it.get("lladdr") or "").strip().lower()
+        if not ip or not mac:
+            continue
+        raw_state = it.get("state")
+        state_str = (
+            ",".join(str(x).strip() for x in raw_state if str(x).strip())
+            if isinstance(raw_state, list) else str(raw_state or "").strip()
+        )
+        out.append({
+            "ip": ip,
+            "mac": mac,
+            "iface": str(it.get("dev") or it.get("ifname") or "").strip(),
+            "state": state_str,
+        })
+    return out
+
+def _fetch_engine_connections(active_eng: str, base: str) -> list:
+    """Best-effort live connection list from the running engine's local API
+    (Clash /connections for sing-box, /api/connections for mirage-rs which
+    does not implement it -> safe empty fallback). Never raises."""
+    if active_eng in ("sing-box", "sing-box-ebpf"):
+        path = "/connections"
+    elif active_eng == "mirage-rs":
+        path = "/api/connections"
+    else:
+        return []
+    try:
+        data = _http_json(f"{base}{path}", timeout=2.5)
+    except Exception:
+        return []
+    conns = data.get("connections") if isinstance(data, dict) else None
+    return conns if isinstance(conns, list) else []
+
+def get_live_connections(engine: str = "", q: str = "", outbound: str = "", source_ip: str = "", limit: int = 200) -> dict:
+    """Live per-connection view enriched with kernel-neighbor MAC -> device aliases.
+
+    Filters: ``q`` (case-insensitive substring over host/dst_ip/source_ip/
+    device_alias/rule/chains), ``outbound`` (membership in chains), ``source_ip``
+    (exact match). Results sort by upload+download descending and are capped at
+    ``limit`` (clamped to 1..500)."""
+    st = metrics_logs_mgr.read_proxy_status()
+    active_eng = str(st.get("active_engine") or "none")
+    prof_eng = "mirage-rs" if (str(engine or "").strip() == "mirage-rs"
+                               or (not str(engine or "").strip() and active_eng == "mirage-rs")) else "sing-box"
+    prof = gw_profile.load_gateway_profile(prof_eng)
+    base = _api_base_url(prof)
+    raw_conns = _fetch_engine_connections(active_eng, base) if st.get("running") else []
+
+    mac_of_ip = {}
+    for n in _read_kernel_neighbors():
+        mac_of_ip.setdefault(str(n.get("ip") or ""), str(n.get("mac") or ""))
+    aliases = load_device_aliases()["aliases"]
+
+    def _alias_for(src_ip: str) -> str:
+        # First the source IP itself, then its neighbor-table MAC.
+        for k in (str(src_ip or "").strip(), mac_of_ip.get(str(src_ip or "").strip(), "")):
+            if not k:
+                continue
+            rec = aliases.get(k)
+            if isinstance(rec, dict) and str(rec.get("alias") or "").strip():
+                return str(rec["alias"]).strip()
+        return ""
+
+    q_l = str(q or "").strip().lower()
+    ob_f = str(outbound or "").strip()
+    sip_f = str(source_ip or "").strip()
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        limit = 200
+    limit = max(1, min(500, limit))
+
+    all_conns = []
+    outbounds_seen = set()
+    sources_seen = set()
+    for c in raw_conns:
+        if not isinstance(c, dict):
+            continue
+        meta = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+        chains = [str(x) for x in (c.get("chains") or []) if str(x).strip()]
+        src_ip = str(meta.get("source_ip") or meta.get("sourceIP") or "").strip()
+        rec = {
+            "id": str(c.get("id") or ""),
+            "source_ip": src_ip,
+            "source_port": _conn_int(meta.get("source_port") or meta.get("sourcePort")),
+            "host": str(meta.get("host") or "").strip(),
+            "dst_ip": str(meta.get("destination_ip") or meta.get("destinationIP") or "").strip(),
+            "dst_port": _conn_int(meta.get("destination_port") or meta.get("destinationPort")),
+            "network": str(meta.get("network") or "").strip().lower(),
+            "rule": str(meta.get("rule") or "").strip(),
+            "rule_payload": str(meta.get("rulePayload") or meta.get("rule_payload") or "").strip(),
+            "chains": chains,
+            "outbound": chains[-1] if chains else "",
+            "node": chains[0] if chains else "",
+            "upload": _conn_int(c.get("upload")),
+            "download": _conn_int(c.get("download")),
+            "start": str(c.get("start") or ""),
+            "device_alias": _alias_for(src_ip),
+        }
+        all_conns.append(rec)
+        outbounds_seen.update(chains)
+        if src_ip:
+            sources_seen.add(src_ip)
+
+    filtered = []
+    for rec in all_conns:
+        if sip_f and rec["source_ip"] != sip_f:
+            continue
+        if ob_f and ob_f not in rec["chains"]:
+            continue
+        if q_l:
+            hay = " ".join(
+                [rec["host"], rec["dst_ip"], rec["source_ip"], rec["device_alias"], rec["rule"]] + rec["chains"]
+            ).lower()
+            if q_l not in hay:
+                continue
+        filtered.append(rec)
+
+    filtered.sort(key=lambda r: (r["upload"] + r["download"]), reverse=True)
+    return {
+        "running": bool(st.get("running")),
+        "engine": active_eng,
+        "total_count": len(all_conns),
+        "filtered_count": len(filtered),
+        "upload_total": sum(r["upload"] for r in filtered),
+        "download_total": sum(r["download"] for r in filtered),
+        "outbounds": sorted(outbounds_seen),
+        "sources": sorted(sources_seen),
+        "connections": filtered[:limit],
+    }
+
+def close_connections(conn_id: str = "", group_tag: str = "", source_ip: str = "",
+                      close_all: bool = False, engine: str = "") -> dict:
+    """Close live connections via the engine's local API (sing-box/sing-box-ebpf).
+
+    ``close_all`` -> DELETE /connections; ``conn_id`` -> DELETE /connections/<id>;
+    ``group_tag``/``source_ip`` -> match current connections (both conditions must
+    hold when both are given) and DELETE each id. Stopped or unsupported engines
+    (mirage-rs) are safe no-ops returning closed=0."""
+    result = {"ok": True, "closed": 0, "errors": []}
+    st = metrics_logs_mgr.read_proxy_status()
+    active_eng = str(st.get("active_engine") or "none")
+    if not st.get("running") or active_eng not in ("sing-box", "sing-box-ebpf"):
+        return result
+    prof_eng = "mirage-rs" if (str(engine or "").strip() == "mirage-rs"
+                               or (not str(engine or "").strip() and active_eng == "mirage-rs")) else "sing-box"
+    prof = gw_profile.load_gateway_profile(prof_eng)
+    base = _api_base_url(prof)
+    cid = str(conn_id or "").strip()
+    gtag = str(group_tag or "").strip()
+    sip = str(source_ip or "").strip()
+    try:
+        if close_all:
+            result["closed"] = len([c for c in _fetch_engine_connections(active_eng, base)
+                                    if isinstance(c, dict) and str(c.get("id") or "").strip()])
+            _http_json(f"{base}/connections", method="DELETE", timeout=5.0)
+            return result
+        if cid:
+            _http_json(f"{base}/connections/{urllib.parse.quote(cid, safe='')}", method="DELETE", timeout=4.0)
+            result["closed"] = 1
+            return result
+        if not gtag and not sip:
+            return result
+        targets = []
+        for c in _fetch_engine_connections(active_eng, base):
+            if not isinstance(c, dict):
+                continue
+            tcid = str(c.get("id") or "").strip()
+            if not tcid:
+                continue
+            if gtag and gtag not in [str(x) for x in (c.get("chains") or []) if str(x).strip()]:
+                continue
+            if sip:
+                meta = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+                if str(meta.get("source_ip") or meta.get("sourceIP") or "").strip() != sip:
+                    continue
+            targets.append(tcid)
+        for tcid in targets:
+            try:
+                _http_json(f"{base}/connections/{urllib.parse.quote(tcid, safe='')}", method="DELETE", timeout=4.0)
+                result["closed"] += 1
+            except Exception as exc:
+                result["errors"].append(f"{tcid}: {str(exc)[:120]}")
+    except Exception as exc:
+        result["errors"].append(str(exc)[:200])
+    return result
+
+def list_lan_devices(engine: str = "") -> dict:
+    """LAN device roster: kernel neighbors + live per-source-IP connection aggregates
+    (active_conns/upload/download/top_domains) + saved device aliases (including
+    alias keys not yet seen in the neighbor table)."""
+    st = metrics_logs_mgr.read_proxy_status()
+    active_eng = str(st.get("active_engine") or "none")
+    prof_eng = "mirage-rs" if (str(engine or "").strip() == "mirage-rs"
+                               or (not str(engine or "").strip() and active_eng == "mirage-rs")) else "sing-box"
+    per_src = {}
+    if st.get("running") and active_eng in ("sing-box", "sing-box-ebpf"):
+        prof = gw_profile.load_gateway_profile(prof_eng)
+        base = _api_base_url(prof)
+        for c in _fetch_engine_connections(active_eng, base):
+            if not isinstance(c, dict):
+                continue
+            meta = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+            src = str(meta.get("source_ip") or meta.get("sourceIP") or "").strip()
+            if not src:
+                continue
+            rec = per_src.setdefault(src, {"active_conns": 0, "upload": 0, "download": 0, "domain_counts": {}})
+            rec["active_conns"] += 1
+            rec["upload"] += _conn_int(c.get("upload"))
+            rec["download"] += _conn_int(c.get("download"))
+            host = str(meta.get("host") or "").strip()
+            if host:
+                rec["domain_counts"][host] = rec["domain_counts"].get(host, 0) + 1
+
+    neigh = _read_kernel_neighbors()
+    mac_of_ip = {}
+    for n in neigh:
+        mac_of_ip.setdefault(str(n.get("ip") or ""), str(n.get("mac") or ""))
+    aliases = load_device_aliases()["aliases"]
+
+    def _top_domains(counts: dict) -> list:
+        return sorted(counts, key=lambda d: (-counts[d], d))[:3]
+
+    devices = []
+    seen = set()
+    for n in neigh:
+        ip = str(n.get("ip") or "").strip()
+        if not ip or ip in seen:
+            continue
+        seen.add(ip)
+        rec = per_src.get(ip) or {"active_conns": 0, "upload": 0, "download": 0, "domain_counts": {}}
+        arec = aliases.get(ip) or {}
+        devices.append({
+            "ip": ip,
+            "mac": str(n.get("mac") or ""),
+            "iface": str(n.get("iface") or ""),
+            "state": str(n.get("state") or ""),
+            "alias": str(arec.get("alias") or ""),
+            "note": str(arec.get("note") or ""),
+            "active_conns": rec["active_conns"],
+            "upload": rec["upload"],
+            "download": rec["download"],
+            "top_domains": _top_domains(rec["domain_counts"]),
+        })
+    for src, rec in per_src.items():
+        if src in seen:
+            continue
+        seen.add(src)
+        arec = aliases.get(src) or {}
+        devices.append({
+            "ip": src,
+            "mac": mac_of_ip.get(src, ""),
+            "iface": "",
+            "state": "",
+            "alias": str(arec.get("alias") or ""),
+            "note": str(arec.get("note") or ""),
+            "active_conns": rec["active_conns"],
+            "upload": rec["upload"],
+            "download": rec["download"],
+            "top_domains": _top_domains(rec["domain_counts"]),
+        })
+    for key, arec in aliases.items():
+        if key in seen:
+            continue
+        seen.add(key)
+        arec = arec if isinstance(arec, dict) else {}
+        is_mac = bool(re.match(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$", key))
+        devices.append({
+            "ip": "" if is_mac else key,
+            "mac": key if is_mac else "",
+            "iface": "",
+            "state": "",
+            "alias": str(arec.get("alias") or ""),
+            "note": str(arec.get("note") or ""),
+            "active_conns": 0,
+            "upload": 0,
+            "download": 0,
+            "top_domains": [],
+        })
+
+    devices.sort(key=lambda d: (0 if d["active_conns"] > 0 else 1,
+                                -(d["upload"] + d["download"]), d["ip"]))
+    return {"devices": devices, "aliases": aliases}
 
 def _http_json(url: str, method: str = "GET", body=None, timeout: float = 4.0):
     data = json.dumps(body).encode("utf-8") if body is not None else None
@@ -598,7 +968,7 @@ def test_nodes_delay(nodes: list, mode: str = "http", test_url: str = "https://w
         resp["warning"] = probe_error
     return resp
 
-def select_proxy_node(group_tag: str, node_tag: str, engine: str = "") -> dict:
+def select_proxy_node(group_tag: str, node_tag: str, engine: str = "", close_conns: bool = False) -> dict:
     st = metrics_logs_mgr.read_proxy_status()
     active_eng = st.get("active_engine") or "none"
     prof_eng = "mirage-rs" if (engine == "mirage-rs" or (not engine and active_eng == "mirage-rs")) else "sing-box"
@@ -625,10 +995,18 @@ def select_proxy_node(group_tag: str, node_tag: str, engine: str = "") -> dict:
 
     prof["groups"]["selector_default"] = ntag
     gw_profile.save_gateway_profile(prof, engine=prof_eng)
-    return {
+    result = {
         "ok": True,
         "group": gtag,
         "selected": ntag,
         "live_switched": live_switched,
         "message": f"Switched '{gtag}' -> '{ntag}'" + (" (live hot-switch)." if live_switched else " (saved default for next start)."),
     }
+    if close_conns:
+        # Best effort: drop connections stuck on the old node so the switch takes
+        # effect immediately. Failures here must never break the node switch.
+        try:
+            result["closed_connections"] = _conn_int(close_connections(group_tag=gtag, engine=engine).get("closed"))
+        except Exception:
+            result["closed_connections"] = 0
+    return result

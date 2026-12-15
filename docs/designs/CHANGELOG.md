@@ -10,6 +10,58 @@
 
 ---
 
+## 2026-12-15 (文档：确立 Web UI 设计原则「以布局自解释，减少冗余标签」)
+
+- **原因**：梳理 `AGENTS.md` 时误删了末尾的 UI 设计理念句（`Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.`）；该理念对 Web 面板 UI 打磨仍有指导价值，应作为正式设计原则沉淀。
+- **变更**：在 `AGENTS.md` 新增「二、Web UI 设计原则」章节（原「绝对禁止的操作」「变更追溯规范」顺延为三、四），并同步至 `docs/designs/DOONA-GROUPS-UX-2026-12-13.md` 作为全局设计原则。
+- **关键文件**：`AGENTS.md`、`docs/designs/DOONA-GROUPS-UX-2026-12-13.md`、`docs/designs/CHANGELOG.md`。
+- **验证**：两处文档渲染检查通过，章节编号与交叉引用一致，未改动任何技术内容。
+
+---
+
+## 2026-12-15 (UI 修复：弹窗内 `<select>` 浅色模式箭头平铺与深色模式箭头丢失)
+
+- **原因**：`app.css` 中 `.modal-dialog :is(input, select, textarea)` 与 `.auth-wrap :is(input, select, textarea)` 使用了 `background: var(--bg)` 简写属性，其优先级 `(0,1,1)` 高于基础 `select` `(0,0,1)`，导致弹窗/登录卡片内所有 `<select>`（包括网页终端弹窗 `#termTargetSel`）的 `background-repeat`、`background-size`、`background-position` 与深色模式 `background-image` 被重置；浅色模式下 `:root[data-theme="light"] select` `(0,2,1)` 仅覆写了 `background-image`，进而导致下拉箭头以原始高度横向平铺覆满整个下拉框。
+- **变更**：将 `app.css` 中 `.modal-dialog`/`.auth-wrap` 输入控件及基础控件的背景声明改为 `background-color`，保留 `<select>` 自定义箭头的 `background-image`/`no-repeat`/`position`/`size`；在 `tests/test_v4_appliance.py` 新增回归断言防止再次引入 `background:` 简写覆盖。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/app.css`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
+- **验证**：`tests.test_v4_appliance`（含 `TestLogsPolicyAndDegradationI18n.test_batch_b_css_classes_and_palette`）通过，纯 LF 与花括号配平校验通过。
+
+---
+
+## 2026-12-14 (Batch A+B：运行时降级全量 i18n / 网页终端弹窗化解耦 / 专用日志管理与易失性分片存储策略)
+
+- **原因**：总览降级告警此前仅能渲染后端硬编码英文文案，无法随 EN/中 切换本地化；内嵌式终端子页占用宝贵的「日志管理」导航位且无法后台保活；journald 日志与所有服务共享同一 RAM 缓冲，单一高频服务可挤占其他服务日志且无按服务隔离/轮转/清理能力。本次交付 Batch A（后端结构化降级 i18n 载荷 + `logs_policy_mgr` 易失性日志策略引擎）与 Batch B（前端终端弹窗 + 专用日志管理/存储策略 UI + 降级 i18n + UI 测试）。
+- **变更**：
+  - **Batch A（后端）**：`web_system.get_runtime_degradations` 为每条降级告警附加 `title_key`/`detail_key`/`params` 三元组（旧英文字段保留兼容）；新增 `logs_policy_mgr.py`：`Storage=volatile` 强制 RAM-only、全局 RAM 预算 + 9 个受管服务 `LogNamespace` 隔离（`/etc/appliance/log-policy.json` Tier 1 持久化、256MB 总预算硬顶、`appliance-apply-credentials.sh` 开机重应用钩子）、`scan_journal_ram_usage` 按命名空间统计分片、`run_log_maintenance`（rotate/vacuum/clear）与 `restart_managed_service`（appliance-web 走 systemd-run 延迟自重启）；`appliance-web` 新增全鉴权 `GET/POST /api/logs/policy`、`POST /api/logs/maintenance`、`POST /api/logs/policy/restart-unit`，`/api/logs(.download)` 透传 `since`/`namespace` 过滤。
+  - **Batch B（前端）**：`index.html` 侧栏 console 图标改日志文档、顶栏 `#btnQuickTerm` 增加实时会话绿点、移动 sheet 新增 `#btnMobileTerm`；`#tab-console` 重构为「System Logs + Storage & Rotation」双子页（RAM 摘要条、命名空间/时间范围过滤、行内换行/复制/下载、策略三卡片：全局预算/默认命名空间/按服务隔离表），彻底移除 `#sub-con-term`；新增 `#modalWebTerminal` 弹窗终端（最大化、Esc/Tab 直透 xterm、Alt+T 全局开关、隐藏不杀会话、VM 串口 Console 一键拉起）与 `#modalLogPolicy` 服务策略弹窗；`app.js` 新增 `tf`/`i18nKeyExists` 本地化渲染降级告警、`updateTermStatusUi`/`openTerminalModal`/`closeTerminalModal` 终端弹窗解耦、`loadLogPolicy`/`renderLogPolicyOverview`/`runLogMaint`/`restartLogService` 日志策略 UI 全链路；`i18n.js` 新增全部 `ov_deg_*`（含 `{param}` 占位符与后端严格对齐）、`term_*`、`logs_*`、`log_pol_*` 键并保持 EN/ZH 100% 对称（移除废弃 `sub_term`）；`app.css` 全部新增样式复用 Rosé Pine Moon/Dawn 令牌（零旧版硬编码色值）。
+  - **测试**：`tests/test_v4_appliance.py` 新增 `TestLogsPolicyAndDegradationI18n` 四组 Batch B UI 校验（HTML ID/legacy 移除、JS 接线与 xterm 守卫、CSS 类与调色板、i18n 对称性 + 后端 `title_key`/`detail_key`/占位符全覆盖）。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{web_system,logs_policy_mgr,metrics_logs_mgr,persistence_mgr}.py`、`config/includes.chroot/usr/local/sbin/{appliance-web,appliance-apply-credentials.sh}`、`config/includes.chroot/etc/appliance/persist.manifest`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.css,app.js,i18n.js}`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
+- **验证**：`node --check app.js/i18n.js` 过；全文件纯 LF；`python3 -B -m unittest` 三个相关测试类 40/40 通过；i18n EN/ZH 910 键全对称、HTML/JS 引用零缺失、降级键占位符与 `web_system.py` 后端参数严格一致；`app.css` 零旧版硬编码色值。
+
+---
+
+## 2026-12-14 (透明网关与系统观测增强：实时连接/分流试算/设备分流/降级与内存预算/Smart Select 退避/规则集与旁路视图)
+
+- **原因**：参考 `honk`（Doona 活动/流诊断/Score 退避）与 `landscape`（设备维度观测/规则与自监控），在不引入数据库与重型前端框架前提下补齐透明旁路由排障与控制面闭环（排除链式多跳，仅覆盖 #1/#2/#3/#4/#5/#6/#8）。
+- **变更**：
+  - **Batch 1（Schema / 编译 / 核心观测）**：`persist.manifest` 与 `persistence_mgr.DEFAULT_MANIFEST` 纳入 `etc/appliance/devices.json`；`sb_profile.py` 与 `sb_compile.py` 新增 `simple_routing.device_overrides`（`force` 前置 `ip_is_private: direct` 防回环，`default` 置于规则后）、`dns.hosts`（sing-box `>=1.12` `type: hosts` / `1.11` `predefined` 规则，Mirage-rs 透传并提示 CIDR 差异）及 `smart_select.{backoff_enabled,stall_trigger_enabled,close_conns_on_switch}`；`gw_telemetry.py` 新增设备别名持久化、内核邻居融合 `list_lan_devices`、`get_live_connections`、`close_connections` 与 `select_proxy_node(..., close_conns=...)`；`gw_smartselect.py` 新增坏节点指数退避（5m→15m→1h + 全挂兜底 + 手动重置）、活跃流有发无收停滞提前评估、以及切节点可选自动断开旧连接。
+  - **Batch 2（诊断服务 / 健康监控 / 鉴权 API）**：新增 `gw_diag.py` 实现 `trace_routing_target`（静态 Hosts → 私有直连 → 强制设备覆写 → 简洁分流精确/规则集提示 → 默认设备覆写 → Final/Smart Select 实际节点解析与 BIRD `nchnroutes.conf` IPv4 前缀交叉检查）、`get_ruleset_cache_status`/`refresh_ruleset_cache` 与 `get_bypass_route_overview`；`web_system.py` 新增 `get_cgroup_memory_budget`、`get_runtime_degradations` 与 3s TTL `get_system_health`；`appliance-web` 接入 9 个全鉴权接口与 `/api/proxy/select` `close_conns` 透传。
+  - **Batch 3（Doona Rosé Pine UI 与国际化）**：`index.html`/`app.css`/`app.js`/`i18n.js` 新增总览 `#ovDegradationsCard` + `#ovMemBudgetCard`、透明网关 `#sub-gw-activity`（规则试算/3s 可暂停实时连接表与断连/局域网设备与别名弹窗）、简洁分流 `#srDevicesCard`/`#modalSrDevice` + `#srDnsHostsWrap` + `#srRulesetsCard`、Smart Select 3 开关与退避角标、代理节点 `#gwSelCloseConns` 勾选及 BIRD `#birdBypassCard`；全部样式严格复用 Rosé Pine 令牌并保持 EN/ZH 100% 键对称。
+- **关键文件**：`config/includes.chroot/etc/appliance/persist.manifest`、`config/includes.chroot/usr/local/lib/appliance-web/{sb_profile,sb_compile,gw_telemetry,gw_smartselect,gw_diag,web_system,persistence_mgr}.py`、`config/includes.chroot/usr/local/sbin/appliance-web`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.css,app.js,i18n.js}`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
+- **验证**：`node --check app.js/i18n.js` 过；Python 语法/纯 LF/零 `__pycache__`/零旧版蓝绿硬编码/i18n EN-ZH 全键对齐检验全过；相关 8 个测试类 96/96 通过。
+
+---
+
+## 2026-12-14 (UI/UX：Doona / Rosé Pine 视觉体系与 Shell 层级反转重构)
+
+- **原因**：原 UI 采用冷蓝/Slate 深色配色与传统「深色侧栏 + 扁平内容区」外壳，与目标产品形态（Doona demo.daeuniverse.org 风格）不一致，且明暗主题存在大量硬编码遗留色值导致亮色主题对比度与一致性不足。本次交付：全量迁移至 Rosé Pine 设计令牌（暗色 Moon `#232136` 基底 / 亮色 Dawn `#faf4ed` 基底），并采用 Shell 表面层级反转布局（Options 1A + 2A）：侧栏回落页面底色、`.content` 主舞台抬升为 `--surface` 圆角面板、内部 `.card`/`.bento-card` 回落 `--bg`，形成 Doona 式三层表面纵深。
+- **变更**：
+  - `app.css`：`:root` 与 `:root[data-theme="light"]` 全量重写为 Rosé Pine Moon/Dawn 令牌（新增 `--hl-low/med/high`、`--subtle`、`--on-accent/ok/warn/err`、`--iris`、`--rose`、`--rp-c1..c6`、`--radius-xs/xl`、`--shadow-elevated/lg`、`--underlay`；`--border` 改为 `color-mix` 半透明描边；保留 `--ctrl-h*`/`--topbar-h`/`--ease-out`/`--font`/`--mono` 与全部 `@font-face`）。Shell 反转：`.app-shell` 限宽 1600px 居中、`.sidebar` 240px 回落 `--bg` 无边线、`.brand-mark` 改实心描边块、`.brand-name` 应用 `--rp-c1→c3→c6` 三色渐变字标、`.nav-item` 40px 高/悬停 `--hl-low`/激活 `color-mix(accent 14%, surface-2)`、`.topbar` 去底边线、`.content` 抬升 `--surface` + `--radius-xl` 顶部圆角（≤960px 同步适配）。组件迁移：`.subtabs` 分段控件（`--surface-2` 底 + 激活 `--surface`/accent 描边/`--shadow`）、`.badge` 改 `--radius-xs` + 36% `color-mix` 语义边线、`.btn-primary/ok` 去假高光改 `--on-accent/--on-ok` 实色、输入框默认 `--surface`/`--border-strong`（`.modal-dialog`/`.auth-wrap` 内回落 `--bg`）+ accent 26% focus 环、`<select>` 箭头 SVG 与 checkbox/radio checked 图形按明暗主题切换 `--on-accent` 对比色（`#191724`/`#fffaf3`）、`.modal-backdrop`/`.toast-item`/`.modal-dialog` 改用 `--underlay`/`--surface`+`--shadow-elevated`/`--shadow-lg`、`.auth-wrap .card` 显式保持 `--surface` 抬升。全量清理 `:root` 之外全部硬编码冷蓝/翠绿/Slate 色值（含 `.bento-*`、`.core-tile`、`.meter-*`、`.topo-*`、`.nft-*`、`.sb-*` Scratch 画布/调色板/迷你芯片、`.gw-*`、`.sr-*`、`.ssel-*` 及亮色覆写规则），统一迁移为 `var(--*)` 与 `color-mix(in srgb, ...)`；`.sb-block` 类别色板改为 `color-mix(类别色 30%, --surface-2)` 双主题自适应 tint（dnat 类别因无橙色令牌映射至 `--rose`）。
+  - `index.html`：`#metaThemeColor` 默认值与首启预设脚本改为 `#232136`/`#faf4ed`；删除确认标题 `#fca5a5` → `var(--err-text)`（2 处）；导出敏感警告 `var(--warn, #d97706)` → `var(--warn-text)`。
+  - `app.js`：`applyTheme` 的 `metaThemeColor` 同步切换 `#faf4ed`/`#232136`；两处 xterm.js 终端配色统一为 Rosé Pine Dawn/Moon（`#f4ede8`/`#191724` 底 + `#286983`/`#9ccfd8` 光标）；内联色值迁移（`#fcd34d`/`#fbbf24` → `var(--warn-text)`，`#fca5a5`/`#f87171` → `var(--err-text)`，`#93c5fd` → `var(--accent-text)`，节点组行 `rgba(59,130,246,…)`/`rgba(15,23,42,…)` → `color-mix`/`var(--panel-subtle)`）。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/{app.css,app.js,index.html}`、`docs/designs/CHANGELOG.md`。
+- **验证**：`node --check app.js` 零语法错误；`TestSimpleRoutingMode` + `TestSmartSelectCore` + `TestSmartSelectApiAndService` + `TestSmartSelectUiAndI18n` + `TestGatewayProfileAndUi` 56/56 通过；全量 `tests.test_v4_appliance` 157/157 通过；Python 扫描确认 `app.css`（`:root` 外）与 `app.js`/`index.html` 零残留旧版 `#2563eb`/`#3b82f6`/`#1d4ed8`/`#0a0f17`/`#10b981`/`#059669`/`#ef4444`/`#fca5a5` 及 `rgba(37, 99, 235`/`rgba(59, 130, 246`/`rgba(16, 185, 129`；三个文件纯 LF（零 `\r`）；CSS 花括号配平；`--ctrl-h*`/`--topbar-h`/`@font-face`/Inter/PingFang SC 与全部既有类名/ID 保留。
+
 ## 2026-12-14 (简洁分流：URLTest 测速组快速添加与规则弹窗联动适配)
 
 - **原因**：简洁分流（gw-simple）面板此前无法直接管理 URLTest 测速组：用户需切到「透明网关 -> 代理节点」标签页才能新建/测速/编辑/删除测速组，规则弹窗中也缺少快速建组入口，导致「为 AI/流媒体规则一键绑定地区测速组」这类常见操作路径过长。本次交付：简洁分流内嵌测速组卡片网格 + 地区一键添加条 + 规则弹窗内快速建组联动，并打通后端 `apply_simple_routing` 对 `urltest_groups` 的整体替换能力。
