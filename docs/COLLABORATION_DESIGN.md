@@ -183,7 +183,7 @@ flowchart LR
 2. **OTA URL 拉取 SSRF 守卫（`_check_ota_url_host` + `_SafeRedirectHandler`）**：
    * 仅允许 `http://` 与 `https://` 协议；在初始请求及**每一跳 HTTP 重定向**时解析目标主机名全部 IPv4/IPv6 地址（含 IPv4-mapped IPv6 如 `::ffff:127.0.0.1`），严格拒绝回环地址（`127.0.0.0/8`, `::1`）、链路本地/云元数据地址（`169.254.0.0/16`, `fe80::/10`）、未指定地址（`0.0.0.0`）与组播地址；保留 RFC1918 私网地址段（`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`）以支持从局域网 NAS/PC 拉取固件。
 3. **磁盘布局版本门禁与 Fail-Closed Ed25519 固件验签**：
-   * 校验 `/slots/a/build-info.json` 中的 `layout_version <= CURRENT_LAYOUT_VERSION`（当前为 `1`）；若新固件要求更高分区布局版本，明确拒绝在线 OTA 并提示整盘重刷。
+   * 校验 `/slots/a/build-info.json` 中的 `layout_version <= CURRENT_LAYOUT_VERSION`（当前为 `1`）；若新固件要求更高分区布局版本，明确拒绝在线 OTA 并提示整盘重刷。**引导层契约**：在线 OTA 不覆写 P1/P2 共享引导文件（`core.img`/`BOOTX64.EFI`/`grub.cfg`），`slot.cfg` 仅限设置 `slot_version` 与 `slot_kargs`（禁用 `BOOTX64.EFI` 固定模块集外语法）；任何改动 GPT 布局、P2 约定、`grubenv` 字段或必需 GRUB 模块的破兼容变更必须同步递增 `layout_version` 与 `CURRENT_LAYOUT_VERSION`。
    * 运行时以双信任锚加载公钥：只读内置公钥 `/usr/share/appliance/ota-pubkey.pem` 与 Tier 1 覆盖/轮换公钥 `/etc/appliance/ota-pubkey.pem`（单文件支持多 PEM 块轮换）。`verify_manifest_signature()` 默认 **Fail-Closed**：无公钥或缺 `manifest.sha256.sig` 一律拒绝（仅显式 `allow_unsigned=True` 降级放行），公钥与签名均存在时通过 `openssl pkeyutl -verify -pubin -rawin` 逐把验签，损坏或伪造签名即使开启 `allow_unsigned` 也绝不放行。
 
 ### 4.4 已知能力与安全边界（Known Operational Boundaries）

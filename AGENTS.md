@@ -18,6 +18,7 @@
   - `tools/build-disk-image.sh` 产出唯一固件包 `debian-kvm-<ver>-amd64.img.gz`（GPT：`P1 1M EF02 BIOS Boot` + `P2 2048M FAT32 LABEL=APPLIANCE` + `P3 64M ext4 LABEL=persistence`，首启 `appliance-grow-persistence.service` 幂等扩满 P3）。
   - 同一文件兼用于全新刷盘（UEFI + Legacy BIOS 统一 GRUB2 引导）与 Web UI 流式 OTA（提取 `/slots/a/*` 写入备用槽，峰值内存 `< 8 MiB`，GRUB `grubenv` Try-Once + `appliance-ota-confirm.service` 自动转正 + 硬件看门狗故障回滚）。
   - **Fail-Closed 固件签名链**：私钥由 `tools/ota-keygen.sh` 存于仓库外 `/root/.config/debian-kvm-live/ota-signing.key`（mode 600）；内置公钥固化于 `config/includes.chroot/usr/share/appliance/ota-pubkey.pem`（支持 Tier 1 `/etc/appliance/ota-pubkey.pem` 覆盖与多公钥轮换）。`ota_mgr.py` 默认 Fail-Closed 验签，损坏/伪造签名一律拒绝。
+  - **引导层冻结与 `layout_version` 契约**：在线 OTA 严禁覆写 A/B 共享的 P1（BIOS `core.img`）与 P2 引导文件（`/EFI/BOOT/BOOTX64.EFI`、`/boot/grub/grub.cfg`），避免断电双槽变砖；每槽 `slot.cfg` 仅限设置 `slot_version` 与 `slot_kargs`（严禁使用 `BOOTX64.EFI` 固定模块集之外的 GRUB 语法）；凡改动 GPT 分区布局、P2 目录约定、`grubenv` 字段或必需 GRUB 模块的破兼容变更，**必须同步递增** `tools/build-disk-image.sh` 的 `layout_version` 与 `ota_mgr.CURRENT_LAYOUT_VERSION`，由旧机熔断拦截并提示整盘重刷。
 
 ### 2. 三层清单持久化机制（运行时 U 盘完全卸载）
 
