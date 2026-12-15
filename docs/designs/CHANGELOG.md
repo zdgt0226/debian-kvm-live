@@ -10,6 +10,17 @@
 
 ---
 
+## 2026-12-15 (文档治理：重构规范 `AGENTS.md` 开发准则并同步 `COLLABORATION_DESIGN.md`)
+
+- **原因**：原 `AGENTS.md` 侧重架构摘要，缺少与 `v4.7.7` 现网能力对齐的条目（Fail-Closed Ed25519 OTA 签名、Smart Select/诊断观测、全内存 `LogNamespace` 日志策略）以及可执行的后端/Shell/前端/测试门禁与测试宿主机安全准则；`docs/COLLABORATION_DESIGN.md` 仍停留在 `v4.7.6` 且缺少新增模块与 Fail-Closed 验签描述。
+- **变更**：
+  - `AGENTS.md` 重构为 6 大精炼章节：v4.7 架构与不变量（含 Ed25519 OTA、Manifest 双写同步、`simple_routing`/`gw_diag`/`logs_policy_mgr`）、代码与工程规范（纯标准库/薄路由/原子写盘/流式边界/LF+shebang+`auto/config`/pyflakes）、Web UI 准则（保留布局自解释原则、Rosé Pine 令牌、`background-color:` 避坑、Vanilla JS & i18n 强对称）、测试与签名构建发布门禁（`verify-release.sh --pre-build` 与全量门禁）、7 条绝对安全红线（新增禁止未授权改动线上测试机与禁止破坏 RAM-only 防磨损不变量）、Git Conventional Commits 与变更追溯规范。
+  - `docs/COLLABORATION_DESIGN.md` 同步版本头至 `v4.7.7`，更新模块所有权矩阵（补齐 `gw_smartselect.py`、`gw_diag.py`、`logs_policy_mgr.py`、`tools/ota-keygen.sh`、`tools/verify-release.sh`、内置 `ota-pubkey.pem` 与 214+ 单测规模）以及 Fail-Closed Ed25519 签名验证与构建说明。
+- **关键文件**：`AGENTS.md`、`docs/COLLABORATION_DESIGN.md`、`docs/designs/CHANGELOG.md`。
+- **验证**：`bash tools/verify-release.sh --pre-build` 全部门禁通过；三份文档纯 LF（零 `\r`）与引用路径存在性核验通过。
+
+---
+
 ## 2026-12-15 (构建发布：v4.7.7 首个 Ed25519 签名固件镜像与 OTA 公钥入库)
 
 - **原因**：交付 P1-1 固件签名供应链：生成官方 Ed25519 OTA 签名密钥对，将公钥固化进只读 SquashFS 信任锚（`/usr/share/appliance/ota-pubkey.pem`），并以该密钥签名重建统一磁盘镜像，使 fail-closed OTA 策略下的设备可验证升级链。
