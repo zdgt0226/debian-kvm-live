@@ -39,6 +39,7 @@ from urllib.parse import parse_qs, urlparse
 LIB_DIR = "/usr/local/lib/appliance-web"
 if LIB_DIR not in sys.path:
     sys.path.insert(0, LIB_DIR)
+import applog
 import gw_binaries
 import gw_profile
 import gw_subs
@@ -80,6 +81,13 @@ from web_system import (
 )
 import web_system
 
+# Audit P2-8 (2026-12-15 log audit): remote-backup failures previously left
+# no server-side trace (only the 400 JSON blurb reached the browser). Route
+# them through applog so journald carries an auditable WARNING per failure.
+# Only the safe error message already shown to the client is logged — never
+# credentials or remote endpoints with embedded keys.
+APP_LOG = applog.get_logger("appliance-web")
+
 STATIC_DIR = Path("/usr/local/share/appliance-web")
 XTERM_DIR = Path("/usr/share/javascript/xterm")
 RUN_VM_DIR = Path("/run/vm")
@@ -95,6 +103,13 @@ HEADER_READ_TIMEOUT = REQUEST_SOCKET_TIMEOUT
 WS_CONN_SEM = threading.BoundedSemaphore(8)
 _PREINIT_REBOOT_ARMED = False
 http.client._MAXHEADERS = 100
+
+# Audit P2-1 (2026-12-15 log audit): browsers/clients aborting mid-response
+# (tab closed, download cancelled, keep-alive idle reset) is normal traffic,
+# not a server fault. Treat these as benign connection teardown everywhere a
+# response is written instead of fake 500s + tracebacks (89 occurrences / 11
+# days on the test host).
+_CLIENT_DISCONNECT_ERRORS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
 
 # Audit E-08 (was P2-5): one-time, short-lived tokens bridging the passphrase
 # from an authenticated POST to the browser-navigation GET download (an <a>
@@ -280,6 +295,16 @@ class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPS
             super().process_request_thread(request, client_address)
         finally:
             self._conn_sem.release()
+
+    def handle_error(self, request, client_address):
+        # Audit P2-1: client aborts (BrokenPipe / ConnectionReset /
+        # ConnectionAborted) are expected browser behaviour, not server
+        # faults — never dump a traceback for them; anything else keeps the
+        # default stderr logging.
+        if isinstance(sys.exc_info()[1], _CLIENT_DISCONNECT_ERRORS):
+            return
+        super().handle_error(request, client_address)
+
 def make_handler(web_port):
     class _DeadlineSocketIO(io.RawIOBase):
         """Wraps unbuffered socket I/O so every underlying recv() enforces a hard monotonic deadline."""
@@ -357,20 +382,31 @@ def make_handler(web_port):
                 raw.deadline = deadline
             try:
                 self.raw_requestline = self.rfile.readline(65537)
-            except (socket.timeout, TimeoutError) as e:
+            except (socket.timeout, TimeoutError):
                 had_partial = bool(raw is not None and raw.bytes_read > 0)
                 self._clear_header_deadline()
                 self.close_connection = True
-                if had_partial:
-                    self.requestline = ""
-                    self.request_version = ""
-                    self.command = ""
-                    try:
-                        self.send_error(408, "Request Header Timeout")
-                    except Exception:
-                        pass
-                else:
-                    self.log_error("Request timed out: %r", e)
+                if not had_partial:
+                    # Audit P2-2: zero bytes read on an idle browser
+                    # preconnect / keep-alive socket is benign — close the
+                    # connection quietly instead of logging a noisy
+                    # "Request timed out" error (543 lines / 11 days).
+                    return
+                # Partial request line/headers then stall (Slowloris-style):
+                # keep answering 408 so the peer learns its request was cut.
+                self.requestline = ""
+                self.request_version = ""
+                self.command = ""
+                try:
+                    self.send_error(408, "Request Header Timeout")
+                except Exception:
+                    pass
+                return
+            except _CLIENT_DISCONNECT_ERRORS:
+                # Audit P2-1: peer reset/closed while idling between
+                # keep-alive requests — benign, no traceback.
+                self._clear_header_deadline()
+                self.close_connection = True
                 return
             if len(self.raw_requestline) > 65536:
                 self._clear_header_deadline()
@@ -398,6 +434,14 @@ def make_handler(web_port):
                 self.wfile.flush()
             except (socket.timeout, TimeoutError) as e:
                 self.log_error("Request timed out: %r", e)
+                self.close_connection = True
+                return
+            except _CLIENT_DISCONNECT_ERRORS:
+                # Audit P2-1: the browser closed the tab / cancelled the
+                # download mid-response. Expected — close quietly instead of
+                # letting it bubble into route-level except-blocks (which
+                # would try to send a fake 500 on the dead socket) or the
+                # default traceback printer.
                 self.close_connection = True
                 return
 
@@ -523,8 +567,13 @@ def make_handler(web_port):
             if extra_headers:
                 for k, v in extra_headers.items():
                     self.send_header(k, v)
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except _CLIENT_DISCONNECT_ERRORS:
+                # Audit P2-1: peer closed mid-response — never re-raise into
+                # route except-blocks (fake 500 on a dead socket).
+                self.close_connection = True
 
         def _send_bytes_download(self, body: bytes, download_name: str, mime="application/gzip"):
             self.send_response(200)
@@ -533,8 +582,11 @@ def make_handler(web_port):
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self._send_security_headers()
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except _CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True  # Audit P2-1
 
         def _stream_file_download(self, file_path: Path, download_name: str):
             size = file_path.stat().st_size
@@ -544,13 +596,16 @@ def make_handler(web_port):
             self.send_header("Content-Length", str(size))
             self.send_header("Cache-Control", "no-store")
             self._send_security_headers()
-            self.end_headers()
-            with open(file_path, "rb") as f:
-                while True:
-                    chunk = f.read(65536)
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
+            try:
+                self.end_headers()
+                with open(file_path, "rb") as f:
+                    while True:
+                        chunk = f.read(65536)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+            except _CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True  # Audit P2-1
 
         def _send_file_asset(self, target: Path, cache_control: str = "no-cache"):
             st = target.stat()
@@ -562,7 +617,10 @@ def make_handler(web_port):
                 self.send_header("Cache-Control", cache_control)
                 self._send_security_headers()
                 self.send_header("Content-Length", "0")
-                self.end_headers()
+                try:
+                    self.end_headers()
+                except _CLIENT_DISCONNECT_ERRORS:
+                    self.close_connection = True  # Audit P2-1
                 return
             mime = STATIC_MIME.get(target.suffix.lower(), "application/octet-stream")
             body = target.read_bytes()
@@ -583,8 +641,11 @@ def make_handler(web_port):
                 self.send_header("Content-Encoding", "gzip")
             self._send_security_headers()
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            try:
+                self.end_headers()
+                self.wfile.write(body)
+            except _CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True  # Audit P2-1
 
         def _send_static(self, rel_name: str):
             base = STATIC_DIR.resolve()
@@ -592,7 +653,10 @@ def make_handler(web_port):
             if not target.is_relative_to(base) or not target.is_file():
                 self.send_response(404)
                 self.send_header("Content-Length", "0")
-                self.end_headers()
+                try:
+                    self.end_headers()
+                except _CLIENT_DISCONNECT_ERRORS:
+                    self.close_connection = True  # Audit P2-1
                 return
             self._send_file_asset(target, cache_control="no-cache")
 
@@ -776,6 +840,17 @@ def make_handler(web_port):
                     )
                 finally:
                     WS_CONN_SEM.release()
+                return
+
+            # Audit P2-7: browsers probe /favicon.ico directly even though
+            # index.html ships an inline SVG data-URI icon; answer the probe
+            # with an empty cached 204 instead of a log-spamming 404.
+            if path == "/favicon.ico":
+                self.send_response(204)
+                self.send_header("Content-Length", "0")
+                self.send_header("Cache-Control", "public, max-age=86400")
+                self._send_security_headers()
+                self.end_headers()
                 return
 
             if path in ("/", "/index.html"):
@@ -2430,6 +2505,9 @@ def make_handler(web_port):
                 try:
                     self._send_json(200, remote_backup_mgr.test_remote_backup(data))
                 except Exception as exc:
+                    # Audit P2-8: keep a server-side WARNING trail (the 400
+                    # body already reaches the client; exc carries no secrets).
+                    APP_LOG.warning("remote backup %s failed: %s", "test", exc)
                     self._send_json(400, {"error": str(exc)})
                 return
 
@@ -2437,6 +2515,7 @@ def make_handler(web_port):
                 try:
                     self._send_json(200, remote_backup_mgr.push_remote_backup(trigger="manual"))
                 except Exception as exc:
+                    APP_LOG.warning("remote backup %s failed: %s", "push", exc)  # Audit P2-8
                     self._send_json(400, {"error": str(exc)})
                 return
 
@@ -2462,6 +2541,7 @@ def make_handler(web_port):
                 try:
                     self._send_json(200, remote_backup_mgr.restore_remote_backup(str(data.get("filename", "")).strip()))
                 except Exception as exc:
+                    APP_LOG.warning("remote backup %s failed: %s", "restore", exc)  # Audit P2-8
                     self._send_json(400, {"error": str(exc)})
                 return
 

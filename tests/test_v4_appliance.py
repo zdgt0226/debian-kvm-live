@@ -1015,6 +1015,337 @@ class TestApplianceWebGuards(unittest.TestCase):
             web_auth.SESSIONS.pop(tok, None)
 
 
+class TestLogAuditDisconnectHardening(unittest.TestCase):
+    """2026-12-15 11-day test-host log-audit batch (P2-1/P2-2/P2-7/P2-8):
+    client aborts and idle keep-alive timeouts must stay quiet (no
+    tracebacks, no fake 500s, no noisy log_error lines), favicon probes
+    answer 204 instead of 404, and remote-backup failures must leave a
+    server-side WARNING trail without leaking secrets."""
+
+    def _make_inst(self, mod):
+        handler_cls = mod.make_handler(8080)
+        inst = handler_cls.__new__(handler_cls)
+        inst.path = "/x"
+        inst.headers = {}
+        inst.request_version = "HTTP/1.1"
+        inst.requestline = "GET /x HTTP/1.1"
+        inst.client_address = ("127.0.0.1", 1234)
+        inst.close_connection = False
+        codes = []
+        hdrs = []
+        inst.send_response = lambda c: codes.append(c)
+        inst.send_header = lambda k, v: hdrs.append((k, v))
+        inst.end_headers = lambda: None
+        inst.wfile = io.BytesIO()
+        return inst, codes, hdrs
+
+    def test_send_helpers_suppress_client_disconnects(self):
+        """P2-1: every response writer swallows BrokenPipe/ConnectionReset/
+        ConnectionAborted on end_headers + wfile.write — the exception must
+        never escape into route except-blocks (fake 500 on a dead socket)."""
+        mod = _load_appliance_web()
+        disconnect_errors = (
+            BrokenPipeError(32, "Broken pipe"),
+            ConnectionResetError(104, "Connection reset by peer"),
+            ConnectionAbortedError(103, "Connection aborted"),
+        )
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            asset = td / "asset.txt"
+            asset.write_bytes(b"hello-asset")
+            dump = td / "dump.bin"
+            dump.write_bytes(b"X" * 200000)
+            for exc in disconnect_errors:
+                # _send_json: body write aborts -> quiet close, no fake 500
+                inst, codes, _ = self._make_inst(mod)
+                inst.wfile = mock.Mock()
+                inst.wfile.write.side_effect = exc
+                inst._send_json(200, {"ok": True})
+                self.assertTrue(inst.close_connection)
+                self.assertEqual(codes, [200])
+                self.assertNotIn(500, codes)
+
+                # _send_json: end_headers itself aborts -> quiet close
+                inst, codes, _ = self._make_inst(mod)
+                inst.end_headers = mock.Mock(side_effect=exc)
+                inst._send_json(200, {"ok": True})
+                self.assertTrue(inst.close_connection)
+                self.assertEqual(codes, [200])
+
+                # _send_bytes_download: mid-download abort
+                inst, codes, _ = self._make_inst(mod)
+                inst.wfile = mock.Mock()
+                inst.wfile.write.side_effect = exc
+                inst._send_bytes_download(b"Z" * 100, "dump.gz")
+                self.assertTrue(inst.close_connection)
+                self.assertEqual(codes, [200])
+
+                # _stream_file_download: mid-stream abort
+                inst, codes, _ = self._make_inst(mod)
+                inst.wfile = mock.Mock()
+                inst.wfile.write.side_effect = exc
+                inst._stream_file_download(dump, "dump.bin")
+                self.assertTrue(inst.close_connection)
+                self.assertEqual(codes, [200])
+
+                # _send_file_asset: 200 body path abort
+                inst, codes, _ = self._make_inst(mod)
+                inst.wfile = mock.Mock()
+                inst.wfile.write.side_effect = exc
+                inst._send_file_asset(asset)
+                self.assertTrue(inst.close_connection)
+                self.assertEqual(codes, [200])
+
+                # _send_file_asset: 304 revalidation path, end_headers aborts
+                inst, codes, _ = self._make_inst(mod)
+                inst.headers = {"If-None-Match": "*"}
+                inst.end_headers = mock.Mock(side_effect=exc)
+                inst._send_file_asset(asset)
+                self.assertTrue(inst.close_connection)
+                self.assertEqual(codes, [304])
+
+                # _send_static: 404 path, end_headers aborts
+                inst, codes, _ = self._make_inst(mod)
+                inst.end_headers = mock.Mock(side_effect=exc)
+                with mock.patch.object(mod, "STATIC_DIR", td):
+                    inst._send_static("nope.html")
+                self.assertTrue(inst.close_connection)
+                self.assertEqual(codes, [404])
+
+    def test_handle_one_request_swallows_disconnects_without_fake_500(self):
+        """P2-1: handle_one_request catches client disconnects around
+        rfile.readline, method() and wfile.flush() — nothing escapes, no
+        response (hence no fake 500) is emitted for an abort."""
+        mod = _load_appliance_web()
+
+        def _base_inst():
+            inst, codes, _ = self._make_inst(mod)
+            inst.rfile = io.BytesIO(b"GET /x HTTP/1.1\r\n\r\n")
+            inst._deadline_raw = None
+            inst._header_deadline = None
+            inst.command = "GET"
+            inst.parse_request = lambda: True
+            return inst, codes
+
+        # (a) unguarded abort inside the route handler: no exception escapes
+        # and no response (thus no fake 500) is emitted
+        inst, codes = _base_inst()
+
+        def _boom():
+            raise BrokenPipeError(32, "Broken pipe")
+
+        inst.do_GET = _boom
+        inst.handle_one_request()
+        self.assertTrue(inst.close_connection)
+        self.assertEqual(codes, [])
+
+        # (b) route-level except Exception -> _send_json(500) on the dead
+        # socket: the fake-500 write itself must be suppressed (no second
+        # escape) and the connection marked closed
+        inst, codes = _base_inst()
+
+        def _route_like():
+            try:
+                raise ConnectionResetError(104, "Connection reset by peer")
+            except Exception as inner:
+                inst._send_json(500, {"error": str(inner)})
+
+        inst.do_GET = _route_like
+        inst.wfile = mock.Mock()
+        inst.wfile.write.side_effect = BrokenPipeError(32, "Broken pipe")
+        inst.handle_one_request()  # must not raise
+        self.assertTrue(inst.close_connection)
+
+        # (c) abort surfaces at wfile.flush() after a successful route
+        inst, codes = _base_inst()
+        inst.do_GET = lambda: None
+        inst.wfile = mock.Mock()
+        inst.wfile.flush.side_effect = ConnectionResetError(104, "reset by peer")
+        inst.handle_one_request()
+        self.assertTrue(inst.close_connection)
+        self.assertEqual(codes, [])
+
+        # (d) client resets while the server idles between keep-alive
+        # requests: quiet close, no log_error noise
+        inst, codes, _ = self._make_inst(mod)
+
+        class _ResetRfile:
+            def readline(self, size):
+                raise ConnectionResetError(104, "reset by peer")
+
+        inst.rfile = _ResetRfile()
+        inst._deadline_raw = None
+        inst._header_deadline = None
+        inst.log_error = mock.Mock()
+        inst.handle_one_request()
+        self.assertTrue(inst.close_connection)
+        inst.log_error.assert_not_called()
+
+    def test_idle_zero_byte_timeout_silent_partial_still_408(self):
+        """P2-2: a 0-byte read timeout on an idle preconnect/keep-alive
+        socket closes quietly (no log_error), while a partial-header stall
+        (Slowloris) still answers 408."""
+        import socket
+
+        mod = _load_appliance_web()
+
+        class _StubRaw:
+            def __init__(self):
+                self.bytes_read = 0
+                self.deadline = None
+
+        class _TimeoutRfile:
+            """Emulates _DeadlineSocketIO: bytes_read counts whatever arrived
+            before the header deadline fires, then the timeout propagates."""
+
+            def __init__(self, raw, nbytes):
+                self._raw = raw
+                self._nbytes = nbytes
+
+            def readline(self, size):
+                self._raw.bytes_read = self._nbytes
+                raise socket.timeout("idle read timed out")
+
+        # (a) 0 bytes read (browser preconnect / idle keep-alive socket):
+        # close quietly — no log_error, no 408
+        raw_a = _StubRaw()
+        inst, codes, _ = self._make_inst(mod)
+        inst.rfile = _TimeoutRfile(raw_a, 0)
+        inst._deadline_raw = raw_a
+        inst._header_deadline = None
+        inst.log_error = mock.Mock()
+        inst.send_error = mock.Mock()
+        inst.handle_one_request()
+        self.assertTrue(inst.close_connection)
+        inst.log_error.assert_not_called()
+        inst.send_error.assert_not_called()
+
+        # (b) partial request line/headers then stall (Slowloris): keep 408
+        raw_b = _StubRaw()
+        inst, codes, _ = self._make_inst(mod)
+        inst.rfile = _TimeoutRfile(raw_b, 23)
+        inst._deadline_raw = raw_b
+        inst._header_deadline = None
+        inst.log_error = mock.Mock()
+        inst.send_error = mock.Mock()
+        inst.handle_one_request()
+        self.assertTrue(inst.close_connection)
+        inst.send_error.assert_called_once_with(408, "Request Header Timeout")
+        inst.log_error.assert_not_called()
+
+    def test_server_handle_error_suppresses_disconnect_tracebacks(self):
+        """P2-1: the server-level catch-all never prints a traceback for
+        client aborts; genuine errors keep the default stderr logging."""
+        mod = _load_appliance_web()
+        srv = mod.ReusableThreadingHTTPServer.__new__(mod.ReusableThreadingHTTPServer)
+
+        buf = io.StringIO()
+        with mock.patch("sys.stderr", new=buf):
+            try:
+                raise BrokenPipeError(32, "Broken pipe")
+            except BrokenPipeError:
+                srv.handle_error(None, ("127.0.0.1", 1234))
+            self.assertEqual(buf.getvalue(), "")
+
+        buf2 = io.StringIO()
+        with mock.patch("sys.stderr", new=buf2):
+            try:
+                raise RuntimeError("genuine bug")
+            except RuntimeError:
+                srv.handle_error(None, ("127.0.0.1", 1234))
+        self.assertIn("RuntimeError", buf2.getvalue())
+        self.assertIn("genuine bug", buf2.getvalue())
+
+    def test_favicon_returns_204_publicly_without_auth(self):
+        """P2-7: GET /favicon.ico answers 204 (cached, security headers)
+        without auth and without touching first-boot state — no 404 spam."""
+        mod = _load_appliance_web()
+        with tempfile.TemporaryDirectory() as td:
+            inst, codes, hdrs = self._make_inst(mod)
+            inst.path = "/favicon.ico"
+            inst.headers = {}  # no session cookie: unauthenticated probe
+            # pre-init state must not change the answer (public static route)
+            with mock.patch.object(mod, "INIT_MARKER", Path(td) / "absent"):
+                inst.do_GET()
+        self.assertEqual(codes, [204])
+        self.assertNotIn(404, codes)
+        hd = dict(hdrs)
+        self.assertEqual(hd.get("Cache-Control"), "public, max-age=86400")
+        self.assertEqual(hd.get("Content-Length"), "0")
+        self.assertEqual(hd.get("X-Frame-Options"), "DENY")
+        self.assertEqual(hd.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(hd.get("Referrer-Policy"), "same-origin")
+        self.assertIn("Content-Security-Policy", hd)
+
+    def test_locale_conf_bird_env_and_inline_favicon_present(self):
+        """P2-3/P2-4/P2-7 static gates: /etc/locale.conf exists for the
+        /etc/default/locale symlink target, bird override defines BIRD_ARGS
+        empty, and index.html carries an inline SVG data-URI favicon."""
+        # P2-3: /etc/default/locale -> ../locale.conf must resolve
+        locale_conf = REPO_ROOT / "config/includes.chroot/etc/locale.conf"
+        self.assertTrue(locale_conf.is_file(),
+                        "/etc/locale.conf target must exist (dangling-symlink fix)")
+        raw = locale_conf.read_bytes()
+        self.assertNotIn(b"\r", raw, "locale.conf must be pure LF")
+        self.assertEqual(raw, b"LANG=C.UTF-8\n")
+
+        # P2-4: BIRD_ARGS defined empty so systemd stops warning on every start
+        bird_ovr = (REPO_ROOT / "config/includes.chroot/etc/systemd/system/"
+                    "bird.service.d/override.conf").read_text(encoding="utf-8")
+        self.assertIn('Environment="BIRD_ARGS="', bird_ovr)
+
+        # P2-7: inline SVG data-URI favicon in the Rosé Pine Moon palette
+        idx = (REPO_ROOT / "config/includes.chroot/usr/local/share/"
+               "appliance-web/index.html").read_text(encoding="utf-8")
+        self.assertIn('<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,', idx)
+        self.assertIn("%23232136", idx)  # #232136 base
+        self.assertIn("%239ccfd8", idx)  # #9ccfd8 accent
+        self.assertIn("%233e8fb0", idx)  # #3e8fb0 accent
+
+    def test_remote_backup_test_failure_logs_server_side_warning(self):
+        """P2-8: a failing /api/backup/remote/test still answers 400 to the
+        client AND records exactly one applog WARNING server-side (action +
+        the safe client-visible error only — no secrets)."""
+        mod = _load_appliance_web()
+        handler_cls = mod.make_handler(8080)
+        boom = RuntimeError("rsync: connection unexpectedly closed (audit)")
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            init_m = td / "initialized"
+            init_m.write_text("initialized_at=now\n", encoding="utf-8")
+            with mock.patch.object(web_auth, "SESSION_STORE", td / "sessions.json"):
+                tok = web_auth.create_session()
+                try:
+                    inst = handler_cls.__new__(handler_cls)
+                    inst.path = "/api/backup/remote/test"
+                    inst.headers = {"Cookie": f"appliance_sid={tok}", "Content-Length": "2"}
+                    inst.rfile = io.BytesIO(b"{}")
+                    inst.wfile = io.BytesIO()
+                    inst.request_version = "HTTP/1.1"
+                    inst.requestline = "POST /api/backup/remote/test HTTP/1.1"
+                    inst.client_address = ("127.0.0.1", 1234)
+                    inst.close_connection = True
+                    codes = []
+                    inst.send_response = lambda c: codes.append(c)
+                    inst.send_header = lambda k, v: None
+                    inst.end_headers = lambda: None
+                    with mock.patch.object(mod, "INIT_MARKER", init_m), \
+                         mock.patch.object(remote_backup_mgr, "test_remote_backup",
+                                           side_effect=boom), \
+                         mock.patch.object(mod.APP_LOG, "warning") as m_warn:
+                        inst.do_POST()
+                    self.assertEqual(codes, [400])
+                    body = json.loads(inst.wfile.getvalue().decode("utf-8"))
+                    self.assertIn("rsync", body["error"])
+                    m_warn.assert_called_once()
+                    fmt, action, logged_exc = m_warn.call_args[0]
+                    self.assertEqual(fmt, "remote backup %s failed: %s")
+                    self.assertEqual(action, "test")
+                    self.assertIs(logged_exc, boom)
+                finally:
+                    web_auth.SESSIONS.pop(tok, None)
+
+
 class TestPhase2Gateway(unittest.TestCase):
     def test_nchnroutes_validation_and_bounds(self):
         with tempfile.TemporaryDirectory() as td:
@@ -10083,6 +10414,35 @@ class TestLogsPolicyAndDegradationI18n(unittest.TestCase):
         self.assertIn("etc/appliance/log-policy.json", paths)
         self.assertEqual(paths[paths.index("etc/appliance/devices.json") + 1], "etc/appliance/log-policy.json")
         self.assertEqual(manifest, persistence_mgr.DEFAULT_MANIFEST)
+
+
+class TestTransparentProxyInputPolicy(unittest.TestCase):
+    """2026-12-16 P1-2: transparent-proxy (sing-box TPROXY / sing-box-ebpf /
+    mirage-rs) local-in flows carry `socket transparent 1` and pass through
+    NF_INET_LOCAL_IN with the original dport; under `input_policy: drop` they
+    must be explicitly accepted in `chain input` before the policy verdict."""
+
+    TRANSPARENT_RULE = 'meta l4proto { tcp, udp } socket transparent 1 accept comment "transparent-proxy"'
+
+    def test_render_keeps_policy_drop_and_transparent_accept(self):
+        with mock.patch.object(wg_core, "load_wg_config", return_value={"interfaces": []}):
+            cfg = fw_rules.default_fw_config()
+            self.assertEqual(cfg["input_policy"], "drop")
+            rendered = fw_nft.render_nftables_conf(cfg)
+            self.assertIn("policy drop;", rendered)
+            self.assertIn(self.TRANSPARENT_RULE, rendered)
+            # The rule must live in `chain input`, right after `ct state invalid drop`
+            input_chain = rendered.split("chain input {", 1)[1].split("chain forward {", 1)[0]
+            self.assertIn("policy drop;", input_chain)
+            self.assertGreater(input_chain.index(self.TRANSPARENT_RULE), input_chain.index("ct state invalid drop"))
+
+    def test_baseline_nftables_conf_has_policy_drop_and_transparent_accept(self):
+        txt = (REPO_ROOT / "config/includes.chroot/etc/nftables.conf").read_text(encoding="utf-8")
+        self.assertIn("policy drop;", txt)
+        self.assertIn(self.TRANSPARENT_RULE, txt)
+        input_chain = txt.split("chain input {", 1)[1].split("chain forward {", 1)[0]
+        self.assertIn("policy drop;", input_chain)
+        self.assertGreater(input_chain.index(self.TRANSPARENT_RULE), input_chain.index("ct state invalid drop"))
 
 
 if __name__ == "__main__":

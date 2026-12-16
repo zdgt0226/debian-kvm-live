@@ -10,6 +10,30 @@
 
 ---
 
+## 2026-12-16 (P1-2 防火墙：input policy drop 下显式放行透明代理回注流量)
+
+- **原因**：sing-box（TPROXY）、sing-box-ebpf（`tc_tproxy_ingress` + `bpf_sk_assign`）与 mirage-rs 将局域网 TCP/UDP 流量重定向到本机 `IP_TRANSPARENT` 套接字（`:7893`），该流量经 `NF_INET_LOCAL_IN` 进入 `table inet appliance_fw` 的 `chain input`，携带原始目的端口（443/80/53 等）。`chain input` 此前无 `socket transparent 1` 放行规则，一旦 `input_policy: drop` 生效，新建透明代理流会被策略静默丢弃，透明代理中断。
+- **变更**：`fw_nft.render_nftables_conf()` 的 `input_rules` 在 `ct state invalid drop` 之后新增 `meta l4proto { tcp, udp } socket transparent 1 accept comment "transparent-proxy"`；出厂基线 `/etc/nftables.conf` 同步加入同一规则，保持两者一致。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/fw_nft.py`、`config/includes.chroot/etc/nftables.conf`、`tests/test_v4_appliance.py`。
+- **验证**：`tests/test_v4_appliance.py` 新增 `TestTransparentProxyInputPolicy`（渲染结果与基线配置均含 `policy drop;` + `transparent-proxy` 规则，且位于 `chain input` 内 `ct state invalid drop` 之后）；测试宿主机 `nft -c -f` 干跑校验通过后经 `apply_firewall_config(safe_mode=False)` 应用，SSH/Web/sing-box/BIRD/eBPF 均正常。
+
+---
+
+## 2026-12-16 (日志审计修复批次：客户端断连静默化、空闲超时降噪、locale/BIRD 告警清理、favicon 204 与远端备份服务端告警)
+
+- **原因**：11 天测试宿主机日志审计确认 6 项代码/配置缺陷：① 浏览器中途断连（BrokenPipe/ConnectionReset/ConnectionAborted）冒泡到路由级 `except Exception:`，向已死 socket 回发假 500 并打印完整 Python traceback（11 天 89 次）；② 空闲 keep-alive/preconnect 套接字 0 字节读超时被记为 `Request timed out` 错误（11 天 543 行噪音）；③ `/etc/default/locale -> ../locale.conf` 悬空符号链接导致 pam_env 每小时告警（526 次）；④ `bird.service` 每次启动打印 `Referenced but unset environment variable ... BIRD_ARGS` 警告；⑤ `/favicon.ico` 404 刷屏（24 次）；⑥ 远端备份 400 失败仅返回客户端，服务端无任何日志痕迹。
+- **变更**：
+  - `appliance-web` 新增模块级 `_CLIENT_DISCONNECT_ERRORS` 元组；`_send_json`/`_send_bytes_download`/`_stream_file_download`/`_send_file_asset`（200 与 304 路径）/`_send_static`（404 路径）的 `end_headers`+`wfile.write` 全部包裹断连捕获，置 `close_connection=True` 静默返回，不再向路由 except 块抛异常；`handle_one_request` 在 `rfile.readline`、`method()` 与 `wfile.flush()` 三处捕获断连错误并静默关闭连接；`ReusableThreadingHTTPServer` 覆写 `handle_error`，断连异常不再打印 traceback。
+  - `handle_one_request` 读头超时分支拆分：`had_partial=False`（0 字节空闲套接字）直接静默关闭，不再 `log_error`；`had_partial=True`（Slowloris 式半截请求）保持 408 响应；活动请求执行期超时仍记录简短错误。
+  - 新增 `config/includes.chroot/etc/locale.conf`（`LANG=C.UTF-8`，纯 LF，644），使 `/etc/default/locale -> ../locale.conf` 符号链接可解析。
+  - `bird.service.d/override.conf` 增加 `Environment="BIRD_ARGS="`，消除 systemd 未设变量告警。
+  - `index.html` `<head>` 内联 Rosé Pine Moon 配色 SVG data-URI favicon（`<link rel="icon">`）；`do_GET` 对 `/favicon.ico` 免鉴权直接返回 `204`（`Cache-Control: public, max-age=86400` + 安全头），不再产生 404。
+  - `/api/backup/remote/test|push|restore` 的 400 失败分支经 `applog.get_logger("appliance-web")` 记录 WARNING（仅记录返回给客户端的安全错误消息，不落任何凭据）。
+- **关键文件**：`config/includes.chroot/usr/local/sbin/appliance-web`、`config/includes.chroot/etc/locale.conf`、`config/includes.chroot/etc/systemd/system/bird.service.d/override.conf`、`config/includes.chroot/usr/local/share/appliance-web/index.html`、`tests/test_v4_appliance.py`。
+- **验证**：`tests/test_v4_appliance.py` 新增 `TestLogAuditDisconnectHardening` 7 项回归测试（断连静默 ×5 类响应写入器、`handle_one_request` 三处捕获、空闲 0 字节超时静默 + Slowloris 408 保持、`handle_error` traceback 抑制、favicon 204、静态文件门禁、远端备份 WARNING）；`GET /favicon.ico` 实测返回 204；`bash tools/verify-release.sh --pre-build` 全部门禁通过（225 项单测 OK）。
+
+---
+
 ## 2026-12-15 (文档：README 精简重写，去除宣传式修辞与冗余表述)
 
 - **原因**：README 开头一段与「核心特性」堆叠宣传式词汇（「从根源消除」「一键热切换」「兜底」「安全加固」等），单句过长，读起来像模板文案；协同开发指南开头的口号式表述与 6.2 节的门禁说明也不够直接。

@@ -145,6 +145,7 @@ def render_nftables_conf(fw_cfg: dict) -> str:
         'iifname "lo" accept',
         "ct state established,related accept",
         "ct state invalid drop",
+        'meta l4proto { tcp, udp } socket transparent 1 accept comment "transparent-proxy"',
         "ip protocol icmp accept",
         "ip6 nexthdr ipv6-icmp accept",
         'udp sport 67 udp dport 68 accept comment "dhcp-client"',

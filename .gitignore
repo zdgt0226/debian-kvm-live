@@ -40,3 +40,6 @@ __pycache__/
 !config/includes.chroot/etc/appliance/ota-pubkey.pem
 !config/includes.chroot/usr/share/appliance/ota-pubkey.pem
 *.shadow
+
+# Local skill config files
+skills-lock.json
