@@ -129,6 +129,22 @@ else
     echo "[SKIP] python3-pyflakes not installed (apt: python3-pyflakes); skipping pyflakes gate"
 fi
 
+# 5d. Audit A-05 (P3): OTA embedded public key must be present, non-empty, and a
+# cryptographically valid public key. Without it every OTA manifest signature
+# fails closed and the appliance cannot update — so gate it in BOTH modes.
+OTA_PUBKEY="config/includes.chroot/usr/share/appliance/ota-pubkey.pem"
+[ -f "${OTA_PUBKEY}" ] || fail "Missing OTA embedded public key: ${OTA_PUBKEY}"
+[ -s "${OTA_PUBKEY}" ] || fail "OTA embedded public key is empty: ${OTA_PUBKEY}"
+openssl pkey -pubin -in "${OTA_PUBKEY}" -noout >/dev/null 2>&1 || fail "Invalid OTA embedded public key (openssl pkey -pubin rejected it): ${OTA_PUBKEY}"
+ok "OTA embedded public key present and valid"
+
+# Full-mode extra: if a release build-info.json exists, require signed=true
+if [ "${PRE_BUILD}" -eq 0 ] && [ -f "build-info.json" ]; then
+    SIGNED_VAL="$(python3 -B -c 'import json,sys; print(bool(json.load(open(sys.argv[1], encoding="utf-8")).get("signed")))' build-info.json 2>/dev/null || echo "False")"
+    [ "${SIGNED_VAL}" = "True" ] || fail "build-info.json exists but is not marked signed=true"
+    ok "Release build-info.json reports signed=true"
+fi
+
 # 6. Python unit tests (with PYTHONDONTWRITEBYTECODE=1)
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest tests/test_v4_appliance.py || fail "unittest failed"
 ok "Python unit tests passed"

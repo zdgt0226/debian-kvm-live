@@ -5084,7 +5084,7 @@
     if (p.engine === "mirage-singbox") p.engine = "sing-box-ebpf";
     if (!["sing-box", "sing-box-ebpf", "mirage-rs"].includes(p.engine)) p.engine = "sing-box";
     if (!p.transparent || typeof p.transparent !== "object") {
-      p.transparent = { lan_dns_enabled: false, lan_iface: "br-lan", proxy_local: false, auto_tproxy_nft: true, ebpf_clean_fw: true };
+      p.transparent = { lan_dns_enabled: false, lan_iface: "auto", proxy_local: false, auto_tproxy_nft: true, ebpf_clean_fw: true };
     } else {
       if (p.transparent.auto_tproxy_nft === undefined) p.transparent.auto_tproxy_nft = true;
       if (p.transparent.ebpf_clean_fw === undefined) p.transparent.ebpf_clean_fw = true;
@@ -5237,7 +5237,7 @@
     if (!gwProfile) return;
     gwProfile.engine = currentGwEngine();
     if ($("gwLanDnsOn")) gwProfile.transparent.lan_dns_enabled = $("gwLanDnsOn").checked;
-    if ($("gwLanIface")) gwProfile.transparent.lan_iface = $("gwLanIface").value.trim() || "br-lan";
+    if ($("gwLanIface")) gwProfile.transparent.lan_iface = $("gwLanIface").value.trim() || "auto";
     if ($("gwAutoTproxyNft")) gwProfile.transparent.auto_tproxy_nft = $("gwAutoTproxyNft").checked;
     if ($("gwProxyLocal")) gwProfile.transparent.proxy_local = $("gwProxyLocal").checked;
     if ($("gwEbpfCleanFw")) gwProfile.transparent.ebpf_clean_fw = $("gwEbpfCleanFw").checked;
@@ -5652,7 +5652,7 @@
     const eng = currentGwEngine();
 
     // Fixed Transparent Mode Bar
-    const lanIface = (p.transparent && p.transparent.lan_iface) || "br-lan";
+    const lanIface = (p.transparent && p.transparent.lan_iface) || "auto";
     const autoTproxyNft = !p.transparent || p.transparent.auto_tproxy_nft !== false;
     const proxyLocal = !!(p.transparent && p.transparent.proxy_local);
     const ebpfCleanFw = !p.transparent || p.transparent.ebpf_clean_fw !== false;
@@ -5665,10 +5665,12 @@
     if ($("gwProxyLocal")) $("gwProxyLocal").checked = proxyLocal;
     if ($("gwEbpfCleanFw")) $("gwEbpfCleanFw").checked = ebpfCleanFw;
     if ($("gwFixedModeBadge")) {
+      const attachedIfaces = (fwSt.sb_ebpf_ifaces || []).join(",");
+      const effIface = (lanIface === "auto" && attachedIfaces) ? `auto \u2192 ${attachedIfaces}` : lanIface;
       if (eng === "sing-box-ebpf") {
-        $("gwFixedModeBadge").textContent = L(`sing-box eBPF (${lanIface}) · 零防火墙`, `sing-box eBPF (${lanIface}) · Zero FW`);
+        $("gwFixedModeBadge").textContent = L(`sing-box eBPF (${effIface}) · 零防火墙`, `sing-box eBPF (${effIface}) · Zero FW`);
       } else if (eng === "mirage-rs") {
-        $("gwFixedModeBadge").textContent = L(`Mirage eBPF (${lanIface}) · 零防火墙`, `Mirage eBPF (${lanIface}) · Zero FW`);
+        $("gwFixedModeBadge").textContent = L(`Mirage eBPF (${effIface}) · 零防火墙`, `Mirage eBPF (${effIface}) · Zero FW`);
       } else {
         $("gwFixedModeBadge").textContent = autoTproxyNft
           ? L("TPROXY :7893 (自动 nftables)", "TPROXY :7893 (Auto nftables)")
@@ -8441,6 +8443,7 @@
             version: ver,
             mirror: $("binMirrorInput").value.trim(),
             persist_usb: $("binPersistUsb").checked,
+            allow_unverified: $("binAllowUnverified").checked,
           }),
         });
         if (!gwOverview.binaries) gwOverview.binaries = {};
@@ -9044,6 +9047,7 @@
     if ($("srAdvDnsDirect")) $("srAdvDnsDirect").value = Array.isArray(dns.direct_servers) ? dns.direct_servers.join(", ") : "223.5.5.5, 114.114.114.114";
     if ($("srAdvDnsRemote")) $("srAdvDnsRemote").value = dns.remote_server || "1.1.1.1";
     if ($("srAdvDnsRtype")) $("srAdvDnsRtype").value = dns.remote_type || "https";
+    if ($("srAdvDnsStrategy")) $("srAdvDnsStrategy").value = dns.strategy || "";
     if ($("srAdvHealthUrl")) $("srAdvHealthUrl").value = srDraft.health_url || "https://www.gstatic.com/generate_204";
     if ($("srAdvHealthInterval")) $("srAdvHealthInterval").value = srDraft.health_interval || "5m";
     if ($("srAdvHealthTol")) $("srAdvHealthTol").value = String(srDraft.health_tolerance !== undefined ? srDraft.health_tolerance : 50);
@@ -9305,6 +9309,7 @@
     }
     if ($("srAdvDnsRemote")) dnsPatch.remote_server = $("srAdvDnsRemote").value.trim() || "1.1.1.1";
     if ($("srAdvDnsRtype")) dnsPatch.remote_type = $("srAdvDnsRtype").value;
+    if ($("srAdvDnsStrategy")) dnsPatch.strategy = $("srAdvDnsStrategy").value;
     // Batch 3: static DNS hosts travel with the DNS patch so simple-routing
     // save & compile persist them in one shot.
     dnsPatch.hosts = (Array.isArray(srDnsHostsDraft) ? srDnsHostsDraft : []).map((h) => ({

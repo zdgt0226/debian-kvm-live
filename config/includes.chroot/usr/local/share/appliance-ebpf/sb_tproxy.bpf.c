@@ -11,8 +11,10 @@
  *   - Uses a BPF_MAP_TYPE_LPM_TRIE (`cidr_lpm`) so custom user FakeIP CIDRs (even if
  *     configured inside RFC1918/CGNAT such as 10.128.0.0/16 or 172.20.0.0/16) take
  *     strict longest-prefix priority (ACTION_FORCE_PROXY = 2) over bypass CIDRs (= 1).
- *   - Preserves WireGuard FwMark (0xca6c), optional sing-box default_mark, host /32 IPs,
- *     and management ports (22, 179, 8080).
+ *   - Preserves WireGuard FwMark (0xca6c), optional sing-box default_mark, and host /32 IPs.
+ *     Local management traffic (22/179/8080/8443) is protected by the host /32 LPM
+ *     ACTION_BYPASS (longest-prefix, beats any FakeIP) plus the RFC1918 bypass set, so
+ *     there is no unconditional management-port allow that could blackhole FakeIP 22/8080.
  *   - Records per-CPU redirected packet & byte counters in `stats_map`.
  */
 #include <linux/bpf.h>
@@ -79,10 +81,6 @@ struct {
     __type(value, struct sb_ebpf_stats);
 } stats_map SEC(".maps");
 
-static __always_inline int is_mgmt_tcp_port(__be16 dport) {
-    return dport == bpf_htons(22) || dport == bpf_htons(179) || dport == bpf_htons(8080);
-}
-
 SEC("tc")
 int tc_tproxy_ingress(struct __sk_buff *skb) {
     void *data = (void *)(long)skb->data;
@@ -146,10 +144,6 @@ int tc_tproxy_ingress(struct __sk_buff *skb) {
     if (cfg->wg_bypass_mark && skb->mark == cfg->wg_bypass_mark)
         return TC_ACT_OK;
     if (cfg->default_bypass_mark && skb->mark == cfg->default_bypass_mark)
-        return TC_ACT_OK;
-
-    /* Always preserve SSH (22), BIRD eBGP (179), WebUI (8080) */
-    if (l4_proto == IPPROTO_TCP && is_mgmt_tcp_port(dport))
         return TC_ACT_OK;
 
     /* LPM Trie check:

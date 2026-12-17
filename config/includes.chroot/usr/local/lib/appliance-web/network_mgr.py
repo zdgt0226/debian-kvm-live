@@ -1118,6 +1118,10 @@ def _apply_networkd_now(removed_netdevs=None, flush_ports=None, bridge_ports=Non
     for b in (bridges_meta or []):
         _bridge_tx_offload_off(str(b.get("name", "")).strip())
 
+    # Realign sing-box eBPF TC ingress onto the current primary LAN interface (role-based auto-detection)
+    if Path("/sys/fs/bpf/appliance_sb_ebpf/tc_tproxy_ingress").exists() and Path("/usr/local/sbin/appliance-sb-ebpf").exists():
+        _run(["/usr/local/sbin/appliance-sb-ebpf", "reconcile"], log_err=False)
+
 
 def _backup_for_rollback():
     shutil.rmtree(ROLLBACK_DIR, ignore_errors=True)
@@ -1182,6 +1186,14 @@ def _perform_rollback(created_netdevs):
             bridges_meta=bridges_meta,
             phys_by_name=phys_by_name,
         )
+
+        # Audit B-02: after rolling back to the blank-USB (no network.json)
+        # state we flushed every physical IP; without DHCP the appliance would
+        # go dark. Restart the event-driven fallback-IP watcher so 10.254.1.2/24
+        # becomes reachable again.
+        if not NET_JSON.is_file():
+            _log("Rollback left no network.json; restarting appliance-fallback-ip.service")
+            _run(["systemctl", "restart", "appliance-fallback-ip.service"], log_err=False)
 
 
 def run_persisted_rollback():

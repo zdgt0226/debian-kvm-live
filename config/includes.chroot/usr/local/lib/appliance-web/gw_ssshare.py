@@ -298,6 +298,25 @@ def _infer_passive_client_clue(tcp_fp: dict, hosts: list) -> str:
     return " · ".join(clues) if clues else ""
 
 def _detect_primary_lan_ip() -> str:
+    """Primary LAN IPv4: prefer the default-route egress interface, else bridge-first non-internal global IPv4."""
+    preferred_dev = ""
+    rr = gw_common._run(["ip", "-4", "-j", "route", "show", "default"], timeout=5)
+    if rr.returncode == 0 and (rr.stdout or "").strip():
+        try:
+            routes = json.loads(rr.stdout)
+        except json.JSONDecodeError:
+            routes = []
+        if isinstance(routes, list) and routes:
+            def _metric(rt):
+                try:
+                    return int(rt.get("metric") or 0)
+                except (TypeError, ValueError):
+                    return 0
+            for rt in sorted((x for x in routes if isinstance(x, dict)), key=_metric):
+                dev = str(rt.get("dev") or "").strip()
+                if dev and dev != "lo" and not dev.startswith(("wg", "tun", "tap", "vnet", "virbr", "docker", "tailscale")):
+                    preferred_dev = dev
+                    break
     r = gw_common._run(["ip", "-4", "-j", "addr", "show"], timeout=5)
     if r.returncode != 0 or not r.stdout.strip():
         return ""
@@ -306,6 +325,7 @@ def _detect_primary_lan_ip() -> str:
     except json.JSONDecodeError:
         return ""
     preferred = []
+    bridge_fallback = []
     fallback = []
     for iface in items:
         name = str(iface.get("ifname") or "")
@@ -315,11 +335,17 @@ def _detect_primary_lan_ip() -> str:
             ip_s = str(ai.get("local") or "").strip()
             if not ip_s or ip_s.startswith(("127.", "169.254.")):
                 continue
-            if name == "br-lan":
+            if preferred_dev and name == preferred_dev:
                 preferred.append(ip_s)
+            elif Path(f"/sys/class/net/{name}/bridge").exists():
+                bridge_fallback.append(ip_s)
             else:
                 fallback.append(ip_s)
-    return preferred[0] if preferred else (fallback[0] if fallback else "")
+    if preferred:
+        return preferred[0]
+    if bridge_fallback:
+        return bridge_fallback[0]
+    return fallback[0] if fallback else ""
 
 def _fetch_url_direct_ipv4(url: str, timeout_s: float = 3.0) -> str:
     """Fetch a small plain-text response over direct IPv4, setting SO_MARK=0xca6c to bypass local TPROXY output."""

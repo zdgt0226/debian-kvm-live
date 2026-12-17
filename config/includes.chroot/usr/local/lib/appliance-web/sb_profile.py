@@ -632,7 +632,7 @@ def default_gateway_profile(engine: str = "sing-box") -> dict:
         "engine": engine if engine in SUPPORTED_ENGINES else "sing-box",
         "transparent": {
             "lan_dns_enabled": False,
-            "lan_iface": "br-lan",
+            "lan_iface": "auto",
             "proxy_local": False,
             "auto_tproxy_nft": True,
             "ebpf_clean_fw": True,
@@ -643,7 +643,7 @@ def default_gateway_profile(engine: str = "sing-box") -> dict:
                 "tag": "tproxy-in",
                 "listen": "::",
                 "port": 7893,
-                "interface": "br-lan",
+                "interface": "auto",
                 "proxy_local": False,
                 "dns_hijack": True,
                 "tcp_fast_open": True,
@@ -906,7 +906,7 @@ def normalize_gateway_profile(raw: dict) -> dict:
                 if "proxy_local" in ib:
                     out["transparent"]["proxy_local"] = bool(ib["proxy_local"])
 
-    lan_iface = str(out["transparent"].get("lan_iface") or "br-lan").strip() or "br-lan"
+    lan_iface = str(out["transparent"].get("lan_iface") or "auto").strip() or "auto"
     lan_dns_on = bool(out["transparent"].get("lan_dns_enabled", False))
     proxy_local = bool(out["transparent"].get("proxy_local", False))
     auto_tproxy_nft = bool(out["transparent"].get("auto_tproxy_nft", True))

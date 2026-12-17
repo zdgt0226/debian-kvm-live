@@ -415,11 +415,18 @@ def mount_persistence(mode: str = "ro"):
     finally:
         if mode == "rw":
             os.sync()
+        unmounted = False
         for _ in range(5):
             u = _run(["umount", str(USB_MNT_DIR)], timeout=15)
             if u.returncode == 0:
+                unmounted = True
                 break
             time.sleep(0.3)
+        if not unmounted:
+            log.warning("persistence mount still busy after 5 umount attempts; falling back to lazy unmount of %s", USB_MNT_DIR)
+            lu = _run(["umount", "-l", str(USB_MNT_DIR)], timeout=15)
+            if lu.returncode != 0:
+                log.error("lazy unmount of %s failed: %s", USB_MNT_DIR, (lu.stderr or "").strip())
 
 def build_tar_bytes(tier: str = "tier1", root_dir: Path = ROOT_DIR) -> tuple:
     """Build gzip tarball in memory (Tier 2 is strictly deterministic so unchanged cache writes 0 bytes)."""

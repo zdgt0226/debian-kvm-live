@@ -218,8 +218,6 @@ table inet appliance_proxy {
         meta mark ${WG_BYPASS_MARK} return
 ${EXTRA_MARK_LINE}
         meta l4proto { tcp, udp } socket transparent 1 meta mark set ${TPROXY_MARK} accept
-        tcp dport { 22, 179, 8080 } return
-        tcp sport { 22, 179, 8080 } return
         meta mark != ${TPROXY_MARK} fib daddr type local return
 ${FAKEIP_PRE_LINE}
         ip daddr @bypass_v4 return

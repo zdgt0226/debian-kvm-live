@@ -991,12 +991,15 @@ def compile_to_mirage(profile: dict, ss_share: dict = None) -> tuple:
             listen = "0.0.0.0"
         port = int(ib.get("port") or ib.get("listen_port") or (12345 if kind in ("tproxy", "transparent") else 1080))
         if kind in ("tproxy", "transparent"):
+            ib_iface = str(ib.get("interface") or "").strip()
+            if ib_iface.lower() in ("", "auto"):
+                ib_iface = sb_common.detect_primary_egress_iface() or "br-lan"
             inbounds.append({
                 "type": "transparent",
                 "tag": tag,
                 "listen": listen,
                 "port": port,
-                "interface": str(ib.get("interface") or "br-lan"),
+                "interface": ib_iface,
                 "proxy_local": bool(ib.get("proxy_local", False)),
                 "dns_hijack": bool(ib.get("dns_hijack", True)),
             })

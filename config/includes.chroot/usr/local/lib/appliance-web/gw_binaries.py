@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import urllib.error
@@ -16,9 +17,11 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import applog
 import gw_common
 import persistence_mgr
 
+log = applog.get_logger(__name__)
 
 SINGBOX_LOCAL_BIN = Path("/usr/local/bin/sing-box")
 
@@ -145,14 +148,7 @@ def list_engine_releases(engine: str = "sing-box", mirror_prefix: str = "", incl
 
         if not asset_url:
             continue
-        checksum_url = ""
-        for a in assets:
-            an = str(a.get("name") or "")
-            alow = an.lower()
-            if alow == f"{asset_name.lower()}.sha256" or alow in ("checksums.txt", "sha256sums", "sha256sums.txt"):
-                checksum_url = str(a.get("browser_download_url") or "")
-                if alow == f"{asset_name.lower()}.sha256":
-                    break
+        checksum_url = _find_checksum_url(assets, asset_name)
         releases.append({
             "tag": tag,
             "version": ver,
@@ -167,6 +163,57 @@ def list_engine_releases(engine: str = "sing-box", mirror_prefix: str = "", incl
 
 def list_singbox_releases(mirror_prefix: str = "", include_prerelease: bool = False) -> dict:
     return list_engine_releases("sing-box", mirror_prefix=mirror_prefix, include_prerelease=include_prerelease)
+
+def _find_checksum_url(assets: list, asset_name: str) -> str:
+    """Pick the upstream SHA-256 sidecar / checksums.txt URL for a release asset.
+
+    Matches the asset-specific `<name>.sha256` sidecar first (and stops there),
+    otherwise falls back to `checksums.txt` / `sha256sums` / `sha256sums.txt`.
+    """
+    target_low = str(asset_name or "").lower()
+    checksum_url = ""
+    for a in assets or []:
+        an = str(a.get("name") or "")
+        alow = an.lower()
+        if alow == f"{target_low}.sha256" or alow in ("checksums.txt", "sha256sums", "sha256sums.txt"):
+            checksum_url = str(a.get("browser_download_url") or "")
+            if alow == f"{target_low}.sha256":
+                break
+    return checksum_url
+
+def _find_singbox_checksum_url(version: str, arch: str, mirror_prefix: str) -> str:
+    """Resolve the upstream checksum sidecar URL for a specific sing-box version
+    via the GitHub Release API (`releases/tags/v{ver}`), mirroring the asset/checksum
+    selection logic of list_engine_releases. Returns "" when unavailable."""
+    base = GITHUB_RELEASES_API["sing-box"].split("?")[0]
+    url = gw_common._apply_mirror_prefix(f"{base}/tags/v{version}", mirror_prefix)
+    req = urllib.request.Request(
+        url,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Accept-Encoding": "gzip",
+            "User-Agent": "Debian-KVM-Appliance-v4",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            blob = resp.read(MAX_RELEASES_JSON_BYTES + 1)
+            if len(blob) > MAX_RELEASES_JSON_BYTES:
+                raise RuntimeError("GitHub Releases API response exceeded 16 MiB limit.")
+            if (resp.headers.get("Content-Encoding") or "").lower() == "gzip" or blob[:2] == b"\x1f\x8b":
+                if blob[:2] == b"\x1f\x8b":
+                    try:
+                        blob = gzip.decompress(blob)
+                    except (gzip.BadGzipFile, EOFError, OSError) as exc:
+                        raise RuntimeError(f"Corrupt gzip payload from GitHub Releases API: {exc}") from exc
+            rel = json.loads(blob.decode("utf-8", errors="replace"))
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"Failed to query GitHub Release tag v{version}: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Invalid JSON returned by GitHub Release tag v{version}: {exc}") from exc
+    if not isinstance(rel, dict):
+        return ""
+    return _find_checksum_url(rel.get("assets") or [], f"sing-box-{version}-linux-{arch}.tar.gz")
 
 def _extract_engine_binary_from_bytes(engine: str, filename: str, raw_bytes: bytes) -> bytes:
     if not raw_bytes or len(raw_bytes) < 64:
@@ -255,6 +302,26 @@ def _extract_engine_binary_to_file(engine: str, filename: str, src_path: Path, d
 
     raise ValueError(f"Unsupported binary format. Upload a Linux ELF '{engine}' executable or official .tar.gz archive.")
 
+def _run_dropped(cmd, timeout=10):
+    """Probe a downloaded binary as a non-root service account when running as root.
+
+    sing-box/mirage-rs run as `User=proxy` at service time, so their
+    `version`/`--version` probe must not execute untrusted code as root either.
+    Falls back to `nobody`/`nogroup` when the `proxy` user is absent; in non-root
+    environments (unit tests, mocked gw_common._run) it degrades to the normal runner.
+    """
+    if os.geteuid() != 0:
+        return gw_common._run(cmd, timeout=timeout)
+    for user, group in (("proxy", "proxy"), ("nobody", "nogroup")):
+        try:
+            return subprocess.run(
+                cmd, text=True, capture_output=True, timeout=timeout,
+                user=user, group=group, extra_groups=[],
+            )
+        except (KeyError, PermissionError, OSError):
+            continue
+    return gw_common._run(cmd, timeout=timeout)
+
 def _install_validated_binary_file(engine: str, tmp_p: Path, persist_usb: bool = True) -> dict:
     if engine not in ("sing-box", "mirage-rs"):
         raise ValueError(f"Unsupported proxy engine: {engine}")
@@ -263,7 +330,7 @@ def _install_validated_binary_file(engine: str, tmp_p: Path, persist_usb: bool =
 
     os.chmod(tmp_p, 0o755)
     ver_cmd = [str(tmp_p), "version"] if engine == "sing-box" else [str(tmp_p), "--version"]
-    chk = gw_common._run(ver_cmd, timeout=10)
+    chk = _run_dropped(ver_cmd, timeout=10)
     if chk.returncode != 0:
         raise ValueError(f"Binary verification failed ({' '.join(ver_cmd)}): {(chk.stderr or chk.stdout).strip()}")
     ver_line = (chk.stdout.strip().splitlines() or ["ok"])[0].strip()
@@ -299,29 +366,36 @@ def _install_validated_binary_file(engine: str, tmp_p: Path, persist_usb: bool =
         "binary": get_binary_info(engine),
     }
 
-def _install_validated_binary(engine: str, elf_bytes: bytes, persist_usb: bool = True) -> dict:
-    if engine not in ("sing-box", "mirage-rs"):
-        raise ValueError(f"Unsupported proxy engine: {engine}")
-    fd, tmp_path = tempfile.mkstemp(prefix=f"{engine}-install-", dir="/tmp")
-    tmp_p = Path(tmp_path)
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(elf_bytes)
-        return _install_validated_binary_file(engine, tmp_p, persist_usb=persist_usb)
-    finally:
-        tmp_p.unlink(missing_ok=True)
+def _verify_upstream_sha256(file_path: Path, asset_name: str, checksum_url: str, mirror_prefix: str = "", allow_unverified: bool = False) -> str:
+    """Verify a downloaded archive against the upstream SHA-256 sidecar/checksums.txt.
 
-def _verify_upstream_sha256(file_path: Path, asset_name: str, checksum_url: str, mirror_prefix: str = "") -> str:
-    """Verify downloaded archive against upstream SHA-256 sidecar/checksums.txt when published."""
+    Fail-closed by default: a missing checksum URL, a failed checksum fetch, or a
+    checksum file that does not contain the target asset all raise ValueError
+    (unless `allow_unverified=True`, which only downgrades those "cannot verify"
+    cases to a warning and returns ""). A genuine SHA-256 MISMATCH is always
+    hard-rejected, even when `allow_unverified=True`.
+    """
     if not checksum_url:
-        return ""
+        if allow_unverified:
+            log.warning("No upstream SHA-256 checksum URL for %s; installing unverified (allow_unverified).", asset_name)
+            return ""
+        raise ValueError(
+            f"No upstream SHA-256 checksum available for {asset_name}. "
+            "Refusing to install an unverified binary; enable 'Allow unverified download' to proceed."
+        )
     url = gw_common._apply_mirror_prefix(checksum_url, mirror_prefix)
     req = urllib.request.Request(url, headers={"User-Agent": "Debian-KVM-Appliance-v4"})
     try:
         with urllib.request.urlopen(req, timeout=20) as resp:
             txt = resp.read(256 * 1024).decode("utf-8", errors="replace")
-    except Exception:
-        return ""
+    except Exception as exc:
+        if allow_unverified:
+            log.warning("Failed to fetch upstream checksum for %s (%s); installing unverified (allow_unverified).", asset_name, exc)
+            return ""
+        raise ValueError(
+            f"Failed to fetch upstream SHA-256 checksum for {asset_name}: {exc}. "
+            "Refusing to install an unverified binary; enable 'Allow unverified download' to proceed."
+        ) from exc
     expected = ""
     for ln in txt.splitlines():
         parts = ln.strip().split()
@@ -336,7 +410,13 @@ def _verify_upstream_sha256(file_path: Path, asset_name: str, checksum_url: str,
                 expected = parts[0].lower()
                 break
     if not expected:
-        return ""
+        if allow_unverified:
+            log.warning("Upstream checksum file did not contain %s; installing unverified (allow_unverified).", asset_name)
+            return ""
+        raise ValueError(
+            f"Upstream SHA-256 checksum file did not contain an entry for {asset_name}. "
+            "Refusing to install an unverified binary; enable 'Allow unverified download' to proceed."
+        )
     h = hashlib.sha256()
     with open(file_path, "rb") as f:
         for chunk in iter(lambda: f.read(256 * 1024), b""):
@@ -348,7 +428,7 @@ def _verify_upstream_sha256(file_path: Path, asset_name: str, checksum_url: str,
         )
     return actual
 
-def install_engine_from_github(engine: str = "sing-box", version: str = "latest", mirror_prefix: str = "", persist_usb: bool = True) -> dict:
+def install_engine_from_github(engine: str = "sing-box", version: str = "latest", mirror_prefix: str = "", persist_usb: bool = True, allow_unverified: bool = False) -> dict:
     if engine not in ("sing-box", "mirage-rs"):
         raise ValueError(f"Unsupported engine: {engine}")
     arch = gw_common._host_go_arch()
@@ -362,6 +442,14 @@ def install_engine_from_github(engine: str = "sing-box", version: str = "latest"
             raise ValueError(f"Invalid sing-box version format: {ver!r}")
         fname = f"sing-box-{ver}-linux-{arch}.tar.gz"
         dl_url = gw_common._apply_mirror_prefix(f"https://github.com/SagerNet/sing-box/releases/download/v{ver}/{fname}", mirror_prefix)
+        # Audit C-01: a pinned sing-box version does not go through
+        # list_engine_releases, so resolve its checksum sidecar explicitly.
+        try:
+            checksum_url = _find_singbox_checksum_url(ver, arch, mirror_prefix)
+        except Exception as exc:
+            if not allow_unverified:
+                raise RuntimeError(f"Failed to resolve upstream checksum for sing-box v{ver}: {exc}") from exc
+            log.warning("Could not resolve upstream checksum for sing-box v%s (%s); installing unverified (allow_unverified).", ver, exc)
     else:
         rels = list_engine_releases(engine, mirror_prefix=mirror_prefix, include_prerelease=(ver != "" and ver != "latest")).get("releases") or []
         chosen = None
@@ -398,13 +486,17 @@ def install_engine_from_github(engine: str = "sing-box", version: str = "latest"
         except urllib.error.URLError as exc:
             raise RuntimeError(f"Failed to download {dl_url}: {exc}") from exc
 
-        verified_sha = _verify_upstream_sha256(dl_p, fname, checksum_url, mirror_prefix=mirror_prefix)
+        verified_sha = _verify_upstream_sha256(
+            dl_p, fname, checksum_url, mirror_prefix=mirror_prefix, allow_unverified=allow_unverified
+        )
         _extract_engine_binary_to_file(engine, fname, dl_p, elf_p)
         # Free downloaded archive immediately before staging/copying to /usr/local/bin and USB
         dl_p.unlink(missing_ok=True)
         res = _install_validated_binary_file(engine, elf_p, persist_usb=persist_usb)
         if verified_sha:
             res["sha256_verified"] = verified_sha
+        else:
+            res["sha256_unverified"] = True
         return res
     finally:
         dl_p.unlink(missing_ok=True)
@@ -412,12 +504,6 @@ def install_engine_from_github(engine: str = "sing-box", version: str = "latest"
 
 def install_singbox_from_github(version: str = "latest", mirror_prefix: str = "", persist_usb: bool = True) -> dict:
     return install_engine_from_github("sing-box", version=version, mirror_prefix=mirror_prefix, persist_usb=persist_usb)
-
-def install_engine_binary_bytes(engine: str, filename: str, raw_bytes: bytes, persist_usb: bool = True) -> dict:
-    if engine not in ("sing-box", "mirage-rs"):
-        raise ValueError(f"Unsupported proxy engine: {engine}")
-    elf_bytes = _extract_engine_binary_from_bytes(engine, filename, raw_bytes)
-    return _install_validated_binary(engine, elf_bytes, persist_usb=persist_usb)
 
 def install_engine_binary_file(engine: str, filename: str, src_path: Path, persist_usb: bool = True) -> dict:
     """Stream-extract and install an uploaded engine binary/archive directly from disk (no 120 MiB RAM buffer)."""

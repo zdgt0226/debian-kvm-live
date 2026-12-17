@@ -2359,6 +2359,7 @@ def make_handler(web_port):
                         version=str(data.get("version", "latest")).strip(),
                         mirror_prefix=str(data.get("mirror", "")).strip(),
                         persist_usb=bool(data.get("persist_usb", True)),
+                        allow_unverified=bool(data.get("allow_unverified", False)),
                     )
                     self._send_json(200, res)
                 except Exception as exc:

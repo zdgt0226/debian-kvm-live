@@ -502,6 +502,7 @@ class TestWgFwMgr(unittest.TestCase):
                  mock.patch.object(wg_core, "WG_JSON", wg_dir / "wireguard.json"), \
                  mock.patch.object(wg_core, "derive_wg_pubkey", return_value="PUBKEY_A="), \
                  mock.patch.object(wg_core, "_sync_wg_autostart"), \
+                 mock.patch.object(wg_common, "_run", return_value=subprocess.CompletedProcess(["systemctl"], 0, "", "")), \
                  mock.patch.object(fw_nft, "apply_firewall_config"):
                 res = wg_core.upsert_wg_interface({
                     "name": "wg0",
@@ -11436,6 +11437,503 @@ class TestMacvtapTransitAndBridgeDhcpFixes(unittest.TestCase):
             "nic_in_bridge_active_err", "net_transit_exists",
         ):
             self.assertIn(f"{key}:", i18n, f"i18n.js missing {key}")
+
+
+class TestAuditImmediateFixes(unittest.TestCase):
+    """Audit remediation batch: remote-backup sort/prune isolation, blank-USB
+    rollback fallback-IP recovery, eBPF/nft FakeIP management-port blackhole,
+    fail-closed binary checksums + dropped-privilege probes, IPv6 bypass guidance,
+    WireGuard/USB-unmount/nftables atomic-write hardening, and the OTA pubkey gate.
+    """
+
+    # ---- A-04 + OP-01: remote backup chronological sort & prune prefix isolation
+    def test_remote_backup_rfc1123_sort_and_prune_prefix_isolation(self):
+        # RFC1123 string comparison orders "Sun, 03 Jan 2027" BEFORE
+        # "Sun, 29 Nov 2026" by day-of-month; our key must put 2027 first.
+        k_new = remote_backup_mgr._backup_sort_key({"name": "state-host-20270103-033000.tar.gz", "last_modified": "Sun, 03 Jan 2027 03:30:00 GMT"})
+        k_old = remote_backup_mgr._backup_sort_key({"name": "state-host-20261129-033000.tar.gz", "last_modified": "Sun, 29 Nov 2026 03:30:00 GMT"})
+        self.assertGreater(k_new[0], k_old[0])
+        # Fallback to parsed last_modified (no filename timestamp) is also chronological
+        a = remote_backup_mgr._backup_sort_key({"name": "backup-a.tar.gz", "last_modified": "Sun, 03 Jan 2027 03:30:00 GMT"})
+        b = remote_backup_mgr._backup_sort_key({"name": "backup-b.tar.gz", "last_modified": "Sun, 29 Nov 2026 03:30:00 GMT"})
+        self.assertGreater(a[0], b[0])
+        # ISO-8601 (S3 LastModified) also parses
+        iso = remote_backup_mgr._parse_http_timestamp("2027-01-03T03:30:00.000Z")
+        self.assertIsNotNone(iso)
+
+        # Prune must delete ONLY this host's timestamped snapshots.
+        cfg = {"provider": "webdav", "filename_mode": "timestamped", "keep_count": 2,
+               "webdav_url": "https://example.invalid/dav/", "tls_verify": True}
+        items = [
+            {"name": "state-host1-20270101-000000.tar.gz"},
+            {"name": "state-host1-20261201-000000.tar.gz"},
+            {"name": "state-host1-20261101-000000.tar.gz"},
+            {"name": "state-otherhost-20261201-000000.tar.gz"},
+            {"name": "state-host1.tar.gz"},
+            {"name": "manual-backup.tar.gz"},
+        ]
+        deleted = []
+        def fake_list():
+            return {"ok": True, "provider": "webdav", "items": list(items)}
+        def fake_http(method, url, headers=None, body=b"", tls_verify=True, timeout=30, max_resp_bytes=20 * 1024 * 1024):
+            if method == "DELETE":
+                deleted.append(url)
+            return 204, {}, b""
+        with mock.patch.object(remote_backup_mgr, "_safe_hostname", return_value="host1"), \
+             mock.patch.object(remote_backup_mgr, "list_remote_backups", side_effect=fake_list), \
+             mock.patch.object(remote_backup_mgr, "_http_request", side_effect=fake_http):
+            pruned = remote_backup_mgr._prune_old_backups(cfg)
+        self.assertEqual(pruned, 1)
+        self.assertEqual(len(deleted), 2)  # main archive + .sha256 sidecar
+        self.assertIn("state-host1-20261101-000000.tar.gz", deleted[0])
+        joined = "\n".join(deleted)
+        self.assertNotIn("state-otherhost-20261201-000000.tar.gz", joined)
+        self.assertNotIn("state-host1.tar.gz", joined)
+        self.assertNotIn("manual-backup.tar.gz", joined)
+
+    # ---- B-02: blank-USB rollback must recover appliance-fallback-ip.service
+    def test_rollback_restarts_fallback_ip_when_no_network_json(self):
+        import contextlib
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            net_json = td_p / "network.json"
+            net_dir = td_p / "netdir"
+            net_dir.mkdir()
+            rollback_dir = td_p / "rollback"
+            rollback_dir.mkdir()
+            state_file = td_p / "rollback-net.json"
+            restart_calls = []
+            def fake_run(cmd, timeout=30, log_err=False):
+                restart_calls.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            def _patch_ctx(**overrides):
+                ctx = {
+                    "NET_JSON": mock.patch.object(network_mgr, "NET_JSON", net_json),
+                    "NET_DIR": mock.patch.object(network_mgr, "NET_DIR", net_dir),
+                    "ROLLBACK_DIR": mock.patch.object(network_mgr, "ROLLBACK_DIR", rollback_dir),
+                    "NET_ROLLBACK_STATE_FILE": mock.patch.object(network_mgr, "NET_ROLLBACK_STATE_FILE", state_file),
+                    "list_interfaces": mock.patch.object(network_mgr, "list_interfaces", return_value=[]),
+                    "_apply_networkd_now": mock.patch.object(network_mgr, "_apply_networkd_now"),
+                    "_config_lock": mock.patch.object(network_mgr, "_config_lock", return_value=contextlib.nullcontext()),
+                    "_run": mock.patch.object(network_mgr, "_run", side_effect=fake_run),
+                    "_log": mock.patch.object(network_mgr, "_log"),
+                }
+                ctx.update(overrides)
+                return ctx
+
+            # Case A: no network.json -> fallback-ip service must restart
+            network_mgr._ROLLBACK_STATE["pending"] = True
+            ctx = _patch_ctx()
+            with contextlib.ExitStack() as stack:
+                for v in ctx.values():
+                    stack.enter_context(v)
+                network_mgr._perform_rollback([])
+            self.assertTrue(any(c == ["systemctl", "restart", "appliance-fallback-ip.service"] for c in restart_calls), restart_calls)
+
+            # Case B: rollback restores a backed-up network.json -> no fallback-ip restart
+            restart_calls.clear()
+            rollback_dir.mkdir(parents=True, exist_ok=True)
+            (rollback_dir / "network.json").write_text('{"nics": []}\n', encoding="utf-8")
+            norm = {"_bridge_ports": {}, "bridges": [], "_phys_by_name": {}, "nics": []}
+            network_mgr._ROLLBACK_STATE["pending"] = True
+            ctx = _patch_ctx(
+                load_network_config=mock.patch.object(network_mgr, "load_network_config", return_value={}),
+                validate_and_normalize=mock.patch.object(network_mgr, "validate_and_normalize", return_value=norm),
+            )
+            with contextlib.ExitStack() as stack:
+                for v in ctx.values():
+                    stack.enter_context(v)
+                network_mgr._perform_rollback([])
+            self.assertFalse(any(c == ["systemctl", "restart", "appliance-fallback-ip.service"] for c in restart_calls), restart_calls)
+            network_mgr._ROLLBACK_STATE["pending"] = False
+
+    # ---- C-05: eBPF & nft TPROXY FakeIP 22/8080 blackhole removal
+    def test_ebpf_mgmt_port_removed_and_tproxy_pre_routing_guard(self):
+        import re
+        src_c = (REPO_ROOT / "src/ebpf/sb_tproxy.bpf.c").read_text(encoding="utf-8")
+        share_c = (REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-ebpf/sb_tproxy.bpf.c").read_text(encoding="utf-8")
+        self.assertEqual(src_c, share_c, "two sb_tproxy.bpf.c copies must be byte-identical")
+        self.assertNotIn("is_mgmt_tcp_port", src_c)
+        for tok in ("bpf_htons(22)", "bpf_htons(179)", "bpf_htons(8080)"):
+            self.assertNotIn(tok, src_c)
+        bpf_o = REPO_ROOT / "config/includes.chroot/usr/local/lib/appliance-ebpf/sb_tproxy.bpf.o"
+        self.assertTrue(bpf_o.is_file() and bpf_o.stat().st_size > 1024)
+        self.assertGreaterEqual(bpf_o.stat().st_mtime, (REPO_ROOT / "src/ebpf/sb_tproxy.bpf.c").stat().st_mtime)
+
+        tproxy = (SBIN_DIR / "appliance-proxy-tproxy").read_text(encoding="utf-8")
+        m = re.search(r"chain prerouting \{.*?\n    \}", tproxy, re.S)
+        self.assertTrue(m, "prerouting chain block not found")
+        pre_block = m.group(0)
+        self.assertNotIn("tcp dport { 22, 179, 8080 } return", pre_block)
+        self.assertNotIn("tcp sport { 22, 179, 8080 } return", pre_block)
+        self.assertIn("fib daddr type local return", pre_block)
+
+    # ---- C-01 + C-08: fail-closed checksums, dropped-privilege probe, dead code
+    def test_binary_checksum_fail_closed_and_dropped_probe(self):
+        with tempfile.TemporaryDirectory() as td:
+            fp = Path(td) / "sing-box-1.14.4-linux-amd64.tar.gz"
+            fp.write_bytes(b"DATA" * 32)
+            # Missing checksum URL -> fail-closed; allow_unverified downgrades
+            with self.assertRaises(ValueError):
+                gw_binaries._verify_upstream_sha256(fp, fp.name, "")
+            self.assertEqual(gw_binaries._verify_upstream_sha256(fp, fp.name, "", allow_unverified=True), "")
+            # Fetch failure -> fail-closed; allow_unverified downgrades
+            with mock.patch("urllib.request.urlopen", side_effect=OSError("boom")):
+                with self.assertRaises(ValueError):
+                    gw_binaries._verify_upstream_sha256(fp, fp.name, "https://example.invalid/c.txt")
+            with mock.patch("urllib.request.urlopen", side_effect=OSError("boom")):
+                self.assertEqual(gw_binaries._verify_upstream_sha256(fp, fp.name, "https://example.invalid/c.txt", allow_unverified=True), "")
+            # Checksum file without matching entry -> fail-closed; allow_unverified downgrades
+            class _FakeResp:
+                def __init__(self, txt): self._b = txt.encode("utf-8")
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+                def read(self, n=-1): return self._b
+            other = "a" * 64
+            with mock.patch("urllib.request.urlopen", return_value=_FakeResp(f"{other}  other.tar.gz\n")):
+                with self.assertRaises(ValueError):
+                    gw_binaries._verify_upstream_sha256(fp, fp.name, "https://example.invalid/c.txt")
+            with mock.patch("urllib.request.urlopen", return_value=_FakeResp(f"{other}  other.tar.gz\n")):
+                self.assertEqual(gw_binaries._verify_upstream_sha256(fp, fp.name, "https://example.invalid/c.txt", allow_unverified=True), "")
+            # Mismatch is ALWAYS hard-rejected, even with allow_unverified=True
+            bad = "0" * 64
+            with mock.patch("urllib.request.urlopen", return_value=_FakeResp(f"{bad}  {fp.name}\n")):
+                with self.assertRaises(ValueError):
+                    gw_binaries._verify_upstream_sha256(fp, fp.name, "https://example.invalid/c.txt", allow_unverified=True)
+
+        # Dropped-privilege probe: root -> subprocess.run(user=proxy, group=proxy)
+        with mock.patch.object(gw_binaries.os, "geteuid", return_value=0), \
+             mock.patch.object(gw_binaries.subprocess, "run", return_value=subprocess.CompletedProcess(["x"], 0, "v1\n", "")) as sp:
+            gw_binaries._run_dropped(["/tmp/sb", "version"], timeout=10)
+        self.assertTrue(sp.called)
+        self.assertEqual(sp.call_args.kwargs.get("user"), "proxy")
+        self.assertEqual(sp.call_args.kwargs.get("group"), "proxy")
+        # Non-root -> gw_common._run (unit-test / mocked path)
+        with mock.patch.object(gw_binaries.os, "geteuid", return_value=1000), \
+             mock.patch.object(gw_binaries.gw_common, "_run", return_value=subprocess.CompletedProcess(["x"], 0, "", "")) as grun:
+            gw_binaries._run_dropped(["/tmp/sb", "version"], timeout=10)
+        self.assertTrue(grun.called)
+        # Dead code removed
+        self.assertFalse(hasattr(gw_binaries, "install_engine_binary_bytes"))
+        self.assertFalse(hasattr(gw_binaries, "_install_validated_binary"))
+
+    def test_install_engine_from_github_fail_closed_and_unverified_flag(self):
+        class _FakeResp:
+            headers = {}
+            def __init__(self, data): self._d = data; self._done = False
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self, n=-1):
+                if self._done:
+                    return b""
+                self._done = True
+                return self._d if n < 0 else self._d[:n]
+        blob = b"\x1f\x8bFAKE"
+        # Pinned version + checksum resolution failure is fail-closed by default
+        with mock.patch.object(gw_binaries.gw_common, "_host_go_arch", return_value="amd64"), \
+             mock.patch.object(gw_binaries, "_find_singbox_checksum_url", side_effect=RuntimeError("no checksum")):
+            with self.assertRaises(RuntimeError):
+                gw_binaries.install_engine_from_github("sing-box", version="1.14.4", persist_usb=False)
+        # allow_unverified=True proceeds and flags sha256_unverified
+        with mock.patch.object(gw_binaries.gw_common, "_host_go_arch", return_value="amd64"), \
+             mock.patch.object(gw_binaries, "_find_singbox_checksum_url", side_effect=RuntimeError("no checksum")), \
+             mock.patch.object(gw_binaries, "_verify_upstream_sha256", return_value=""), \
+             mock.patch.object(gw_binaries, "_extract_engine_binary_to_file", return_value=len(blob)), \
+             mock.patch.object(gw_binaries, "_install_validated_binary_file", return_value={"ok": True, "version": "1.14.4"}), \
+             mock.patch("urllib.request.urlopen", return_value=_FakeResp(blob)):
+            res = gw_binaries.install_engine_from_github("sing-box", version="1.14.4", persist_usb=False, allow_unverified=True)
+        self.assertTrue(res["ok"])
+        self.assertTrue(res.get("sha256_unverified"))
+
+    # ---- C-03: IPv6 bypass guidance i18n symmetry
+    def test_ipv4_only_guidance_wiring_and_i18n(self):
+        share = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+        idx = (share / "index.html").read_text(encoding="utf-8")
+        js = (share / "app.js").read_text(encoding="utf-8")
+        i18n = (share / "i18n.js").read_text(encoding="utf-8")
+        self.assertIn("ipv4_only", idx)
+        self.assertIn("gw_dns_strategy_note", idx)
+        self.assertIn("srAdvDnsStrategy", idx)
+        self.assertIn("srAdvDnsStrategy", js)
+        self.assertEqual(i18n.count("gw_dns_strategy_note:"), 2, "IPv6 bypass note must exist in en+zh")
+        self.assertEqual(i18n.count("gw_bin_allow_unverified:"), 2, "allow-unverified label must exist in en+zh")
+
+    # ---- B-05: WireGuard bring-up failure must not silently return ok
+    def test_wg_upsert_bring_up_failure_raises(self):
+        with tempfile.TemporaryDirectory() as td:
+            wg_dir = Path(td)
+            with mock.patch.object(wg_common, "APP_CONF_DIR", wg_dir), \
+                 mock.patch.object(wg_core, "WG_DIR", wg_dir), \
+                 mock.patch.object(wg_core, "WG_JSON", wg_dir / "wireguard.json"), \
+                 mock.patch.object(wg_core, "derive_wg_pubkey", return_value="PUBKEY_A="), \
+                 mock.patch.object(wg_core, "_sync_wg_autostart"), \
+                 mock.patch.object(fw_nft, "apply_firewall_config"), \
+                 mock.patch.object(wg_common, "_run", return_value=subprocess.CompletedProcess(["systemctl"], 1, "", "boom")):
+                with self.assertRaises(RuntimeError):
+                    wg_core.upsert_wg_interface({
+                        "name": "wg0", "address": "10.10.0.2/24", "private_key": "PRIVKEY_A=",
+                        "peers": [{"name": "hub", "public_key": "HUB_PUB=", "allowed_ips": "10.10.0.0/24", "endpoint": "vpn.example:51820"}],
+                    })
+
+    # ---- A-02: persistence mount lazy-unmount fallback after 5 failures
+    def test_mount_persistence_lazy_unmount_fallback(self):
+        calls = []
+        def rec_run(cmd, timeout=60):
+            calls.append(cmd)
+            if cmd[0] == "mount":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if len(cmd) >= 2 and cmd[0] == "umount" and cmd[1] == "-l":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd[0] == "umount":
+                return subprocess.CompletedProcess(cmd, 1, "", "device is busy")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with tempfile.TemporaryDirectory() as td:
+            mnt = Path(td) / "mnt"
+            with mock.patch.object(persistence_mgr, "find_persistence_device", return_value="/dev/sda3"), \
+                 mock.patch.object(persistence_mgr, "USB_MNT_DIR", mnt), \
+                 mock.patch.object(persistence_mgr, "_run", side_effect=rec_run), \
+                 mock.patch.object(persistence_mgr.os, "sync"):
+                with persistence_mgr.mount_persistence("rw"):
+                    pass
+        normal = [c for c in calls if c[0] == "umount" and (len(c) < 2 or c[1] != "-l")]
+        lazy = [c for c in calls if len(c) >= 2 and c[0] == "umount" and c[1] == "-l"]
+        self.assertEqual(len(normal), 5, calls)
+        self.assertEqual(len(lazy), 1, calls)
+
+    # ---- OP-04: nftables.conf write must be atomic (tmp + fsync + chmod 0o644 + os.replace)
+    def test_fw_nft_atomic_write_helper(self):
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "sub" / "nftables.conf"
+            fw_nft._atomic_write_text(p, "hello\n", mode=0o644)
+            self.assertEqual(p.read_text(encoding="utf-8"), "hello\n")
+            self.assertEqual(p.stat().st_mode & 0o777, 0o644)
+            self.assertEqual([x.name for x in p.parent.iterdir()], ["nftables.conf"])
+            fw_nft._atomic_write_text(p, "world\n")
+            self.assertEqual(p.read_text(encoding="utf-8"), "world\n")
+            self.assertEqual([x.name for x in p.parent.iterdir()], ["nftables.conf"])
+
+    def test_apply_firewall_config_writes_atomically(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            nft_conf = td_p / "nftables.conf"
+            fw_json = td_p / "firewall.json"
+            written = {}
+            def fake_atomic(path, text, mode=0o644):
+                written[str(path)] = text
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+                os.chmod(path, mode)
+            def fake_run(cmd, timeout=30):
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            cfg_in = {"input_policy": "drop", "forward_policy": "accept", "ip_forward": True, "custom_tables": []}
+            with mock.patch.object(fw_nft, "NFT_CONF", nft_conf), \
+                 mock.patch.object(fw_nft, "FW_JSON", fw_json), \
+                 mock.patch.object(fw_nft, "_atomic_write_text", side_effect=fake_atomic), \
+                 mock.patch.object(fw_nft, "render_nftables_conf", return_value="# rendered\n"), \
+                 mock.patch.object(fw_nft.wg_common, "_run", side_effect=fake_run), \
+                 mock.patch.object(fw_nft.wg_common, "APP_CONF_DIR", td_p), \
+                 mock.patch.object(fw_nft.fw_rules, "load_fw_config", return_value={}), \
+                 mock.patch.object(fw_nft.fw_rules, "default_fw_config", return_value={"input_policy": "drop", "forward_policy": "accept", "ip_forward": True, "custom_tables": []}), \
+                 mock.patch.object(fw_nft.fw_rollback, "_apply_ip_forward"), \
+                 mock.patch.object(fw_nft.fw_rollback, "_reapply_ebpf_fw_if_active"), \
+                 mock.patch.object(wg_core, "load_wg_config", return_value={"interfaces": []}):
+                fw_nft.apply_firewall_config(cfg_in, safe_mode=False)
+            self.assertIn(str(nft_conf), written)
+            self.assertEqual(written[str(nft_conf)], "# rendered\n")
+            self.assertIn(str(fw_json), written)
+            self.assertEqual(nft_conf.stat().st_mode & 0o777, 0o644)
+
+    # ---- A-05: verify-release.sh gates the OTA embedded public key
+    def test_verify_release_has_ota_pubkey_gate(self):
+        vrs = (REPO_ROOT / "tools/verify-release.sh").read_text(encoding="utf-8")
+        self.assertIn("ota-pubkey.pem", vrs)
+        self.assertIn("openssl pkey -pubin", vrs)
+        self.assertIn("build-info.json", vrs)
+        pubkey = REPO_ROOT / "config/includes.chroot/usr/share/appliance/ota-pubkey.pem"
+        self.assertTrue(pubkey.is_file() and pubkey.stat().st_size > 0)
+
+
+class TestRoleBasedEbpfInterfaceResolution(unittest.TestCase):
+    """eBPF TC ingress & LAN IP detection must follow the kernel primary-route role, never a hardcoded br-lan/br-transit name."""
+
+    def _load_sb_ebpf_ctl(self, name: str = "appliance_sb_ebpf_role"):
+        loader = importlib.machinery.SourceFileLoader(name, str(SBIN_DIR / "appliance-sb-ebpf"))
+        spec = importlib.util.spec_from_loader(name, loader)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _fake_run(routes: list, addrs: list):
+        def _run(cmd, timeout=12):
+            argv = [str(c) for c in (cmd or [])]
+            if argv[:5] == ["ip", "-4", "-j", "route", "show"] and "default" in argv:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(routes), "")
+            if argv[:5] == ["ip", "-4", "-j", "addr", "show"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(addrs), "")
+            return subprocess.CompletedProcess(cmd, 1, "", "unexpected command")
+        return _run
+
+    @staticmethod
+    def _patch_net_exists(devs):
+        allowed = {f"/sys/class/net/{d}" for d in devs}
+        real_exists = Path.exists
+
+        def _side(p, *args):
+            s = str(p)
+            if real_exists(p):
+                return True
+            return s in allowed or (s.endswith("/bridge") and s.split("/")[-2] in allowed)
+
+        return mock.patch.object(Path, "exists", autospec=True, side_effect=_side)
+
+    def test_auto_resolves_primary_egress_by_min_metric(self):
+        mod = self._load_sb_ebpf_ctl()
+        routes = [
+            {"dev": "wg0", "metric": 0},
+            {"dev": "enp3s0", "metric": 200},
+            {"dev": "br-custom", "metric": 50},
+        ]
+        mod._run = self._fake_run(routes, [])
+        with self._patch_net_exists(["wg0", "enp3s0", "br-custom"]):
+            self.assertEqual(mod.resolve_attach_ifaces("auto"), ["br-custom"])
+            self.assertEqual(mod._detect_primary_egress_iface(), "br-custom")
+
+    def test_legacy_br_lan_spec_falls_back_to_primary_route_iface(self):
+        mod = self._load_sb_ebpf_ctl()
+        routes = [{"dev": "vmbr0", "metric": 100}]
+        mod._run = self._fake_run(routes, [])
+        with self._patch_net_exists(["vmbr0"]):
+            # "br-lan" no longer exists -> smooth migration to the role-based primary egress iface
+            self.assertEqual(mod.resolve_attach_ifaces("br-lan"), ["vmbr0"])
+
+    def test_explicit_multi_iface_spec_preserved(self):
+        mod = self._load_sb_ebpf_ctl()
+        mod._run = self._fake_run([], [])
+        with self._patch_net_exists(["br-custom", "br-iot", "lo"]):
+            self.assertEqual(mod.resolve_attach_ifaces("br-custom,br-iot"), ["br-custom", "br-iot"])
+            self.assertEqual(mod.resolve_attach_ifaces("br-custom; br-iot , lo"), ["br-custom", "br-iot"])
+
+    def test_bird_transit_symmetric_iface_appended_by_transit_host_ip(self):
+        mod = self._load_sb_ebpf_ctl()
+        routes = [{"dev": "br-custom", "metric": 50}]
+        addrs = [
+            {"ifname": "lo", "addr_info": [{"local": "127.0.0.1"}]},
+            {"ifname": "br-custom", "addr_info": [{"local": "192.168.5.1"}]},
+            {"ifname": "tr-sym0", "addr_info": [{"local": "10.254.0.2"}]},
+        ]
+        mod._run = self._fake_run(routes, addrs)
+        with tempfile.TemporaryDirectory() as td:
+            bird_json = Path(td) / "bird.json"
+            bird_json.write_text(json.dumps({"enabled": True, "mode": "transit-symmetric", "transit_host_ip": "10.254.0.2"}), encoding="utf-8")
+            with mock.patch.object(mod, "BIRD_JSON", bird_json), self._patch_net_exists(["br-custom", "tr-sym0"]):
+                self.assertEqual(mod.resolve_attach_ifaces("auto"), ["br-custom", "tr-sym0"])
+        # Symmetric iface must be resolved by IP, never a hardcoded bridge name
+        sb_src = (SBIN_DIR / "appliance-sb-ebpf").read_text(encoding="utf-8")
+        self.assertNotIn('candidates.append("br-transit")', sb_src)
+        self.assertIn("transit_host_ip", sb_src)
+
+    def test_reconcile_migrates_or_refreshes(self):
+        mod = self._load_sb_ebpf_ctl()
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            pin = tmp / "bpf"
+            pin.mkdir()
+            (pin / "tc_tproxy_ingress").write_text("x", encoding="utf-8")
+            state = tmp / "state.json"
+            mod.PIN_DIR = pin
+            mod.STATE_FILE = state
+            mod.PROFILE_JSON = tmp / "profile.json"
+            mod.SINGBOX_JSON = tmp / "singbox.json"
+
+            # Case 1: active iface list changed -> do_up() migration
+            state.write_text(json.dumps({"active": True, "ifaces": ["br-old"]}), encoding="utf-8")
+            mod._run = self._fake_run([{"dev": "br-new", "metric": 10}], [])
+            up_calls, reload_calls = [], []
+            mod.do_up = lambda: (up_calls.append(1), {"ifaces": ["br-new"]})[1]
+            mod.do_reload_maps = lambda: (reload_calls.append(1), {"lpm_entries": 7})[1]
+            with self._patch_net_exists(["br-new"]):
+                out = mod.do_reconcile()
+            self.assertTrue(out["ok"] and out["changed"] and out["ifaces"] == ["br-new"])
+            self.assertEqual(len(up_calls), 1)
+            self.assertEqual(len(reload_calls), 0)
+
+            # Case 2: iface unchanged -> only refresh LPM maps
+            state.write_text(json.dumps({"active": True, "ifaces": ["br-new"]}), encoding="utf-8")
+            up_calls.clear()
+            reload_calls.clear()
+            with self._patch_net_exists(["br-new"]):
+                out = mod.do_reconcile()
+            self.assertTrue(out["ok"] and not out["changed"])
+            self.assertEqual(len(up_calls), 0)
+            self.assertEqual(len(reload_calls), 1)
+
+            # Case 3: eBPF inactive -> quiet no-op
+            (pin / "tc_tproxy_ingress").unlink()
+            up_calls.clear()
+            reload_calls.clear()
+            out = mod.do_reconcile()
+            self.assertEqual(out, {"ok": True, "active": False, "changed": False})
+            self.assertEqual(len(up_calls) + len(reload_calls), 0)
+
+    def test_mirage_compile_resolves_auto_to_real_iface(self):
+        import sb_common
+        with mock.patch.object(sb_common, "detect_primary_egress_iface", return_value="br0"):
+            cfg, _warnings = sb_compile.compile_to_mirage({"transparent": {"lan_iface": "auto"}})
+            iface = cfg["inbounds"][0]["interface"]
+            self.assertEqual(iface, "br0")
+            self.assertNotEqual(iface, "auto")
+        # Explicit user interface is preserved verbatim
+        cfg2, _w2 = sb_compile.compile_to_mirage({"transparent": {"lan_iface": "br0"}})
+        self.assertEqual(cfg2["inbounds"][0]["interface"], "br0")
+        # Default profile ships lan_iface=auto
+        self.assertEqual(sb_profile.default_gateway_profile()["transparent"]["lan_iface"], "auto")
+
+    def test_primary_lan_ip_follows_default_route_iface(self):
+        routes = [{"dev": "br0", "metric": 100}]
+        addrs = [
+            {"ifname": "lo", "addr_info": [{"local": "127.0.0.1"}]},
+            {"ifname": "br-lan", "addr_info": [{"local": "192.168.1.1"}]},
+            {"ifname": "br0", "addr_info": [{"local": "10.0.0.1"}]},
+        ]
+
+        def _run(cmd, timeout=30, log_err=False):
+            argv = [str(c) for c in (cmd or [])]
+            if argv[:5] == ["ip", "-4", "-j", "route", "show"] and "default" in argv:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(routes), "")
+            if argv[:5] == ["ip", "-4", "-j", "addr", "show"]:
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(addrs), "")
+            return subprocess.CompletedProcess(cmd, 1, "", "unexpected command")
+
+        with mock.patch.object(gw_common, "_run", side_effect=_run), \
+                mock.patch.object(Path, "exists", autospec=True, return_value=False):
+            self.assertEqual(gw_ssshare._detect_primary_lan_ip(), "10.0.0.1")
+
+    def test_frontend_auto_defaults_and_i18n_parity(self):
+        import re
+        html = (REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web/index.html").read_text(encoding="utf-8")
+        self.assertIn('id="gwLanIface"', html)
+        lan_input = next(ln for ln in html.splitlines() if 'id="gwLanIface"' in ln)
+        self.assertIn('value="auto"', lan_input)
+        self.assertIn('placeholder="auto"', lan_input)
+
+        js = (REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web/app.js").read_text(encoding="utf-8")
+        self.assertIn('lan_iface: "auto"', js)
+        self.assertIn('value.trim() || "auto"', js)
+        self.assertIn('(p.transparent && p.transparent.lan_iface) || "auto"', js)
+        self.assertIn("auto \\u2192", js)  # badge shows `auto → <resolved ifaces>`
+
+        i18n = (REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web/i18n.js").read_text(encoding="utf-8")
+        self.assertIn("gw_lan_iface_auto_hint:", i18n)
+        self.assertEqual(i18n.count("gw_lan_iface_auto_hint:"), 2)
+        m_zh = re.search(r"\bzh\s*:\s*\{", i18n)
+        m_en = re.search(r"\ben\s*:\s*\{", i18n)
+        self.assertTrue(m_en and m_zh and m_en.start() < m_zh.start())
+        en_sec, zh_sec = i18n[m_en.end():m_zh.start()], i18n[m_zh.end():]
+        en_keys = set(re.findall(r"^\s*([A-Za-z0-9_]+)\s*:", en_sec, re.M))
+        zh_keys = set(re.findall(r"^\s*([A-Za-z0-9_]+)\s*:", zh_sec, re.M))
+        self.assertEqual(en_keys, zh_keys)
 
 
 if __name__ == "__main__":

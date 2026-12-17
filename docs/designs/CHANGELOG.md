@@ -10,6 +10,35 @@
 
 ---
 
+## 2026-12-17 (eBPF 与透明网关接入接口解耦固定网桥命名，按主力路由角色 auto 自动识别)
+
+- **原因**：eBPF TC ingress 挂载、mirage-rs inbound 与主 LAN IP 探测均硬编码 `br-lan`，用户将主力网桥改名为 `br0`/`vmbr0`/`lan-sw` 或直接使用物理口时开箱即黑洞；旧配置升级后亦无法平滑迁移。
+- **变更**：
+  - `appliance-sb-ebpf`：`lan_iface` 默认值改为 `auto`；新增 `_detect_primary_egress_iface()`（`ip -4 -j route show default` 按最小 metric 取非回环/非隧道主出接口，依次回退纯文本路由与全局 IPv4 接口，网桥优先）与 `_detect_bird_symmetric_iface()`（读取 `/etc/appliance/bird.json`，仅 `transit-symmetric` 模式按 `transit_host_ip` 反查接口，不硬编码 `br-transit`）；`resolve_attach_ifaces()` 支持 `auto` 与逗号/分号分隔多接口，显式接口全部不存在时自动回退主力出接口（旧 `br-lan` 配置平滑迁移）；state 新增 `lan_iface_spec`；新增 `reconcile` 子命令：激活态接口集合变化时 `do_up()` 迁移并卸载旧接口残留 TC，未变化时仅 `do_reload_maps()` 同步宿主 /32 至 LPM Trie。
+  - `sb_common.py` 新增只读 `detect_primary_egress_iface()`；`sb_profile.py` 默认 profile 与 `normalize_gateway_profile` 的 `lan_iface`/inbound `interface` 默认改为 `auto`；`sb_compile.py` mirage-rs 编译段在接口为空或 `auto` 时解析为主力出接口（绝不把字面量 `auto` 写入 mirage 配置）。
+  - `gw_ssshare.py`：`_detect_primary_lan_ip()` 优先取默认路由主出接口的全局 IPv4，无默认路由时网桥优先回退（BIRD 与 SS 共享入口随之摆脱 `br-lan` 硬编码）；`network_mgr.py`：`_apply_networkd_now` 末尾在 eBPF 激活时静默调用 `appliance-sb-ebpf reconcile`，网络变更后 TC ingress 自动迁移。
+  - 前端：`#gwLanIface` 默认值与占位符改为 `auto`（新增 EN/ZH 对称提示键 `gw_lan_iface_auto_hint`）；`app.js` 默认 `lan_iface: "auto"`，固定模式徽标在 `auto` 且已挂载时展示实际解析接口（如 `sing-box eBPF (auto → br0) · 零防火墙`）。
+- **关键文件**：`config/includes.chroot/usr/local/sbin/appliance-sb-ebpf`、`config/includes.chroot/usr/local/lib/appliance-web/{sb_common.py,sb_profile.py,sb_compile.py,gw_ssshare.py,network_mgr.py}`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.js,i18n.js}`、`tests/test_v4_appliance.py`。
+- **验证**：`tests/test_v4_appliance.py` 新增 `TestRoleBasedEbpfInterfaceResolution` 8 项回归测试（auto 最小 metric 选接口、旧 `br-lan` 回退、多接口保留、BIRD 对称路由反查、reconcile 迁移/刷新、mirage `auto` 解析、主 LAN IP 跟随默认路由、前端默认值与 i18n 对称）；全量 260 项测试与 `bash tools/verify-release.sh --pre-build` 门禁通过。
+
+---
+
+## 2026-12-17 (落地全局审计「立即可做」高 ROI 修复包：备份排序/清理隔离、空盘回滚自愈、FakeIP 管理端口黑洞、二进制校验 fail-closed、IPv6 旁路提示、启动/卸载/原子写盘加固与 OTA 公钥门禁)
+
+- **原因**：① WebDAV/S3 远端备份列表按 `last_modified` 原始字符串排序，RFC1123 按星期/日号字典序会在月初误删最新快照，且清理未限定本机前缀会误删其他主机/fixed/手工归档；② 空盘态 90s 安全回滚删除 `network.json` 并清空物理口 IP 后未恢复 `appliance-fallback-ip.service`，无 DHCP 时彻底失联；③ eBPF 与 nft TPROXY 的无条件 `dport {22,179,8080}` 放行排在 FakeIP/LPM 之前，使 `ssh git@github.com` 等 FakeIP 22/8080 流量直连出网成黑洞；④ 引擎二进制下载缺失/拉取失败/未命中条目时静默 fail-open，且 root 进程直接执行未验签二进制；⑤ DNS `prefer_ipv4` 在双栈 LAN 下可能经 IPv6 直连绕过代理；⑥ WireGuard 启动失败静默返回 ok、U 盘 5 次卸载失败静默吞掉、`/etc/nftables.conf` 非原子且权限 0o755；⑦ 缺少 OTA 内置公钥发布门禁。
+- **变更**：
+  - `remote_backup_mgr.py`：新增 `_filename_timestamp` / `_parse_http_timestamp` / `_backup_sort_key` 统一按文件名 `YYYYMMDD-HHMMSS` 时间戳（回退 RFC1123/ISO `last_modified`、再回退文件名）倒序；`_parse_webdav_propfind` / `_parse_s3_list_v2` 复用该键；`_prune_old_backups` 仅匹配本机 `state-<safe_host>-YYYYMMDD-HHMMSS.tar.gz` 前缀（`_safe_hostname` 与 `_backup_filename` 同源）。
+  - `network_mgr.py`：`_perform_rollback` 在 `_apply_networkd_now` 后若 `not NET_JSON.is_file()` 立即 `systemctl restart appliance-fallback-ip.service` 并记录日志。
+  - `src/ebpf/sb_tproxy.bpf.c`（同步 `config/includes.chroot/usr/local/share/appliance-ebpf/sb_tproxy.bpf.c` 并 `make -C src/ebpf` 更新 `.o`）：移除全局 `is_mgmt_tcp_port` 放行，保留宿主 `/32` LPM `ACTION_BYPASS`、RFC1918 旁路与 WireGuard/default_bypass_mark 豁免；`appliance-proxy-tproxy` 移除 prerouting 链无条件 `tcp dport/sport {22,179,8080} return`，保留 `meta mark != ... fib daddr type local return`。
+  - `gw_binaries.py` / `appliance-web` / `index.html` / `app.js` / `i18n.js`：`install_engine_from_github(..., allow_unverified=False)` 指定版本时经 `releases/tags/v{ver}` 解析 `checksum_url`；`_verify_upstream_sha256` 对缺 URL/拉取失败/未命中条目 fail-closed（`allow_unverified=True` 才降级并标记 `sha256_unverified`，哈希不匹配一律硬拒绝）；`_run_dropped` 以 `proxy`/`nobody` 降权探测；删除死代码 `install_engine_binary_bytes` / `_install_validated_binary`；`/api/proxy/install` 透传 `allow_unverified`，前端新增默认不勾选的「无上游 SHA-256 时仍允许安装 / Allow unverified download」复选框。
+  - `index.html` / `app.js` / `i18n.js`：DNS 策略旁新增 `.muted` IPv6 旁路说明（EN/ZH 对称），简洁分流高级参数区新增 `srAdvDnsStrategy` 以便切换 `ipv4_only`。
+  - `wg_core.py`：`upsert_wg_interface` 启动 `wg-quick@` 非 0 时抛 `RuntimeError`（携带 stderr/stdout）。`persistence_mgr.py`：`mount_persistence` 5 次普通 `umount` 失败后 WARNING 日志并 `umount -l` 兜底，仍失败记 ERROR。`fw_nft.py`：新增 `_atomic_write_text`（tmp + fsync + chmod 0o644 + `os.replace`），`apply_firewall_config` 写 `/etc/nftables.conf`/`firewall.json` 及失败回滚写回统一原子化。
+  - `tools/verify-release.sh`：新增 OTA 内置公钥门禁（存在、非空、`openssl pkey -pubin -noout` 合法；正式发布且 `build-info.json` 存在时额外检查 `signed=true`），`--pre-build` 与全量模式均生效。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{remote_backup_mgr.py,network_mgr.py,gw_binaries.py,wg_core.py,persistence_mgr.py,fw_nft.py}`、`src/ebpf/sb_tproxy.bpf.c`、`config/includes.chroot/usr/local/share/appliance-ebpf/sb_tproxy.bpf.c`、`config/includes.chroot/usr/local/lib/appliance-ebpf/sb_tproxy.bpf.o`、`config/includes.chroot/usr/local/sbin/{appliance-proxy-tproxy,appliance-web}`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.js,i18n.js}`、`tools/verify-release.sh`、`tests/test_v4_appliance.py`。
+- **验证**：`tests/test_v4_appliance.py` 新增 `TestAuditImmediateFixes` 11 项回归测试；`make -C src/ebpf`（`-Werror`）与 `bash tools/verify-release.sh --pre-build` 全量门禁通过。
+
+---
+
 ## 2026-12-17 (修复 Direct/macvtap 网桥冲突、br-transit 重复重配与 br-lan DHCP 自愈)
 
 - **原因**：① 虚拟机网卡管理对已加入网桥的物理网卡挂载 `Direct (macvtap)` 时，内核 `macvlan_port_create()` 因 `netdev_is_rx_handler_busy()` 返回 `-EBUSY`，而 `vm_mgr.attach_vm_nic()` 静默回退至 `--config` 返回 HTTP 200，导致运行中 VM 列表无变化并在持久化 XML 中堆积重复 `passthrough` 僵尸条目；② 点击 `+ br-transit` 无条件调用 `add_bridge_simple()`，后者将已有网桥从数组移除后追加到尾部，触发 `*-appliance-*` 编号重排与全量 `networkctl reload`；③ `br-lan` 同时桥接物理口 `enp2s0` 与 RouterOS CHR 的 `vnet4`，拔插线缆换网时因 `vnet4` 保持 `LOWER_UP` 遮蔽网桥载波跌落，导致 `systemd-networkd` 死守旧租约（T1 4 小时）不发 DHCP Discover，同时网桥默认开启 TX 校验和卸载易在宿主机 ↔ KVM virtio 路径触发 `CHECKSUM_PARTIAL` 校验和问题。

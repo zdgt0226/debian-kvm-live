@@ -1305,6 +1305,7 @@
                   </select>
                 </div>
               </div>
+              <div class="muted" style="font-size:12px; margin:0 0 8px;" data-i18n="gw_dns_strategy_note">This gateway proxies IPv4 only. With IPv6 enabled on the LAN and prefer_ipv4 selected, dual-stack clients may bypass the proxy over the router's IPv6 path; switch to ipv4_only as needed.</div>
               <div class="row" style="gap:14px; flex-wrap:wrap;">
                 <div class="row" style="gap:6px;">
                   <span class="muted" style="font-size:12px;">FakeIP CIDR</span>
@@ -1312,7 +1313,7 @@
                 </div>
                 <div class="row" style="gap:6px;">
                   <span class="muted" style="font-size:12px;" data-i18n="gw_lan_iface_lbl">LAN Interface</span>
-                  <input type="text" id="gwLanIface" class="mono ctrl-sm" style="width:100px;" value="br-lan">
+                  <input type="text" id="gwLanIface" class="mono ctrl-sm" style="width:100px;" value="auto" placeholder="auto" data-i18n-title="gw_lan_iface_auto_hint" title="Auto-detect primary egress, or custom interface names (comma-separated)">
                 </div>
                 <label class="check-row" id="gwDnsMirrorRouteWrap" style="margin:0;"><input type="checkbox" id="gwDnsMirrorRoute" checked><span data-i18n="gw_dns_mirror_route">DNS Mirrors Route Rules</span></label>
                 <label class="check-row" id="gwDnsAutoClsWrap" style="margin:0;"><input type="checkbox" id="gwDnsAutoCls" checked><span data-i18n="gw_dns_autocls">Auto-Classify (Mirage)</span></label>
@@ -1651,7 +1652,7 @@
                   <input type="text" id="srAdvFakeipRange" class="mono ctrl-sm" style="width:140px;" placeholder="198.18.0.0/15">
                 </div>
               </div>
-              <div class="grid-3" style="margin-bottom:10px;">
+              <div class="grid-4" style="margin-bottom:10px;">
                 <div class="field" style="margin:0;">
                   <label class="lbl" data-i18n="gw_dns_direct">Domestic Direct DNS</label>
                   <input type="text" id="srAdvDnsDirect" class="mono" placeholder="223.5.5.5, 114.114.114.114">
@@ -1669,7 +1670,17 @@
                     <option value="tcp">TCP (53)</option>
                   </select>
                 </div>
+                <div class="field" style="margin:0;">
+                  <label class="lbl" data-i18n="sb_dns_strategy">IP Strategy</label>
+                  <select id="srAdvDnsStrategy">
+                    <option value="prefer_ipv4">prefer_ipv4</option>
+                    <option value="prefer_ipv6">prefer_ipv6</option>
+                    <option value="ipv4_only">ipv4_only</option>
+                    <option value="">Default</option>
+                  </select>
+                </div>
               </div>
+              <div class="muted" style="font-size:12px; margin:0 0 8px;" data-i18n="gw_dns_strategy_note">This gateway proxies IPv4 only. With IPv6 enabled on the LAN and prefer_ipv4 selected, dual-stack clients may bypass the proxy over the router's IPv6 path; switch to ipv4_only as needed.</div>
               <div class="grid-3" style="margin-bottom:10px;">
                 <div class="field" style="margin:0;">
                   <label class="lbl" data-i18n="sr_health_url">Health Probe URL</label>
@@ -2375,6 +2386,7 @@
                 </select>
                 <input type="text" id="binCustomVer" style="width:140px;" data-i18n-placeholder="gw_bin_ver_ph" placeholder="or e.g. 1.11.4">
                 <label class="check-row" style="margin:0;"><input type="checkbox" id="binPersistUsb" checked><span data-i18n="gw_bin_persist">Save to USB /v2/bin</span></label>
+                <label class="check-row" style="margin:0;"><input type="checkbox" id="binAllowUnverified"><span data-i18n="gw_bin_allow_unverified">Allow unverified download</span></label>
                 <button type="button" class="btn btn-primary btn-sm" id="btnInstallOnline" data-i18n="gw_bin_install">Download &amp; Install</button>
               </div>
             </div>

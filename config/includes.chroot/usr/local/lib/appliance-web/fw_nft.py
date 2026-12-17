@@ -22,6 +22,25 @@ FW_JSON = wg_common.APP_CONF_DIR / "firewall.json"
 
 NFT_CONF = Path("/etc/nftables.conf")
 
+def _atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
+    """Crash-safe write: stage in the same directory, fsync, chmod, then os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
 def render_nftables_conf(fw_cfg: dict) -> str:
     input_pol = fw_cfg.get("input_policy", "drop")
     fwd_pol = fw_cfg.get("forward_policy", "accept")
@@ -518,18 +537,17 @@ def apply_firewall_config(fw_cfg: dict, safe_mode: bool = True, rollback_sec: in
         prev_nft = NFT_CONF.read_text(encoding="utf-8") if NFT_CONF.is_file() else None
         prev_json = FW_JSON.read_text(encoding="utf-8") if FW_JSON.is_file() else None
 
-        NFT_CONF.write_text(rendered, encoding="utf-8")
-        os.chmod(NFT_CONF, 0o755)
-        FW_JSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_text(NFT_CONF, rendered)
+        _atomic_write_text(FW_JSON, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n")
 
         app = wg_common._run(["nft", "-f", str(NFT_CONF)])
         if app.returncode != 0:
             if prev_nft is not None:
-                NFT_CONF.write_text(prev_nft, encoding="utf-8")
+                _atomic_write_text(NFT_CONF, prev_nft)
             else:
                 NFT_CONF.unlink(missing_ok=True)
             if prev_json is not None:
-                FW_JSON.write_text(prev_json, encoding="utf-8")
+                _atomic_write_text(FW_JSON, prev_json)
             else:
                 FW_JSON.unlink(missing_ok=True)
             raise RuntimeError(f"Failed to apply nftables ruleset:\n{app.stderr.strip()}")

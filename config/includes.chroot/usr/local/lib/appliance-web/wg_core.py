@@ -241,7 +241,9 @@ def upsert_wg_interface(payload: dict):
         _sync_wg_autostart(data)
 
     if bool(payload.get("bring_up", True)):
-        wg_common._run(["systemctl", "restart", f"wg-quick@{name}.service"])
+        r = wg_common._run(["systemctl", "restart", f"wg-quick@{name}.service"])
+        if r.returncode != 0:
+            raise RuntimeError((r.stderr or r.stdout).strip() or f"Failed to start {name}")
 
     return {"ok": True, "interface": entry, "firewall_synced": False}
 
