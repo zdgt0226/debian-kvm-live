@@ -330,7 +330,6 @@
                 <button type="button" class="btn btn-secondary btn-sm" id="btnOpenWgDrawer" data-i18n="net_add_vpn">+ Add VPN (WireGuard)</button>
               </div>
               <div class="row">
-                <button type="button" class="btn btn-secondary btn-sm" id="btnPresetDualMacvtap" data-i18n="net_preset_dual_macvtap">Preset: Dual-NIC</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnQuickTransit">+ br-transit (BGP)</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshIfaces" data-i18n="btn_refresh">Refresh</button>
               </div>
@@ -839,7 +838,7 @@
                 <h2>Create Custom nftables Table</h2>
                 <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()">Close</button>
               </div>
-              <p class="muted" style="margin:0 0 12px;">Create an isolated namespace for custom policies, <span class="mono">bridge</span> L2 filtering, or <span class="mono">netdev</span> NIC ingress rules without touching <span class="mono">appliance_fw</span> / <span class="mono">appliance_proxy</span>.</p>
+              <p class="muted" style="margin:0 0 12px;">Isolated namespace for custom policies, <span class="mono">bridge</span> L2 filtering, or <span class="mono">netdev</span> ingress rules; <span class="mono">appliance_fw</span> / <span class="mono">appliance_proxy</span> remain untouched.</p>
               <div class="grid-2">
                 <div class="field"><label class="lbl">Address Family</label>
                   <select id="ftblFamily">
@@ -997,7 +996,7 @@
               <div class="card-head">
                 <div>
                   <h2>Transparent Gateway Recipes (One-Click Editable Templates)</h2>
-                  <div class="muted">Each recipe injects real, inspectable Sets, Chains &amp; Scratch blocks into your draft — review via Diff before applying.</div>
+                  <div class="muted">Each recipe injects inspectable Sets, Chains &amp; Scratch blocks into the draft; review via Diff before applying.</div>
                 </div>
                 <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()">Close</button>
               </div>
@@ -1029,7 +1028,7 @@
                     </div>
                   </div>
                 </div>
-                <div class="muted">Arms isolated <span class="mono">table inet appliance_trace_tmp</span> (auto-deleted after capture); hit chains glow green on the Pipeline.</div>
+                <div class="muted">Arms isolated <span class="mono">table inet appliance_trace_tmp</span> (auto-deleted after capture); hit chains highlight green in the Pipeline.</div>
                 <div id="trMsg" class="alert"></div>
               </div>
               <div class="table-wrap" style="max-height:320px; overflow:auto;">
@@ -3392,7 +3391,7 @@
             <div id="pciGroupList"></div>
             <div class="row" style="margin-top:12px;">
               <button type="button" class="btn btn-primary btn-full-xs" id="btnSaveVfio" data-i18n="pci_save">Apply &amp; Save VFIO Binding</button>
-              <span class="muted">Unified with <span class="mono">network.json</span>; only the active management NIC serving your current browser session is protected.</span>
+              <span class="muted">Unified with <span class="mono">network.json</span>; only the active management NIC serving this session is protected.</span>
             </div>
             <div id="pciMsg" class="alert"></div>
           </section>
@@ -3579,7 +3578,7 @@
             <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshDiff" data-i18n="sys_check_diff">Check Unsaved Diff</button>
           </div>
           <p class="muted" style="margin:0 0 12px;">
-            Unified format: the exported <span class="mono">state.tar.gz</span> is identical to <span class="mono">/v2/state.tar.gz</span> on USB. Importing validates and writes atomically with <span class="mono">.prev</span> rollback safety.
+            Exported <span class="mono">state.tar.gz</span> is identical to <span class="mono">/v2/state.tar.gz</span> on USB. Import validates and writes atomically with <span class="mono">.prev</span> rollback.
           </p>
           <div id="unsavedDiffBox" class="sub-card mono muted" style="font-size:12px;">Checking unsaved state...</div>
           <div class="row" style="margin-bottom:16px;">
@@ -3847,7 +3846,7 @@
             <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshImages" data-i18n="btn_refresh">Refresh</button>
           </div>
           <p class="muted" style="margin:0 0 12px;">
-            Streams directly to USB <span class="mono">/v2/images/</span> (with SHA-256 verification) and loads into <span class="mono">/run/vm/</span> tmpfs.
+            Streams to USB <span class="mono">/v2/images/</span> with SHA-256 verification; loads into <span class="mono">/run/vm/</span> tmpfs.
           </p>
           <div class="sub-card">
             <div class="row">
@@ -3953,26 +3952,6 @@
           </div>
           <div id="sysMsg" class="alert" role="status" aria-live="polite"></div>
         </section>
-
-        <div id="modalConfirm" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalConfirmTitle" aria-describedby="modalConfirmMsg">
-          <div class="modal-dialog" style="max-width:460px;">
-            <div class="modal-head">
-              <h2 id="modalConfirmTitle">Confirm</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
-            </div>
-            <div class="modal-body">
-              <p id="modalConfirmMsg" class="confirm-msg"></p>
-              <div id="modalConfirmTypedWrap" class="field hidden" style="margin:12px 0 0;">
-                <label class="lbl" id="modalConfirmTypedLabel" for="modalConfirmTypedInput"></label>
-                <input type="text" id="modalConfirmTypedInput" class="mono" autocomplete="off" spellcheck="false">
-              </div>
-              <div class="row-between" style="margin-top:14px;">
-                <button type="button" class="btn btn-secondary btn-sm" id="btnConfirmCancel">Cancel</button>
-                <button type="button" class="btn btn-danger btn-sm" id="btnConfirmOk">Confirm</button>
-              </div>
-            </div>
-          </div>
-        </div>
 
         <div id="modalFactoryReset" class="modal-backdrop hidden" role="dialog" aria-modal="true">
           <div class="modal-dialog" style="max-width:460px;">
@@ -4188,6 +4167,27 @@
     <div class="row-between" style="margin-top:14px;">
       <button type="button" class="btn btn-secondary btn-sm" id="btnCancelLogPolicyModal" data-i18n="btn_cancel">Cancel</button>
       <button type="button" class="btn btn-primary btn-sm" id="btnSaveServiceLogPolicy" data-i18n="log_pol_save_service">Save Policy</button>
+    </div>
+  </div>
+</div>
+
+<!-- Global confirmation modal (shared by confirmAction()/promptAction() on every tab; must stay at body root) -->
+<div id="modalConfirm" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="modalConfirmTitle" aria-describedby="modalConfirmMsg">
+  <div class="modal-dialog" style="max-width:460px;">
+    <div class="modal-head">
+      <h2 id="modalConfirmTitle">Confirm</h2>
+      <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+    </div>
+    <div class="modal-body">
+      <p id="modalConfirmMsg" class="confirm-msg"></p>
+      <div id="modalConfirmTypedWrap" class="field hidden" style="margin:12px 0 0;">
+        <label class="lbl" id="modalConfirmTypedLabel" for="modalConfirmTypedInput"></label>
+        <input type="text" id="modalConfirmTypedInput" class="mono" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="row-between" style="margin-top:14px;">
+        <button type="button" class="btn btn-secondary btn-sm" id="btnConfirmCancel">Cancel</button>
+        <button type="button" class="btn btn-danger btn-sm" id="btnConfirmOk">Confirm</button>
+      </div>
     </div>
   </div>
 </div>

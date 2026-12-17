@@ -947,6 +947,26 @@ def _write_networkd_files(norm):
     return clean_cfg
 
 
+def _bridge_tx_offload_off(br: str):
+    """Best-effort: disable TX checksum offload on a managed bridge.
+
+    Host-local stack <-> KVM virtio guest traffic on a bridge never passes the
+    physical NIC's offload engine; with tx-checksumming on, CHECKSUM_PARTIAL
+    frames can corrupt DHCP/UDP checksums between the host and routed guests
+    (RouterOS/OpenWrt/OPNsense). Purely host-egress affecting: zero loss for
+    vnet<->physical L2 forwarding. Failures are non-fatal (ethtool may be
+    absent in minimal test environments).
+    """
+    if not br or not Path(f"/sys/class/net/{br}").is_dir():
+        return
+    if not shutil.which("ethtool"):
+        return
+    try:
+        _run(["ethtool", "-K", br, "tx", "off"], log_err=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def _capture_iface_ipv4_and_gw(iface: str):
     """Capture current global IPv4 CIDRs and default gateway on iface for Cockpit-style zero-downtime bridge migration."""
     addrs = []
@@ -995,6 +1015,7 @@ def _migrate_port_to_bridge_live(br: str, ports: list, bridge_cfg: dict, phys_by
                 _run(["ip", "link", "set", port, "mtu", str(int(mtu))], log_err=True)
         _run(["ip", "link", "set", br, "mtu", str(int(mtu))], log_err=True)
     _run(["ip", "link", "set", br, "up"], log_err=True)
+    _bridge_tx_offload_off(br)
 
     migrated_addrs = []
     migrated_gw = ""
@@ -1092,6 +1113,10 @@ def _apply_networkd_now(removed_netdevs=None, flush_ports=None, bridge_ports=Non
                     if not Path(f"/sys/class/net/{br}/brif/{port}").exists():
                         _run(["ip", "link", "set", port, "master", br], log_err=True)
                     _run(["ip", "link", "set", port, "up"], log_err=True)
+
+    # Keep managed bridge TX checksum offload disabled (host stack <-> KVM virtio)
+    for b in (bridges_meta or []):
+        _bridge_tx_offload_off(str(b.get("name", "")).strip())
 
 
 def _backup_for_rollback():
@@ -1316,6 +1341,43 @@ def apply_network_config_async(cfg, safe_mode=True, rollback_sec=90, active_host
     }
 
 
+def _bridge_signature(b: dict, member_ifaces) -> tuple:
+    """Comparable identity of a bridge definition + its physical member port set.
+
+    Used by add_bridge_simple()'s idempotent no-op short-circuit: identical
+    signatures mean the upsert would produce zero config drift.
+    """
+    return (
+        str(b.get("name", "")).strip(),
+        bool(b.get("internal", False)),
+        bool(b.get("vlan_filtering", False)),
+        bool(b.get("stp", False)),
+        str(b.get("mtu", "") or "").strip(),
+        str(b.get("mode", "")).strip(),
+        str(b.get("address", "")).strip(),
+        str(b.get("gateway", "")).strip(),
+        str(b.get("dns", "")).strip(),
+        tuple(sorted({str(x).strip() for x in (member_ifaces or []) if str(x).strip()})),
+    )
+
+
+def _bridge_live_has_addr(bname: str, address: str) -> bool:
+    """True when the live bridge already carries the target static CIDR (no re-apply needed)."""
+    if not address:
+        return True
+    r = _run(["ip", "-j", "-4", "addr", "show", "dev", bname])
+    if r.returncode != 0:
+        return False
+    try:
+        for entry in json.loads(r.stdout):
+            for a in entry.get("addr_info", []):
+                if a.get("family") == "inet" and f"{a.get('local')}/{a.get('prefixlen')}" == address:
+                    return True
+    except Exception:
+        pass
+    return False
+
+
 def add_bridge_simple(payload: dict, active_host_ip: str = "") -> dict:
     """Cockpit-style 1-click Add Bridge: creates/updates a bridge and assigns selected NICs cleanly."""
     bname = str(payload.get("name", "")).strip()
@@ -1327,21 +1389,68 @@ def add_bridge_simple(payload: dict, active_host_ip: str = "") -> dict:
     with _NET_LOCK, _config_lock():
         cfg = load_network_config()
 
-        # Upsert bridge definition
-        bridges = [b for b in cfg.get("bridges", []) if b.get("name") != bname]
-        bridges.append(
-            {
-                "name": bname,
-                "internal": internal,
-                "vlan_filtering": bool(payload.get("vlan_filtering", False)),
-                "stp": bool(payload.get("stp", False)),
-                "mtu": payload.get("mtu", ""),
-                "mode": mode,
-                "address": str(payload.get("address", "")).strip(),
-                "gateway": str(payload.get("gateway", "")).strip(),
-                "dns": str(payload.get("dns", "")).strip(),
+        new_bridge = {
+            "name": bname,
+            "internal": internal,
+            "vlan_filtering": bool(payload.get("vlan_filtering", False)),
+            "stp": bool(payload.get("stp", False)),
+            "mtu": payload.get("mtu", ""),
+            "mode": mode,
+            "address": str(payload.get("address", "")).strip(),
+            "gateway": str(payload.get("gateway", "")).strip(),
+            "dns": str(payload.get("dns", "")).strip(),
+        }
+
+        bridges = list(cfg.get("bridges", []))
+        existing_idx = -1
+        for i, b in enumerate(bridges):
+            if isinstance(b, dict) and str(b.get("name", "")).strip() == bname:
+                existing_idx = i
+                break
+
+        if existing_idx >= 0:
+            # Idempotent no-op short-circuit: identical bridge definition + identical
+            # physical member set, bridge already live online (and carrying the target
+            # CIDR in static mode) -> return without touching networkd files, without
+            # a networkctl reload and without any interface churn (e.g. br-lan never
+            # re-DHCPs because a sibling bridge was re-saved).
+            old_bridge = bridges[existing_idx]
+            ports_set = {str(p).strip() for p in ports}
+            members_now = {
+                str(n.get("iface", "")).strip()
+                for n in cfg.get("nics") or []
+                if str(n.get("role", "")).strip() == "bridge-member"
+                and str(n.get("bridge", "")).strip() == bname
             }
-        )
+            known_ifaces = {str(n.get("iface", "")).strip() for n in cfg.get("nics") or []}
+            live_phys_names = {i["name"] for i in list_interfaces() if i["kind"] == "physical"}
+            if (
+                members_now == ports_set
+                and live_phys_names <= known_ifaces
+                and _bridge_signature(old_bridge, members_now) == _bridge_signature(new_bridge, ports_set)
+                and Path(f"/sys/class/net/{bname}").is_dir()
+                and (new_bridge["mode"] != "static" or _bridge_live_has_addr(bname, new_bridge["address"]))
+            ):
+                return {
+                    "ok": True,
+                    "unchanged": True,
+                    "safe_mode": False,
+                    "rollback_sec": 0,
+                    "config": {
+                        "schema_version": 2,
+                        "nics": cfg.get("nics") or [],
+                        "bridges": cfg.get("bridges") or [],
+                        "vlans": cfg.get("vlans") or [],
+                        "extra_vfio_bdfs": cfg.get("extra_vfio_bdfs") or [],
+                    },
+                    "message": f"Bridge '{bname}' already exists with identical configuration (no changes applied).",
+                }
+            # Preserve the original array position. Never delete + re-append: the
+            # re-index would renumber every *-appliance-* netdev/network file and
+            # force a full networkctl reload of all interfaces.
+            bridges[existing_idx] = new_bridge
+        else:
+            bridges.append(new_bridge)
         cfg["bridges"] = bridges
 
         # Update selected physical NICs to bridge-member (and release any old members of this bridge not selected)
@@ -1384,8 +1493,81 @@ def add_bridge_simple(payload: dict, active_host_ip: str = "") -> dict:
         )
 
 
-def delete_bridge_simple(bname: str, active_host_ip: str = "", safe_mode: bool = True) -> dict:
-    """Cockpit-style Delete Bridge: removes bridge and restores its member NICs to host-direct DHCP."""
+def inspect_bridge_usage(bname: str, vms: list | None = None, fw_cfg: dict | None = None, proxy_profile: dict | None = None) -> dict:
+    """Collect everything referencing a bridge: VM bridge vNICs, VLAN bindings, member NICs,
+    live virtual ports, and firewall / transparent-gateway references.
+
+    Pure read-only inspection (no config mutation). `vms` / `fw_cfg` / `proxy_profile`
+    are optional caller-supplied snapshots; libvirtd and profile reads stay the caller's
+    responsibility so this module never imports vm_mgr (circular-import guard).
+    """
+    bname = str(bname or "").strip()
+    if not bname:
+        raise ValueError("Bridge name is required.")
+    cfg = load_network_config()
+    live = list_interfaces()
+
+    vm_nics = []
+    for v in vms or []:
+        for nic in v.get("nics") or []:
+            if nic.get("type") == "bridge" and str(nic.get("target") or "").strip() == bname:
+                vm_nics.append(
+                    {
+                        "vm": str(v.get("name") or "").strip(),
+                        "state": str(v.get("state") or "").strip(),
+                        "mac": str(nic.get("mac") or "").strip(),
+                        "model": str(nic.get("model") or "").strip(),
+                    }
+                )
+
+    vlans = []
+    for v in cfg.get("vlans") or []:
+        if str(v.get("bridge") or "").strip() != bname:
+            continue
+        vname = str(v.get("name") or "").strip() or f"{v.get('parent')}.{v.get('id')}"
+        vlans.append(vname)
+
+    member_nics = []
+    for n in cfg.get("nics") or []:
+        if n.get("role") == "bridge-member" and str(n.get("bridge") or "").strip() == bname:
+            iface = str(n.get("iface") or "").strip()
+            if iface:
+                member_nics.append(iface)
+
+    live_virtual_ports = [
+        str(i.get("name") or "").strip()
+        for i in live
+        if i.get("master") == bname and i.get("kind") != "physical"
+    ]
+
+    service_refs = []
+    if isinstance(fw_cfg, dict):
+        for field in ("lan_iface", "wan_iface", "transit_iface"):
+            if str(fw_cfg.get(field) or "").strip() == bname:
+                service_refs.append(f"firewall:{field}")
+    if isinstance(proxy_profile, dict):
+        transparent = proxy_profile.get("transparent") or {}
+        if str(transparent.get("lan_iface") or "").strip() == bname:
+            service_refs.append("proxy:transparent.lan_iface")
+
+    in_use = bool(vm_nics or vlans or live_virtual_ports or service_refs)
+    has_blocking_virtual = bool(vm_nics or vlans)
+    return {
+        "ok": True,
+        "bridge": bname,
+        "in_use": in_use,
+        "has_blocking_virtual": has_blocking_virtual,
+        "vm_nics": vm_nics,
+        "vlans": vlans,
+        "member_nics": member_nics,
+        "live_virtual_ports": live_virtual_ports,
+        "service_refs": service_refs,
+    }
+
+
+def delete_bridge_simple(bname: str, active_host_ip: str = "", safe_mode: bool = True, detach_vlans: bool = False) -> dict:
+    """Cockpit-style Delete Bridge: removes bridge, optionally detaches enslaved VLANs,
+    and restores its member NICs to host-direct DHCP."""
     bname = str(bname or "").strip()
     if not bname:
         raise ValueError("Bridge name is required.")
@@ -1395,12 +1577,32 @@ def delete_bridge_simple(bname: str, active_host_ip: str = "", safe_mode: bool =
         cfg["bridges"] = [b for b in cfg.get("bridges", []) if b.get("name") != bname]
         if len(cfg["bridges"]) == before_len:
             raise ValueError(f"Bridge '{bname}' not found in configuration.")
+        blocking = []
+        detached_vlans = []
+        for v in cfg.get("vlans") or []:
+            if str(v.get("bridge") or "").strip() != bname:
+                continue
+            vname = str(v.get("name") or "").strip() or f"{v.get('parent')}.{v.get('id')}"
+            blocking.append(vname)
+            if not detach_vlans:
+                continue
+            v["bridge"] = ""
+            v["mode"] = "none"
+            v["address"] = ""
+            v["gateway"] = ""
+            v["dns"] = ""
+            detached_vlans.append(vname)
+        if blocking and not detach_vlans:
+            raise ValueError(f"Bridge '{bname}' is referenced by VLAN(s): {', '.join(blocking)}")
         for n in cfg.get("nics", []):
             if n.get("role") == "bridge-member" and n.get("bridge") == bname:
                 n["role"] = "host-direct"
                 n["bridge"] = ""
                 n["mode"] = "dhcp"
-        return apply_network_config_async(cfg, safe_mode=safe_mode, rollback_sec=90, active_host_ip=active_host_ip)
+        result = apply_network_config_async(cfg, safe_mode=safe_mode, rollback_sec=90, active_host_ip=active_host_ip)
+        if isinstance(result, dict):
+            result["detached_vlans"] = detached_vlans
+        return result
 
 
 def update_physical_nic_simple(payload: dict, active_host_ip: str = "") -> dict:
@@ -1504,3 +1706,203 @@ def delete_vlan_simple(vname: str, active_host_ip: str = "", safe_mode: bool = T
         if len(cfg["vlans"]) == before:
             raise ValueError(f"VLAN '{vname}' not found in configuration.")
         return apply_network_config_async(cfg, safe_mode=safe_mode, rollback_sec=90, active_host_ip=active_host_ip)
+
+
+def get_nic_bridge_membership(iface: str, active_host_ip: str = "") -> dict:
+    """Read-only bridge-occupancy probe for a physical NIC.
+
+    Combines the live kernel master (/sys/class/net/<iface>/master) with the
+    network.json bridge-member role. `active_host_ip` optionally resolves
+    whether removing this NIC would cut the active management session.
+    Never mutates configuration or live links.
+    """
+    iface = str(iface or "").strip()
+    if not iface:
+        raise ValueError("Interface name is required.")
+
+    live_master = ""
+    mpath = Path(f"/sys/class/net/{iface}/master")
+    try:
+        if mpath.exists() or mpath.is_symlink():
+            live_master = os.path.basename(os.path.realpath(mpath))
+    except OSError:
+        live_master = ""
+
+    cfg_role = ""
+    cfg_bridge = ""
+    try:
+        cfg = load_network_config()
+        for n in cfg.get("nics") or []:
+            if str(n.get("iface", "")).strip() == iface:
+                cfg_role = str(n.get("role", "")).strip()
+                cfg_bridge = str(n.get("bridge", "")).strip()
+                break
+    except Exception:
+        pass
+
+    in_bridge = bool(live_master) or (cfg_role == "bridge-member" and bool(cfg_bridge))
+    bridge = live_master or (cfg_bridge if cfg_role == "bridge-member" else "")
+    role = cfg_role or ("bridge-member" if in_bridge else "unassigned")
+
+    is_active_mgmt = False
+    if active_host_ip:
+        try:
+            active_iface, active_phys = _resolve_active_mgmt_nic(list_interfaces(), active_host_ip)
+            if active_iface and (active_iface == iface or (active_iface == bridge and iface in active_phys)):
+                is_active_mgmt = True
+        except Exception:
+            is_active_mgmt = False
+
+    return {
+        "iface": iface,
+        "in_bridge": in_bridge,
+        "bridge": bridge,
+        "role": role,
+        "is_active_mgmt": is_active_mgmt,
+    }
+
+
+def release_nic_for_macvtap(iface: str, active_host_ip: str = "") -> dict:
+    """Detach a physical NIC from its bridge and switch it to role macvtap-wan.
+
+    Synchronous by design: the caller (POST /api/vms/nic-attach with
+    force_detach_bridge) immediately follows with `virsh attach-device --live`,
+    so /sys/class/net/<iface>/master must already be gone when this returns.
+    No 90s rollback timer and no background delay are armed. Anti-lockout:
+    validated with active_host_ip so the active management session is never
+    cut off (ValueError on violation).
+    """
+    iface = str(iface or "").strip()
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9_.-]{0,14}$", iface):
+        raise ValueError(f"Invalid interface name: {iface}")
+    with _NET_LOCK, _config_lock():
+        cfg = load_network_config()
+        live_phys = {i["name"]: i for i in list_interfaces() if i["kind"] == "physical"}
+        if iface not in live_phys:
+            raise ValueError(f"Interface '{iface}' is not an active physical NIC.")
+
+        nic = None
+        for n in cfg.get("nics") or []:
+            if str(n.get("iface", "")).strip() == iface:
+                nic = n
+                break
+        if nic is None:
+            info = live_phys[iface]
+            nic = {
+                "bdf": info.get("bdf", ""),
+                "iface": iface,
+                "mac": info.get("mac", ""),
+                "role": "unassigned",
+                "bridge": "",
+                "mode": "none",
+                "address": "",
+                "gateway": "",
+                "dns": "",
+            }
+            cfg.setdefault("nics", []).append(nic)
+
+        # Remember the old bridge (config first, live master as fallback) before reassigning
+        old_bridge = str(nic.get("bridge", "")).strip()
+        if not old_bridge:
+            mpath = Path(f"/sys/class/net/{iface}/master")
+            try:
+                if mpath.exists() or mpath.is_symlink():
+                    old_bridge = os.path.basename(os.path.realpath(mpath))
+            except OSError:
+                old_bridge = ""
+
+        nic["role"] = "macvtap-wan"
+        nic["bridge"] = ""
+        nic["mode"] = "none"
+        nic["address"] = nic["gateway"] = nic["dns"] = ""
+
+        # A bridge whose last physical member has left must stay valid:
+        # a non-internal bridge with mode != "none" and zero physical ports becomes internal.
+        if old_bridge:
+            for b in cfg.get("bridges") or []:
+                if str(b.get("name", "")).strip() != old_bridge:
+                    continue
+                remaining = [
+                    n for n in cfg.get("nics") or []
+                    if n is not nic
+                    and n.get("role") == "bridge-member"
+                    and str(n.get("bridge", "")).strip() == old_bridge
+                ]
+                if not remaining and str(b.get("mode", "")).strip() != "none":
+                    b["internal"] = True
+                break
+
+        norm = validate_and_normalize(cfg, active_host_ip=active_host_ip)
+        _write_networkd_files(norm)
+
+        # Synchronous live detach: the follow-up virsh attach-device --live
+        # must never observe a busy lowerdev.
+        _run(["ip", "link", "set", iface, "nomaster"], log_err=True)
+        _run(["ip", "addr", "flush", "dev", iface], log_err=True)
+        _run(["ip", "link", "set", iface, "up"], log_err=True)
+        _apply_networkd_now(bridges_meta=norm["bridges"])
+        return {
+            "ok": True,
+            "iface": iface,
+            "detached_from": old_bridge,
+            "message": (
+                f"Interface '{iface}' released from bridge '{old_bridge}' and switched to macvtap-wan (applied live)."
+                if old_bridge
+                else f"Interface '{iface}' switched to macvtap-wan (applied live)."
+            ),
+        }
+
+
+def _renew_dhcp_bg(iface: str, is_bridge: bool):
+    """Background body of renew_dhcp: 0.3s delay, then networkctl reconfigure (renew fallback)."""
+    time.sleep(0.3)
+    r = _run(["networkctl", "reconfigure", iface], log_err=True)
+    if r.returncode != 0:
+        _run(["networkctl", "renew", iface], log_err=True)
+    if is_bridge:
+        _bridge_tx_offload_off(iface)
+
+
+def renew_dhcp(iface: str) -> dict:
+    """Manually trigger a DHCP renewal for a managed DHCP interface.
+
+    Validates that `iface` exists live and is DHCP-managed (bridge, VLAN or
+    host-direct physical NIC). The reconfigure runs in a background thread
+    with a 0.3s delay so a changing IP can never truncate the HTTP response
+    itself; falls back to `networkctl renew` when reconfigure fails.
+    """
+    iface = str(iface or "").strip()
+    if not re.match(r"^[a-zA-Z][a-zA-Z0-9_.-]{0,14}$", iface):
+        raise ValueError(f"Invalid interface name: {iface}")
+    if not Path(f"/sys/class/net/{iface}").is_dir():
+        raise ValueError(f"Interface '{iface}' does not exist on this host.")
+
+    cfg = load_network_config()
+    managed = False
+    for b in cfg.get("bridges") or []:
+        if str(b.get("name", "")).strip() == iface and str(b.get("mode", "")).strip() == "dhcp":
+            managed = True
+            break
+    if not managed:
+        for v in cfg.get("vlans") or []:
+            vname = str(v.get("name", "")).strip() or f"{v.get('parent')}.{v.get('id')}"
+            if vname == iface and str(v.get("mode", "")).strip() == "dhcp":
+                managed = True
+                break
+    if not managed:
+        for n in cfg.get("nics") or []:
+            if (str(n.get("iface", "")).strip() == iface
+                    and n.get("role") == "host-direct"
+                    and str(n.get("mode", "")).strip() == "dhcp"):
+                managed = True
+                break
+    if not managed:
+        raise ValueError(f"Interface '{iface}' is not a managed DHCP interface (bridge / VLAN / host-direct NIC).")
+
+    is_bridge = Path(f"/sys/class/net/{iface}/bridge").is_dir()
+    threading.Thread(target=_renew_dhcp_bg, args=(iface, is_bridge), daemon=True).start()
+    return {
+        "ok": True,
+        "iface": iface,
+        "message": f"DHCP renewal triggered for '{iface}' (networkctl reconfigure).",
+    }

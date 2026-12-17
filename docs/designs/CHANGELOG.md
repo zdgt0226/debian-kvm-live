@@ -10,6 +10,43 @@
 
 ---
 
+## 2026-12-17 (修复 Direct/macvtap 网桥冲突、br-transit 重复重配与 br-lan DHCP 自愈)
+
+- **原因**：① 虚拟机网卡管理对已加入网桥的物理网卡挂载 `Direct (macvtap)` 时，内核 `macvlan_port_create()` 因 `netdev_is_rx_handler_busy()` 返回 `-EBUSY`，而 `vm_mgr.attach_vm_nic()` 静默回退至 `--config` 返回 HTTP 200，导致运行中 VM 列表无变化并在持久化 XML 中堆积重复 `passthrough` 僵尸条目；② 点击 `+ br-transit` 无条件调用 `add_bridge_simple()`，后者将已有网桥从数组移除后追加到尾部，触发 `*-appliance-*` 编号重排与全量 `networkctl reload`；③ `br-lan` 同时桥接物理口 `enp2s0` 与 RouterOS CHR 的 `vnet4`，拔插线缆换网时因 `vnet4` 保持 `LOWER_UP` 遮蔽网桥载波跌落，导致 `systemd-networkd` 死守旧租约（T1 4 小时）不发 DHCP Discover，同时网桥默认开启 TX 校验和卸载易在宿主机 ↔ KVM virtio 路径触发 `CHECKSUM_PARTIAL` 校验和问题。
+- **变更**：
+  - `vm_mgr.py` / `network_mgr.py` / `appliance-web` / `app.js` / `i18n.js`：`attach_vm_nic()` 在调用 `virsh` 前拦截网桥成员（全模式）及重复 `passthrough`（含运行中 VM 的 `--inactive` XML），移除静默 `--config` 回退；新增 `get_nic_bridge_membership()` 与同步释放 `release_nic_for_macvtap()`；`GET /api/vms/list` 增补 `macvtap_nic_details`；`POST /api/vms/nic-attach` 对网桥成员返回 `409 NIC_IN_BRIDGE`，确认后携 `force_detach_bridge=true` 自动将网卡移出网桥切换为 `macvtap-wan` 并立即挂载（活动管理网口硬拦截）。
+  - `network_mgr.py` / `app.js` / `i18n.js`：`add_bridge_simple()` 改为原地索引更新，新增幂等无变更短路（配置一致且网桥及静态 CIDR 已在线时直接返回 `unchanged: true`，零文件重写、零 `networkctl reload`）；前端 `#btnQuickTransit` 同步增加存在检测与提示。
+  - `81-appliance-bridge-offload.rules` / `network_mgr.py` / `appliance-bridge-dhcp-watch.sh` / `.service` / `appliance-web` / `app.js`：托管网桥启动与变更时关闭 TX 校验和卸载（`ethtool -K <br> tx off`）；新增零轮询 `ip -o monitor link` 守护 `appliance-bridge-dhcp-watch.service`，在物理成员口重获载波时先清旧 ARP 再主动探测旧 DHCP 服务器/网关（仅不可达或无全局 IPv4 时执行 `networkctl reconfigure`，旧网关仍可达则零中断），并在 `vnet*/tap*` 上线且网桥无 IPv4 时打破 DHCP 指数退避；新增 `POST /api/network/dhcp-renew` 与接口表“重新获取 DHCP / Renew DHCP”按钮。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/vm_mgr.py`、`config/includes.chroot/usr/local/lib/appliance-web/network_mgr.py`、`config/includes.chroot/usr/local/sbin/appliance-web`、`config/includes.chroot/usr/local/sbin/appliance-bridge-dhcp-watch.sh`、`config/includes.chroot/etc/systemd/system/appliance-bridge-dhcp-watch.service`、`config/includes.chroot/etc/systemd/system/multi-user.target.wants/appliance-bridge-dhcp-watch.service`、`config/includes.chroot/etc/udev/rules.d/81-appliance-bridge-offload.rules`、`config/includes.chroot/usr/local/share/appliance-web/app.js`、`config/includes.chroot/usr/local/share/appliance-web/i18n.js`、`tests/test_v4_appliance.py`。
+- **验证**：`tests/test_v4_appliance.py` 新增 `TestMacvtapTransitAndBridgeDhcpFixes` 7 项回归测试，`bash tools/verify-release.sh --pre-build` 全量门禁通过。
+
+---
+
+## 2026-12-16 (网桥删除占用检测与全局确认弹窗修复，移除双网口旁路由预设)
+
+- **原因**：① 全局确认弹窗 `#modalConfirm` 嵌套在 `#tab-system` -> `#sub-sys-maint` 内，用户处于其他标签页时该容器 `display: none`，`confirmAction()` / `promptAction()` 弹窗不可见，各标签页的确认按钮（含删除网桥）点击后无任何反馈；② 删除网桥前不检测 VM 桥接网卡、VLAN 绑定等占用情况，直接删除会造成 VM 网卡悬空、VLAN 配置断裂；③ 按产品决定移除「双网口旁路由」快捷预设。
+- **变更**：
+  - `index.html`：`#modalConfirm` 移出 `#tab-system`，置于 `<body>` 根级（`#toastStack` 之前，与 `#modalWebTerminal`、`#modalLogPolicy` 并列）；删除 `btnPresetDualMacvtap` 按钮。
+  - `network_mgr.py`：新增只读探测 `inspect_bridge_usage()`，汇总 VM 桥接网卡、VLAN 绑定、成员物理网卡、存活虚拟端口与防火墙 / 透明网关引用；`delete_bridge_simple()` 新增 `detach_vlans` 参数——存在 VLAN 绑定时默认拒绝删除，显式确认后才解绑（`bridge=""`、`mode="none"`）并随结果返回 `detached_vlans`。
+  - `appliance-web`：新增鉴权路由 `GET /api/network/bridge-usage?name=<bname>`，VM / 防火墙 / 网关快照均尽力收集，任一后端不可用不阻断探测；`POST /api/network/bridge-delete` 先探测占用，存在 VM 网卡或 VLAN 且未带 `force_cleanup=true` 时返回 `409 BRIDGE_IN_USE` 及完整占用清单；`force_cleanup=true` 时先经 `vm_mgr.detach_vm_nic()` 逐一卸载 VM 桥接网卡（MAC 缺失或卸载失败仅记入 `warnings`，不中断），再解绑 VLAN 并删除网桥，响应附 `detached_vms` / `detached_vlans` / `warnings`。
+  - `app.js` / `i18n.js`：`_delBridgeLive` 删除前先拉取占用清单——被占用时逐项列出虚拟机（名称 / 状态 / MAC）、VLAN、虚拟端口、防火墙 / 网关引用与成员物理网卡，说明确认后的调整动作，确认按钮为「清理并删除 / Detach & Delete」；未被占用时简洁确认。成功提示附已卸载网卡与已解绑 VLAN 摘要，`409` 竞态给出刷新重试提示；新增 11 个 EN/ZH 对称 i18n 键，同步移除 `net_preset_dual_macvtap` 键与对应事件处理。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/index.html`、`config/includes.chroot/usr/local/share/appliance-web/app.js`、`config/includes.chroot/usr/local/share/appliance-web/i18n.js`、`config/includes.chroot/usr/local/lib/appliance-web/network_mgr.py`、`config/includes.chroot/usr/local/sbin/appliance-web`、`tests/test_v4_appliance.py`。
+- **验证**：`tests/test_v4_appliance.py` 新增 `TestBridgeOccupancyAndGlobalConfirmModal` 6 项回归测试（`#modalConfirm` 位于 `<body>` 根级且无 `#tab-*` / `#sub-*` 祖先、预设按钮与 i18n 键彻底移除且 EN/ZH 键 100% 对称、`inspect_bridge_usage()` 五类引用检测、`delete_bridge_simple()` VLAN 拒绝 / 解绑、`bridge-usage` 与 `bridge-delete` 路由 401 / 409 / 200 及降级行为、`network_mgr` 不导入 `vm_mgr` 的循环依赖守卫）；`bash tools/verify-release.sh --pre-build` 全部门禁通过。
+
+---
+
+## 2026-12-16 (UI 排版层级、无缝滚动条与界面文案精简)
+
+- **原因**：主标题与关键数据指标的视觉层级不够突出，次要说明文字与正文对比过强；系统默认滚动条粗重且与 Rosé Pine Moon/Dawn 主题割裂；部分中英文案存在「一键」「请确认」「请使用」「即可」等口语化或冗余表述。
+- **变更**：
+  - `app.css` 排版层级：`.muted` 降为 11.5px / `font-weight: 300`，warn/err 内联警告经 `[style*="--warn-text"]` / `[style*="--err-text"]` 守卫保持 400 字重不被弱化；`.sr-form-hint`、`.brand-sub`、`.sidebar-footer`、`.kbd-hint`、`.ov-deg-detail` 等辅助文字同步轻量化；`.lbl`、`th`、`.stat .k`、`.kv-item .k`、`.logs-summary-item .k` 统一为 11.5px / 400 元数据样式；`.topbar-title` 17px / 600，`.card h2` 与弹窗 `h2` 16px / 600（`letter-spacing: -0.01em`），`.stat .v` 16px / 600 tabular-nums（移动端 <=960px 14.5px），`.logs-summary-item .v` 17px，`.bento-title` 降为 12px / 500 弱化标签，`.kv-item .v` 14px / 600 tabular-nums；单选按钮点阵的硬编码 `#191724` / `#fffaf3` 改用 `var(--on-accent)`，实现 `:root` 外零硬编码色值。
+  - `app.css` 无缝滚动条：`html` 增加 `scrollbar-width: thin` + `scrollbar-color`（`--hl-high` 38% 透明）；`.sidebar`、`.table-wrap`、`.modal-dialog`、`.unsaved-pop-body`、`.ssel-list`、`.gw-nodes-wrap`、`.ss-log-list`、`.log-viewer`、`.nft-tree`、`.sb-palette`、`pre`、`textarea` 静息态 22% `--hl-high`、悬停/聚焦态 52% `--muted`；Chromium/Safari `::-webkit-scrollbar*` 6px（页面 7px）圆角透明轨道与拇指；保留 `scrollbar-gutter: stable`、`@supports` 回退与 `.subtabs` 隐藏滚动条。
+  - `i18n.js` 与 `index.html` 文案精简：去除「一键」（`bird_gen_btn`）、「请确认」→「确认操作」（`confirm_title`）、「请使用…」→「输入…」（`login_desc`、`sr_rule_name_required` 等）、「即可」「强力」等口语词，以及 EN 侧 "Please Confirm"、"Would you like"、"chatty"、"aggressively" 等冗余表述；`rollback_banner`、`log_pol_saved_restart` 等占位符与 `ov_deg_*`、`img_upload_dup_*`、`rb_list_dir_missing` 全部 `{param}` 保持 EN/ZH 对称；`export_sensitive_warn`、`reset_modal_warn` 等安全警告事实原样保留；`index.html` 六处静态 `p.muted` / `.muted` 英文说明压缩为单句正式表述。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/app.css`、`config/includes.chroot/usr/local/share/appliance-web/i18n.js`、`config/includes.chroot/usr/local/share/appliance-web/index.html`、`tests/test_v4_appliance.py`。
+- **验证**：`tests/test_v4_appliance.py` 新增 `test_typography_hierarchy_seamless_scrollbars_and_tightened_copy`（`.muted` 300 字重与警告守卫、thin 滚动条与 `scrollbar-gutter: stable` / `.subtabs` 隐藏滚动条保留、`h2` 与 `.stat .v` >= 16px、`:root` 外零硬编码 hex、ZH 口语词清除、EN/ZH 键对称与全部 `{placeholder}` 不变量）；`bash tools/verify-release.sh --pre-build` 全部门禁通过。
+
+---
+
 ## 2026-12-16 (P1-2 防火墙：input policy drop 下显式放行透明代理回注流量)
 
 - **原因**：sing-box（TPROXY）、sing-box-ebpf（`tc_tproxy_ingress` + `bpf_sk_assign`）与 mirage-rs 将局域网 TCP/UDP 流量重定向到本机 `IP_TRANSPARENT` 套接字（`:7893`），该流量经 `NF_INET_LOCAL_IN` 进入 `table inet appliance_fw` 的 `chain input`，携带原始目的端口（443/80/53 等）。`chain input` 此前无 `socket transparent 1` 放行规则，一旦 `input_policy: drop` 生效，新建透明代理流会被策略静默丢弃，透明代理中断。

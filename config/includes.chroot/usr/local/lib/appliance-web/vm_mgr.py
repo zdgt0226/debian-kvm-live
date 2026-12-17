@@ -915,6 +915,42 @@ def _active_session_netdevs(active_host_ip: str = "") -> set:
     return set()
 
 
+def _passthrough_macvtap_owners(target: str) -> list:
+    """VM names whose live or persistent XML already holds a direct/passthrough vNIC on `target`.
+
+    A passthrough macvtap can exist only once per physical NIC: the kernel
+    rejects a second one with -EINVAL, and macvlan_port_create() refuses
+    -EBUSY while the lowerdev is a bridge member. Checking BOTH live and
+    persistent XML (for running domains) catches zombie entries left behind
+    by earlier --config-only writes that never appeared in the live XML.
+    """
+    owners = []
+    res = _run(["virsh", "list", "--all", "--name"])
+    if res.returncode != 0:
+        return owners
+    for name in [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]:
+        xml_texts = []
+        r = _run(["virsh", "dumpxml", name])
+        if r.returncode == 0 and r.stdout:
+            xml_texts.append(r.stdout)
+        st = _run(["virsh", "domstate", name])
+        if st.returncode == 0 and st.stdout.strip().lower() == "running":
+            r2 = _run(["virsh", "dumpxml", "--inactive", name])
+            if r2.returncode == 0 and r2.stdout:
+                xml_texts.append(r2.stdout)
+        for xml_text in xml_texts:
+            found = False
+            for nic in _parse_domain_xml(xml_text).get("nics", []):
+                if nic.get("type") == "direct" and nic.get("target") == target and nic.get("mode") == "passthrough":
+                    found = True
+                    break
+            if found:
+                if name not in owners:
+                    owners.append(name)
+                break
+    return owners
+
+
 def attach_vm_nic(name: str, nic_type: str, target: str, model: str = "virtio", mac: str = "", mode: str = "passthrough") -> dict:
     """Cockpit-Machines-style hot/persistent vNIC attachment (mirrors virsh attach-interface --config)."""
     if not re.match(r"^[a-zA-Z0-9][a-zA-Z0-9_-]{0,47}$", name):
@@ -938,6 +974,28 @@ def attach_vm_nic(name: str, nic_type: str, target: str, model: str = "virtio", 
             mode = "passthrough"
         if not Path(f"/sys/class/net/{target}").is_dir():
             raise ValueError(f"Physical NIC '{target}' does not exist.")
+        # macvlan_port_create() returns -EBUSY for ANY macvtap mode while lowerdev is a bridge member.
+        mpath = Path(f"/sys/class/net/{target}/master")
+        if mpath.exists() or mpath.is_symlink():
+            try:
+                master_name = os.path.basename(os.path.realpath(mpath))
+            except OSError:
+                master_name = ""
+            if master_name and Path(f"/sys/class/net/{master_name}/bridge").is_dir():
+                raise ValueError(
+                    f"Interface '{target}' is currently a member of bridge '{master_name}'. "
+                    f"Direct (macvtap) cannot share a bridge-enslaved NIC; remove it from the bridge first."
+                )
+        if mode == "passthrough":
+            # Reject before virsh ever runs: a second passthrough on the same NIC
+            # would fail with -EINVAL, and silently writing it to --config only
+            # used to pile up zombie entries in the persistent XML.
+            owners = _passthrough_macvtap_owners(target)
+            if owners:
+                raise ValueError(
+                    f"Interface '{target}' already carries a Direct (passthrough macvtap) vNIC of VM(s): "
+                    f"{', '.join(owners)}. A passthrough macvtap cannot be attached twice to the same physical NIC."
+                )
         dev_xml = (
             "<interface type='direct'>\n"
             f"{mac_xml}"
@@ -969,15 +1027,14 @@ def attach_vm_nic(name: str, nic_type: str, target: str, model: str = "virtio", 
         if is_running:
             cmd.append("--live")
         r = _run(cmd, timeout=30)
-        if r.returncode != 0 and is_running:
-            r = _run(["virsh", "attach-device", name, tmp_xml, "--config"], timeout=30)
-            if r.returncode == 0:
-                return {
-                    "ok": True,
-                    "message": f"Attached {ntype}:{target} to '{name}' (saved in XML; takes effect on next VM restart).",
-                }
         if r.returncode != 0:
-            raise RuntimeError(r.stderr.strip() or r.stdout.strip() or "attach-device failed")
+            # Never silently fall back to a --config-only write for a running VM:
+            # that used to return HTTP 200 while the live XML stayed unchanged and
+            # duplicate zombie entries piled up in the persistent XML.
+            raise RuntimeError(
+                r.stderr.strip() or r.stdout.strip()
+                or f"virsh attach-device failed for '{name}' ({ntype}:{target})"
+            )
         return {"ok": True, "message": f"Attached {ntype}:{target} ({model}) to '{name}'."}
     finally:
         try:

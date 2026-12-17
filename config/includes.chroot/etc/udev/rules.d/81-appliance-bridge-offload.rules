@@ -1,0 +1,1 @@
+ACTION=="add", SUBSYSTEM=="net", ATTR{bridge/stp_state}=="*", RUN+="/usr/sbin/ethtool -K %k tx off"

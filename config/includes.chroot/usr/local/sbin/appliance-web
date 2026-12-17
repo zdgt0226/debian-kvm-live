@@ -65,6 +65,7 @@ import wg_core
 import fw_rollback
 import fw_nft
 import fw_routing
+import fw_rules
 
 from web_common import INIT_MARKER, get_appliance_version, get_host_ips, run_cmd
 from web_auth import (
@@ -304,6 +305,25 @@ class ReusableThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPS
         if isinstance(sys.exc_info()[1], _CLIENT_DISCONNECT_ERRORS):
             return
         super().handle_error(request, client_address)
+
+def _bridge_usage_context():
+    """Best-effort VM / firewall / gateway snapshots for bridge occupancy inspection.
+    Any unavailable backend (libvirtd down, corrupt profile) degrades to an empty
+    context instead of blocking the occupancy check."""
+    try:
+        vms = (vm_mgr.list_vms() or {}).get("vms") or []
+    except Exception:
+        vms = []
+    try:
+        fw_cfg = fw_rules.load_fw_config()
+    except Exception:
+        fw_cfg = None
+    try:
+        proxy_profile = gw_profile.load_gateway_profile("sing-box")
+    except Exception:
+        proxy_profile = None
+    return vms, fw_cfg, proxy_profile
+
 
 def make_handler(web_port):
     class _DeadlineSocketIO(io.RawIOBase):
@@ -991,6 +1011,22 @@ def make_handler(web_port):
                 self._send_json(200, network_mgr.get_interface_stats())
                 return
 
+            if path == "/api/network/bridge-usage":
+                if not self._require_auth():
+                    return
+                name = (qs.get("name") or [""])[0].strip()
+                try:
+                    vms, fw_cfg, proxy_profile = _bridge_usage_context()
+                    self._send_json(
+                        200,
+                        network_mgr.inspect_bridge_usage(
+                            name, vms=vms, fw_cfg=fw_cfg, proxy_profile=proxy_profile
+                        ),
+                    )
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             if path == "/api/vms/list":
                 if not self._require_auth():
                     return
@@ -1019,6 +1055,24 @@ def make_handler(web_port):
                 data["vlans"] = all_vlans
                 data["physical_nics"] = phys_nics
                 data["macvtap_nics"] = list(dict.fromkeys(pref_macvtap + phys_nics + all_vlans))
+                # Per-NIC bridge-occupancy annotation (live master + network.json role)
+                # so the frontend can flag bridge-enslaved NICs in the attach dialog.
+                cfg_nic_by_iface = {
+                    str(n.get("iface", "")).strip(): n
+                    for n in (net_cfg.get("nics") or [])
+                    if str(n.get("iface", "")).strip()
+                }
+                live_by_name = {i["name"]: i for i in live}
+                macvtap_details = []
+                for nm in data["macvtap_nics"]:
+                    cn = cfg_nic_by_iface.get(nm) or {}
+                    cfg_role = str(cn.get("role", "")).strip()
+                    cfg_bridge = str(cn.get("bridge", "")).strip()
+                    master = str((live_by_name.get(nm) or {}).get("master", "")).strip()
+                    bridge = master or (cfg_bridge if cfg_role == "bridge-member" and cfg_bridge else "")
+                    role = cfg_role or ("bridge-member" if bridge else "unassigned")
+                    macvtap_details.append({"name": nm, "bridge": bridge, "role": role})
+                data["macvtap_nic_details"] = macvtap_details
                 self._send_json(200, data)
                 return
 
@@ -1859,11 +1913,45 @@ def make_handler(web_port):
 
             if path == "/api/network/bridge-delete":
                 try:
-                    res = network_mgr.delete_bridge_simple(
-                        str(data.get("name", "")).strip(),
-                        active_host_ip=self._active_host_ip(),
-                        safe_mode=bool(data.get("safe_mode", True)),
+                    name = str(data.get("name", "")).strip()
+                    safe_mode = bool(data.get("safe_mode", True))
+                    force_cleanup = bool(data.get("force_cleanup", False))
+                    vms, fw_cfg, proxy_profile = _bridge_usage_context()
+                    usage = network_mgr.inspect_bridge_usage(
+                        name, vms=vms, fw_cfg=fw_cfg, proxy_profile=proxy_profile
                     )
+                    if (usage.get("vm_nics") or usage.get("vlans")) and not force_cleanup:
+                        self._send_json(409, {
+                            "error": f"Bridge '{name}' is in use by virtual devices/VLANs; confirm cleanup (force_cleanup=true) to detach and delete.",
+                            "code": "BRIDGE_IN_USE",
+                            "usage": usage,
+                        })
+                        return
+                    detached_vms = []
+                    warnings = []
+                    if force_cleanup and usage.get("vm_nics"):
+                        for item in usage["vm_nics"]:
+                            vm_name = str(item.get("vm") or "").strip()
+                            mac = str(item.get("mac") or "").strip()
+                            if not mac:
+                                warnings.append(f"{vm_name}: vNIC MAC unknown, detach skipped")
+                                continue
+                            try:
+                                vm_mgr.detach_vm_nic(vm_name, "bridge", mac)
+                                if vm_name and vm_name not in detached_vms:
+                                    detached_vms.append(vm_name)
+                            except Exception as exc:
+                                warnings.append(f"{vm_name}: {exc}")
+                    res = network_mgr.delete_bridge_simple(
+                        name,
+                        active_host_ip=self._active_host_ip(),
+                        safe_mode=safe_mode,
+                        detach_vlans=force_cleanup,
+                    )
+                    if isinstance(res, dict):
+                        res.setdefault("detached_vlans", [])
+                        res["detached_vms"] = detached_vms
+                        res["warnings"] = warnings
                     threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
                     self._send_json(200, res)
                 except Exception as exc:
@@ -1896,6 +1984,14 @@ def make_handler(web_port):
                         safe_mode=bool(data.get("safe_mode", True)),
                     )
                     threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
+                    self._send_json(200, res)
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/network/dhcp-renew":
+                try:
+                    res = network_mgr.renew_dhcp(str(data.get("iface", "")).strip())
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
@@ -1935,14 +2031,52 @@ def make_handler(web_port):
 
             if path == "/api/vms/nic-attach":
                 try:
+                    ntype = str(data.get("type", "bridge")).strip()
+                    target = str(data.get("target", "")).strip()
+                    detached_from = ""
+                    if ntype in ("direct", "macvtap") and target:
+                        # macvtap cannot coexist with a bridge-enslaved lowerdev
+                        # (kernel -EBUSY / -EINVAL): gate with an explicit 409 and
+                        # an opt-in force_detach_bridge flow instead of a silent
+                        # virsh failure.
+                        membership = network_mgr.get_nic_bridge_membership(
+                            target, active_host_ip=self._active_host_ip()
+                        )
+                        if membership.get("in_bridge"):
+                            if not bool(data.get("force_detach_bridge", False)):
+                                self._send_json(409, {
+                                    "code": "NIC_IN_BRIDGE",
+                                    "iface": target,
+                                    "bridge": membership.get("bridge", ""),
+                                    "is_active_mgmt": bool(membership.get("is_active_mgmt")),
+                                    "error": (
+                                        f"Interface '{target}' is currently a member of bridge "
+                                        f"'{membership.get('bridge', '')}'. Direct (macvtap) cannot share a bridge-enslaved NIC."
+                                    ),
+                                })
+                                return
+                            if membership.get("is_active_mgmt"):
+                                self._send_json(400, {
+                                    "error": (
+                                        f"Interface '{target}' carries the active management connection; "
+                                        f"it cannot be removed from bridge '{membership.get('bridge', '')}'."
+                                    )
+                                })
+                                return
+                            rel = network_mgr.release_nic_for_macvtap(
+                                target, active_host_ip=self._active_host_ip()
+                            )
+                            detached_from = str(rel.get("detached_from", "") or membership.get("bridge", ""))
                     res = vm_mgr.attach_vm_nic(
                         str(data.get("name", "")).strip(),
-                        str(data.get("type", "bridge")).strip(),
-                        str(data.get("target", "")).strip(),
+                        ntype,
+                        target,
                         model=str(data.get("model", "virtio")).strip(),
                         mac=str(data.get("mac", "")).strip(),
                         mode=str(data.get("mode", "passthrough")).strip(),
                     )
+                    if detached_from and isinstance(res, dict):
+                        res["detached_from_bridge"] = detached_from
                     self._send_json(200, res)
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})

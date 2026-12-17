@@ -1,0 +1,13 @@
+[Unit]
+Description=Event-Driven DHCP Self-Healing Watcher for Managed Bridges (br-lan)
+After=systemd-networkd.service
+Wants=systemd-networkd.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/appliance-bridge-dhcp-watch.sh
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

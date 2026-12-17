@@ -5077,6 +5077,116 @@ class TestGatewayProfileAndUi(unittest.TestCase):
         self.assertIn(":root:has(#unsavedWrap:not(.hidden)) { --topbar-h: 96px; }", css)
         self.assertIn("grid-row: 2; grid-column: 2 / 4;", css)
 
+    def test_typography_hierarchy_seamless_scrollbars_and_tightened_copy(self):
+        """UI regression gate for the 2026-12-16 typography / scrollbar / copy
+        refinement pass:
+        (1) .muted is de-emphasized (weight 300, 11.5px) while inline
+            warn/err-colored warnings keep authoritative weight;
+        (2) seamless theme-matched thin scrollbars (standard + webkit) coexist
+            with the preserved scrollbar-gutter: stable and the hidden
+            .subtabs scrollbar;
+        (3) focal hierarchy: card h2 and KPI values >= 16px with tabular-nums;
+        (4) zero hardcoded hex colors outside the :root token blocks;
+        (5) tightened ZH copy drops colloquialisms while EN/ZH key parity and
+            every {placeholder} invariant stay intact."""
+        import re as _re
+        css = (self.WEB_SHARE / "app.css").read_text(encoding="utf-8")
+        i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
+
+        # --- (1) lightweight de-emphasized descriptions ---
+        muted_rule = _re.search(r"\n\.muted \{(.*?)\n\}", css, _re.S)
+        self.assertIsNotNone(muted_rule, ".muted rule missing")
+        self.assertIn("font-weight: 300;", muted_rule.group(1),
+                      ".muted must be de-emphasized with thin weight 300")
+        self.assertIn("font-size: 11.5px;", muted_rule.group(1))
+        guard = _re.search(r"\.muted\[style\*=\"--warn-text\"\][^{]*\{([^}]*)\}", css)
+        self.assertIsNotNone(guard,
+                             "warn/err-colored inline warnings must keep authoritative weight")
+        self.assertIn("font-weight: 400;", guard.group(1))
+        for helper in (".sr-form-hint", ".brand-sub", ".sidebar-footer",
+                       ".kbd-hint", ".ov-deg-detail"):
+            self.assertIn(helper, css, f"helper class {helper} missing")
+
+        # --- (2) seamless minimalist scrollbars ---
+        self.assertIn("scrollbar-width: thin;", css,
+                      "thin standard-engine scrollbar width missing")
+        self.assertIn("scrollbar-color:", css)
+        self.assertIn("::-webkit-scrollbar { width: 6px; height: 6px; }", css)
+        self.assertIn("html::-webkit-scrollbar { width: 7px; height: 7px; }", css)
+        self.assertIn("::-webkit-scrollbar-track { background: transparent; }", css)
+        self.assertIn("::-webkit-scrollbar-thumb {", css)
+        self.assertIn("::-webkit-scrollbar-thumb:hover", css)
+        self.assertIn("::-webkit-scrollbar-thumb:active", css)
+        # preserved invariants from the stable-width batch
+        html_rule = _re.search(r"\nhtml \{(.*?)\n\}", css, _re.S)
+        self.assertIsNotNone(html_rule)
+        self.assertIn("scrollbar-gutter: stable;", html_rule.group(1),
+                      "scrollbar-gutter: stable must survive the scrollbar pass")
+        self.assertIn("@supports not (scrollbar-gutter: stable)", css)
+        self.assertIn(".subtabs::-webkit-scrollbar { display: none; }", css,
+                      ".subtabs hidden scrollbar must stay intact")
+
+        # --- (3) focal typography hierarchy ---
+        h2_rule = _re.search(r"\n\.card h2 \{([^}]*)\}", css)
+        self.assertIsNotNone(h2_rule)
+        m = _re.search(r"font-size: ([\d.]+)px;", h2_rule.group(1))
+        self.assertIsNotNone(m)
+        self.assertGreaterEqual(float(m.group(1)), 16.0, ".card h2 must be >= 16px")
+        statv_rule = _re.search(r"\n\.stat \.v \{([^}]*)\}", css)
+        self.assertIsNotNone(statv_rule)
+        m = _re.search(r"font-size: ([\d.]+)px;", statv_rule.group(1))
+        self.assertIsNotNone(m)
+        self.assertGreaterEqual(float(m.group(1)), 16.0, ".stat .v KPI must be >= 16px")
+        self.assertIn("font-variant-numeric: tabular-nums;", statv_rule.group(1))
+
+        # --- (4) zero hardcoded hex colors outside :root token blocks ---
+        stripped = _re.sub(r':root(?:\[data-theme="light"\])?\s*\{[^}]*\}', '', css)
+        self.assertEqual(_re.findall(r"#[0-9a-fA-F]{3,8}\b", stripped), [],
+                         "hardcoded hex color found outside :root token blocks")
+
+        # --- (5) tightened copy + i18n invariants ---
+        m_zh = _re.search(r"\bzh\s*:\s*\{", i18n)
+        m_en = _re.search(r"\ben\s*:\s*\{", i18n)
+        self.assertTrue(m_en and m_zh)
+        a, b = sorted([m_en.start(), m_zh.start()])
+        en_sec, zh_sec = i18n[a:b], i18n[b:]
+
+        def _val(sec, key):
+            hit = _re.search(rf'{key}:\s*"([^"]*)"', sec)
+            self.assertIsNotNone(hit, f"i18n key {key} missing")
+            return hit.group(1)
+
+        self.assertNotIn("一键", _val(zh_sec, "bird_gen_btn"),
+                         "colloquial 一键 must be gone from bird_gen_btn")
+        self.assertNotIn("请确认", _val(zh_sec, "confirm_title"),
+                         "colloquial 请确认 must be gone from confirm_title")
+        self.assertNotIn("请使用", _val(zh_sec, "login_desc"))
+
+        # EN/ZH key parity
+        key_re = _re.compile(r"^\s*([A-Za-z0-9_]+)\s*:", _re.M)
+        k_en = set(key_re.findall(en_sec)) - {"en", "zh"}
+        k_zh = set(key_re.findall(zh_sec)) - {"en", "zh"}
+        self.assertEqual(k_en ^ k_zh, set(), "i18n EN/ZH key parity broken")
+
+        # {placeholder} invariants across every parametric key
+        ph_keys = ("brand_sub", "rollback_banner", "fw_rollback_banner",
+                   "ota_layout_badge", "bird_bypass_more",
+                   "log_pol_saved_restart", "rb_list_dir_missing",
+                   "img_upload_dup_confirm", "img_upload_dup_inuse",
+                   "ov_deg_preload_detail", "ov_deg_boot_detail",
+                   "ov_deg_bird_detail", "ov_deg_proxy_down_active_detail",
+                   "ov_deg_proxy_down_autostart_detail", "ov_deg_ebpf_detail",
+                   "ov_deg_urltest_empty_detail", "ov_deg_oom_title",
+                   "ov_deg_oom_detail", "ov_deg_mem_high_title",
+                   "ov_deg_mem_high_detail", "ov_deg_mem_low_detail")
+        for k in ph_keys:
+            en_ph = set(_re.findall(r"\{(\w+)\}", _val(en_sec, k)))
+            zh_ph = set(_re.findall(r"\{(\w+)\}", _val(zh_sec, k)))
+            self.assertEqual(en_ph, zh_ph, f"EN/ZH placeholder mismatch for {k}")
+        self.assertEqual(set(_re.findall(r"\{(\w+)\}", _val(en_sec, "rollback_banner"))), {"sec"})
+        self.assertEqual(set(_re.findall(r"\{(\w+)\}", _val(zh_sec, "img_upload_dup_inuse"))),
+                         {"name", "size", "vms"})
+
 
 class TestStaticIntegrity(unittest.TestCase):
     """Audit F-01/F-08/F-16/F-17: structural gates against refactor regressions."""
@@ -10443,6 +10553,889 @@ class TestTransparentProxyInputPolicy(unittest.TestCase):
         input_chain = txt.split("chain input {", 1)[1].split("chain forward {", 1)[0]
         self.assertIn("policy drop;", input_chain)
         self.assertGreater(input_chain.index(self.TRANSPARENT_RULE), input_chain.index("ct state invalid drop"))
+
+
+class TestBridgeOccupancyAndGlobalConfirmModal(unittest.TestCase):
+    """2026-12-16 batch: (1) #modalConfirm moved to <body> root so confirmAction()/
+    promptAction() stay reachable from every tab; (2) bridge occupancy detection
+    (network_mgr.inspect_bridge_usage), the 409 BRIDGE_IN_USE gate on
+    POST /api/network/bridge-delete, and confirmed force_cleanup detach of VM
+    vNICs / VLANs; (3) the 双网口旁路由 quick preset is fully removed while
+    EN/ZH i18n key parity stays 100% symmetric."""
+
+    # ------------------------------------------------------------- helpers
+    @staticmethod
+    def _http_req(port, method, path, headers=None, body=None):
+        import http.client
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            h = dict(headers or {})
+            data = None
+            if body is not None:
+                data = json.dumps(body).encode() if not isinstance(body, bytes) else body
+                h.setdefault("Content-Length", str(len(data)))
+                if not isinstance(body, bytes):
+                    h.setdefault("Content-Type", "application/json")
+            conn.request(method, path, body=data, headers=h)
+            r = conn.getresponse()
+            payload = json.loads(r.read().decode()) if r.getheader("Content-Type", "").startswith("application/json") else None
+            return r.status, payload
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _ancestor_chain_of(html_text: str, target_id: str):
+        """Return the ancestor (tag, id) stack of the element carrying target_id."""
+        from html.parser import HTMLParser
+
+        void = {"area", "base", "br", "col", "embed", "hr", "img", "input",
+                "link", "meta", "param", "source", "track", "wbr"}
+
+        class _P(HTMLParser):
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.stack = []
+                self.found = None
+
+            def handle_starttag(self, tag, attrs):
+                a = dict(attrs)
+                if a.get("id") == target_id and self.found is None:
+                    self.found = list(self.stack)
+                if tag not in void:
+                    self.stack.append((tag, a.get("id", "")))
+
+            def handle_startendtag(self, tag, attrs):
+                a = dict(attrs)
+                if a.get("id") == target_id and self.found is None:
+                    self.found = list(self.stack)
+
+            def handle_endtag(self, tag):
+                for i in range(len(self.stack) - 1, -1, -1):
+                    if self.stack[i][0] == tag:
+                        del self.stack[i:]
+                        break
+
+        p = _P()
+        p.feed(html_text)
+        return p.found
+
+    # ------------------------------------------- Fix 1: global confirm modal
+    def test_modal_confirm_is_body_root_not_nested_in_tabs(self):
+        html = (REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web/index.html").read_text(encoding="utf-8")
+        self.assertNotIn("\r", html, "index.html must stay pure LF")
+        chain = self._ancestor_chain_of(html, "modalConfirm")
+        self.assertIsNotNone(chain, "#modalConfirm missing from index.html")
+        # Direct parent must be <body>: outside .app-shell and every #tab-*/#sub-* container
+        self.assertEqual(chain[-1][0], "body", "#modalConfirm must sit at <body> root level")
+        for tag, eid in chain:
+            self.assertFalse(eid.startswith("tab-") or eid.startswith("sub-"),
+                             f"#modalConfirm must not be nested inside #{eid}")
+        # It must live next to the other root-level popups, right before #toastStack
+        self.assertLess(html.index('id="modalConfirm"'), html.index('id="toastStack"'))
+        # Every interactive element the shared modal relies on stays intact
+        for eid in ("modalConfirmTitle", "modalConfirmMsg", "modalConfirmTypedWrap",
+                    "modalConfirmTypedInput", "btnConfirmCancel", "btnConfirmOk"):
+            self.assertIn(f'id="{eid}"', html)
+
+    # ------------------------------- Fix 3: preset removal + i18n symmetry
+    def test_dual_macvtap_preset_removed_and_i18n_parity(self):
+        import re as _re
+        share = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+        html = (share / "index.html").read_text(encoding="utf-8")
+        js = (share / "app.js").read_text(encoding="utf-8")
+        i18n = (share / "i18n.js").read_text(encoding="utf-8")
+        for txt, label in ((html, "index.html"), (js, "app.js"), (i18n, "i18n.js")):
+            self.assertNotIn("btnPresetDualMacvtap", txt, f"preset button id left in {label}")
+            self.assertNotIn("net_preset_dual_macvtap", txt, f"preset i18n key left in {label}")
+        self.assertNotIn("\r", i18n, "i18n.js must stay pure LF")
+        # EN/ZH key parity stays 100% symmetric after the removal
+        m_zh = _re.search(r"\bzh\s*:\s*\{", i18n)
+        m_en = _re.search(r"\ben\s*:\s*\{", i18n)
+        self.assertTrue(m_zh and m_en)
+        a, b = sorted([m_zh.start(), m_en.start()])
+        key_re = _re.compile(r"^\s*[\"']?([A-Za-z0-9_]+)[\"']?\s*:", _re.M)
+        k_first = set(key_re.findall(i18n[a:b])) - {"en", "zh"}
+        k_second = set(key_re.findall(i18n[b:])) - {"en", "zh"}
+        self.assertEqual(k_first ^ k_second, set(), "i18n EN/ZH key parity broken")
+        # New bridge-delete copy keys exist in both locales with matching placeholders
+        new_keys = ("bridge_del_title", "bridge_del_msg", "bridge_del_confirm",
+                    "bridge_del_inuse_title", "bridge_del_inuse_msg", "bridge_del_inuse_confirm",
+                    "bridge_usage_vms", "bridge_usage_vlans", "bridge_usage_vports",
+                    "bridge_usage_services", "bridge_usage_members")
+        en_vals = dict(_re.findall(r"^\s*([a-z0-9_]+):\s*\"((?:[^\"\\]|\\.)*)\"", i18n[a:b], _re.M))
+        zh_vals = dict(_re.findall(r"^\s*([a-z0-9_]+):\s*\"((?:[^\"\\]|\\.)*)\"", i18n[b:], _re.M))
+        for k in new_keys:
+            self.assertIn(k, k_first, f"missing EN key {k}")
+            self.assertIn(k, k_second, f"missing ZH key {k}")
+            en_ph = set(_re.findall(r"\{(\w+)\}", en_vals.get(k, "")))
+            zh_ph = set(_re.findall(r"\{(\w+)\}", zh_vals.get(k, "")))
+            self.assertEqual(en_ph, zh_ph, f"placeholder mismatch for {k}")
+
+    # ------------------------------- Fix 2a: inspect_bridge_usage detection
+    def test_inspect_bridge_usage_detects_all_reference_kinds(self):
+        cfg = {
+            "schema_version": 2,
+            "nics": [
+                {"bdf": "0000:01:00.0", "iface": "enp1s0", "role": "host-direct", "bridge": "", "mode": "dhcp"},
+                {"bdf": "0000:02:00.0", "iface": "enp2s0", "role": "bridge-member", "bridge": "br-lan", "mode": "none"},
+            ],
+            "bridges": [{"name": "br-lan", "internal": False, "mode": "dhcp"}],
+            "vlans": [
+                {"name": "vlan100", "parent": "enp2s0", "id": 100, "bridge": "br-lan", "mode": "none"},
+                {"name": "vlan200", "parent": "enp2s0", "id": 200, "bridge": "br-other", "mode": "none"},
+            ],
+            "extra_vfio_bdfs": [],
+        }
+        live = [
+            {"name": "enp1s0", "kind": "physical", "master": ""},
+            {"name": "enp2s0", "kind": "physical", "master": "br-lan"},
+            {"name": "br-lan", "kind": "bridge", "master": ""},
+            {"name": "vnet0", "kind": "virtual", "master": "br-lan"},
+            {"name": "tap0", "kind": "virtual", "master": "br-lan"},
+            {"name": "vnet1", "kind": "virtual", "master": "br-other"},
+        ]
+        vms = [
+            {"name": "vm-router", "state": "running", "nics": [
+                {"type": "bridge", "target": "br-lan", "mac": "52:54:00:aa:bb:01", "model": "virtio"},
+                {"type": "direct", "target": "enp1s0", "mac": "52:54:00:aa:bb:02", "model": "virtio"},
+            ]},
+            {"name": "vm-idle", "state": "shut off", "nics": [
+                {"type": "bridge", "target": "br-other", "mac": "52:54:00:aa:bb:03", "model": "virtio"},
+            ]},
+        ]
+        fw_cfg = {"lan_iface": "br-lan", "wan_iface": "enp1s0", "transit_iface": "br-transit"}
+        proxy_profile = {"transparent": {"lan_iface": "br-lan"}}
+        with mock.patch.object(network_mgr, "load_network_config", return_value=cfg), \
+             mock.patch.object(network_mgr, "list_interfaces", return_value=live):
+            usage = network_mgr.inspect_bridge_usage("br-lan", vms=vms, fw_cfg=fw_cfg, proxy_profile=proxy_profile)
+        self.assertTrue(usage["ok"])
+        self.assertEqual(usage["bridge"], "br-lan")
+        self.assertTrue(usage["in_use"])
+        self.assertTrue(usage["has_blocking_virtual"])
+        self.assertEqual(usage["vm_nics"], [
+            {"vm": "vm-router", "state": "running", "mac": "52:54:00:aa:bb:01", "model": "virtio"},
+        ])
+        self.assertEqual(usage["vlans"], ["vlan100"])
+        self.assertEqual(usage["member_nics"], ["enp2s0"])
+        self.assertEqual(usage["live_virtual_ports"], ["vnet0", "tap0"])
+        self.assertEqual(usage["service_refs"], ["firewall:lan_iface", "proxy:transparent.lan_iface"])
+
+        # A bridge referenced only by a member NIC (no VLAN, no VM, no live port) is NOT in use
+        member_only_cfg = json.loads(json.dumps(cfg))
+        member_only_cfg["vlans"] = []
+        quiet_live = [i for i in live if i["name"] not in ("vnet0", "tap0")]
+        with mock.patch.object(network_mgr, "load_network_config", return_value=member_only_cfg), \
+             mock.patch.object(network_mgr, "list_interfaces", return_value=quiet_live):
+            usage2 = network_mgr.inspect_bridge_usage("br-lan")
+        self.assertFalse(usage2["in_use"])
+        self.assertFalse(usage2["has_blocking_virtual"])
+        self.assertEqual(usage2["vm_nics"], [])
+        self.assertEqual(usage2["vlans"], [])
+        self.assertEqual(usage2["member_nics"], ["enp2s0"])
+
+        # VLAN entries without an explicit name fall back to parent.id
+        cfg_novlannames = json.loads(json.dumps(cfg))
+        cfg_novlannames["vlans"][0].pop("name")
+        with mock.patch.object(network_mgr, "load_network_config", return_value=cfg_novlannames), \
+             mock.patch.object(network_mgr, "list_interfaces", return_value=live):
+            usage3 = network_mgr.inspect_bridge_usage("br-lan")
+        self.assertEqual(usage3["vlans"], ["enp2s0.100"])
+
+        with self.assertRaises(ValueError):
+            network_mgr.inspect_bridge_usage("  ")
+
+    # ------------------- Fix 2b: delete_bridge_simple VLAN guard and detach
+    def test_delete_bridge_simple_vlan_guard_and_detach(self):
+        def make_cfg():
+            return {
+                "schema_version": 2,
+                "nics": [
+                    {"bdf": "0000:02:00.0", "iface": "enp2s0", "role": "bridge-member", "bridge": "br-lan", "mode": "none", "address": "", "gateway": "", "dns": ""},
+                ],
+                "bridges": [{"name": "br-lan", "internal": False, "mode": "dhcp"}],
+                "vlans": [
+                    {"name": "vlan100", "parent": "enp2s0", "id": 100, "bridge": "br-lan", "mode": "none",
+                     "address": "10.100.0.2/24", "gateway": "10.100.0.1", "dns": "10.100.0.1"},
+                ],
+                "extra_vfio_bdfs": [],
+            }
+
+        captured = {}
+
+        def fake_apply(cfg, **kwargs):
+            captured["cfg"] = cfg
+            captured["kwargs"] = kwargs
+            return {"ok": True, "safe_mode": True, "rollback_sec": 90, "message": "applied"}
+
+        # Enslaved VLAN without detach_vlans -> hard refusal, nothing applied
+        with mock.patch.object(network_mgr, "load_network_config", return_value=make_cfg()), \
+             mock.patch.object(network_mgr, "apply_network_config_async", side_effect=fake_apply) as m_apply:
+            with self.assertRaises(ValueError) as ctx:
+                network_mgr.delete_bridge_simple("br-lan")
+        self.assertIn("vlan100", str(ctx.exception))
+        m_apply.assert_not_called()
+
+        # detach_vlans=True -> VLAN unbound (bridge="", mode="none"), members reverted, summary attached
+        with mock.patch.object(network_mgr, "load_network_config", return_value=make_cfg()), \
+             mock.patch.object(network_mgr, "apply_network_config_async", side_effect=fake_apply):
+            res = network_mgr.delete_bridge_simple("br-lan", detach_vlans=True)
+        v = captured["cfg"]["vlans"][0]
+        self.assertEqual(v["bridge"], "")
+        self.assertEqual(v["mode"], "none")
+        self.assertEqual((v["address"], v["gateway"], v["dns"]), ("", "", ""))
+        nic = captured["cfg"]["nics"][0]
+        self.assertEqual((nic["role"], nic["bridge"], nic["mode"]), ("host-direct", "", "dhcp"))
+        self.assertEqual(captured["cfg"]["bridges"], [])
+        self.assertEqual(res["detached_vlans"], ["vlan100"])
+        self.assertTrue(captured["kwargs"]["safe_mode"])
+
+        # Bridge without VLANs -> detached_vlans stays empty
+        clean_cfg = make_cfg()
+        clean_cfg["vlans"] = []
+        with mock.patch.object(network_mgr, "load_network_config", return_value=clean_cfg), \
+             mock.patch.object(network_mgr, "apply_network_config_async", side_effect=fake_apply):
+            res2 = network_mgr.delete_bridge_simple("br-lan")
+        self.assertEqual(res2["detached_vlans"], [])
+
+        with self.assertRaises(ValueError):
+            network_mgr.delete_bridge_simple("")
+
+    # ------------------------- Fix 2c: HTTP bridge-usage / bridge-delete API
+    def test_bridge_usage_and_delete_http_routes(self):
+        import threading
+        web = _load_appliance_web()
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            marker = td / "initialized"
+            store = td / "run" / "sessions.json"
+            httpd = web.ReusableThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(0))
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            saved = (web.INIT_MARKER, web_auth.SESSION_STORE, dict(web_auth.SESSIONS))
+            try:
+                web.INIT_MARKER = marker
+                web_auth.SESSION_STORE = store
+                web_auth.SESSIONS.clear()
+                marker.write_text("1")
+
+                # --- unauthenticated: both routes rejected with 401 ---
+                st, _ = self._http_req(port, "GET", "/api/network/bridge-usage?name=br-lan")
+                self.assertEqual(st, 401)
+                st, _ = self._http_req(port, "POST", "/api/network/bridge-delete", body=b"{}")
+                self.assertEqual(st, 401)
+
+                tok = web.create_session()
+                cookie = {"Cookie": f"appliance_sid={tok}"}
+
+                usage_payload = {
+                    "ok": True, "bridge": "br-lan", "in_use": True, "has_blocking_virtual": True,
+                    "vm_nics": [{"vm": "vm-router", "state": "running", "mac": "52:54:00:aa:bb:01", "model": "virtio"}],
+                    "vlans": ["vlan100"], "member_nics": ["enp2s0"],
+                    "live_virtual_ports": ["vnet0"], "service_refs": [],
+                }
+
+                with mock.patch.object(vm_mgr, "list_vms", return_value={"vms": [{"name": "vm-router"}]}) as m_vms, \
+                     mock.patch.object(fw_rules, "load_fw_config", return_value={"lan_iface": "br-lan"}) as m_fw, \
+                     mock.patch.object(gw_profile, "load_gateway_profile", return_value={"transparent": {"lan_iface": "br-lan"}}) as m_prof, \
+                     mock.patch.object(network_mgr, "inspect_bridge_usage", return_value=usage_payload) as m_inspect, \
+                     mock.patch.object(network_mgr, "delete_bridge_simple", return_value={
+                         "ok": True, "safe_mode": True, "rollback_sec": 90, "message": "Bridge deleted.",
+                         "detached_vlans": ["vlan100"],
+                     }) as m_del, \
+                     mock.patch.object(vm_mgr, "detach_vm_nic", return_value={"ok": True}) as m_detach, \
+                     mock.patch.object(web, "update_console_issue", return_value=None):
+
+                    # --- GET /api/network/bridge-usage: 200 + collected snapshots ---
+                    st, payload = self._http_req(port, "GET", "/api/network/bridge-usage?name=br-lan", cookie)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(payload, usage_payload)
+                    m_vms.assert_called_once()
+                    m_fw.assert_called_once()
+                    m_prof.assert_called_once_with("sing-box")
+                    self.assertEqual(m_inspect.call_args.args, ("br-lan",))
+                    self.assertEqual(m_inspect.call_args.kwargs["vms"], [{"name": "vm-router"}])
+                    self.assertEqual(m_inspect.call_args.kwargs["fw_cfg"], {"lan_iface": "br-lan"})
+                    self.assertEqual(m_inspect.call_args.kwargs["proxy_profile"], {"transparent": {"lan_iface": "br-lan"}})
+
+                    # best-effort degradation: libvirtd / fw / profile failures never block the check
+                    m_inspect.reset_mock()
+                    m_vms.side_effect = RuntimeError("libvirtd unavailable")
+                    m_fw.side_effect = RuntimeError("corrupt firewall.json")
+                    m_prof.side_effect = RuntimeError("corrupt profile")
+                    st, _ = self._http_req(port, "GET", "/api/network/bridge-usage?name=br-lan", cookie)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(m_inspect.call_args.kwargs["vms"], [])
+                    self.assertIsNone(m_inspect.call_args.kwargs["fw_cfg"])
+                    self.assertIsNone(m_inspect.call_args.kwargs["proxy_profile"])
+                    m_vms.side_effect = None
+                    m_fw.side_effect = None
+                    m_prof.side_effect = None
+
+                    # empty name -> ValueError surfaced as 400
+                    m_inspect.side_effect = ValueError("Bridge name is required.")
+                    st, _ = self._http_req(port, "GET", "/api/network/bridge-usage?name=", cookie)
+                    self.assertEqual(st, 400)
+                    m_inspect.side_effect = None
+
+                    # --- POST bridge-delete without force_cleanup on occupied bridge: 409 ---
+                    st, payload = self._http_req(port, "POST", "/api/network/bridge-delete",
+                                                 cookie, body={"name": "br-lan", "safe_mode": True})
+                    self.assertEqual(st, 409)
+                    self.assertEqual(payload.get("code"), "BRIDGE_IN_USE")
+                    self.assertIn("br-lan", payload.get("error", ""))
+                    self.assertEqual(payload.get("usage"), usage_payload)
+                    m_del.assert_not_called()
+                    m_detach.assert_not_called()
+
+                    # --- POST bridge-delete with force_cleanup: detach VM NICs + VLANs, 200 ---
+                    st, payload = self._http_req(port, "POST", "/api/network/bridge-delete",
+                                                 cookie, body={"name": "br-lan", "safe_mode": True,
+                                                               "force_cleanup": True})
+                    self.assertEqual(st, 200)
+                    m_detach.assert_called_once_with("vm-router", "bridge", "52:54:00:aa:bb:01")
+                    self.assertEqual(m_del.call_args.args, ("br-lan",))
+                    self.assertEqual(m_del.call_args.kwargs["safe_mode"], True)
+                    self.assertEqual(m_del.call_args.kwargs["detach_vlans"], True)
+                    self.assertEqual(payload["detached_vms"], ["vm-router"])
+                    self.assertEqual(payload["detached_vlans"], ["vlan100"])
+                    self.assertEqual(payload["warnings"], [])
+
+                    # --- force_cleanup with a missing MAC and a failing detach: non-fatal warnings ---
+                    m_detach.reset_mock()
+                    mixed_usage = json.loads(json.dumps(usage_payload))
+                    mixed_usage["vm_nics"] = [
+                        {"vm": "vm-nomac", "state": "running", "mac": "", "model": "virtio"},
+                        {"vm": "vm-fail", "state": "running", "mac": "52:54:00:aa:bb:09", "model": "virtio"},
+                    ]
+                    m_inspect.return_value = mixed_usage
+                    m_detach.side_effect = RuntimeError("detach-interface failed")
+                    st, payload = self._http_req(port, "POST", "/api/network/bridge-delete",
+                                                 cookie, body={"name": "br-lan", "force_cleanup": True})
+                    self.assertEqual(st, 200)
+                    m_detach.assert_called_once_with("vm-fail", "bridge", "52:54:00:aa:bb:09")
+                    self.assertEqual(payload["detached_vms"], [])
+                    self.assertEqual(len(payload["warnings"]), 2)
+                    self.assertIn("vm-nomac", payload["warnings"][0])
+                    self.assertIn("vm-fail", payload["warnings"][1])
+                    m_detach.side_effect = None
+
+                    # --- race guard: force_cleanup=False but occupancy appeared after the dialog ---
+                    m_inspect.return_value = usage_payload
+                    m_del.reset_mock()
+                    st, payload = self._http_req(port, "POST", "/api/network/bridge-delete",
+                                                 cookie, body={"name": "br-lan"})
+                    self.assertEqual(st, 409)
+                    m_del.assert_not_called()
+            finally:
+                httpd.shutdown()
+                th.join(timeout=5)
+                httpd.server_close()
+                web.INIT_MARKER, web_auth.SESSION_STORE, saved_sessions = saved
+                web_auth.SESSIONS.clear()
+                web_auth.SESSIONS.update(saved_sessions)
+
+    # --------------------- Fix 2d: module boundary guard (no circular import)
+    def test_network_mgr_never_imports_vm_mgr(self):
+        import ast
+        src = (LIB_DIR / "network_mgr.py").read_text(encoding="utf-8")
+        tree = ast.parse(src)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                self.assertNotIn("vm_mgr", [a.name for a in node.names],
+                                 "network_mgr must not import vm_mgr (circular-import guard)")
+            elif isinstance(node, ast.ImportFrom):
+                self.assertNotEqual(node.module, "vm_mgr",
+                                    "network_mgr must not import vm_mgr (circular-import guard)")
+
+
+class TestMacvtapTransitAndBridgeDhcpFixes(unittest.TestCase):
+    """Regression suite for:
+      1. Direct (macvtap) attach on bridge-enslaved NIC & zombie --config fallback guard
+      2. br-transit in-place upsert & idempotent no-op short-circuit
+      3. br-lan TX checksum offload disable, Netlink DHCP self-healing watcher & manual DHCP renew
+    """
+
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
+    def _http_req(self, port, method, path, cookie=None, body=None):
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            headers = {}
+            if data is not None:
+                headers["Content-Type"] = "application/json"
+            if cookie:
+                headers["Cookie"] = cookie
+            conn.request(method, path, body=data, headers=headers)
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, (json.loads(raw) if raw.strip() else {})
+        finally:
+            conn.close()
+
+    # --------------------- Issue 1: vm_mgr.attach_vm_nic guards & no silent fallback
+    def test_attach_vm_nic_rejects_bridge_member_and_dup_passthrough_no_silent_fallback(self):
+        # 1a. Bridge-enslaved lowerdev rejected for BOTH passthrough and bridge macvtap modes
+        orig_is_dir = Path.is_dir
+        orig_exists = Path.exists
+
+        def fake_is_dir(p):
+            s = str(p)
+            if s in ("/sys/class/net/enp1s0", "/sys/class/net/br-wan/bridge"):
+                return True
+            return orig_is_dir(p)
+
+        def fake_exists(p):
+            if str(p) == "/sys/class/net/enp1s0/master":
+                return True
+            return orig_exists(p)
+
+        with mock.patch.object(Path, "is_dir", fake_is_dir), \
+             mock.patch.object(Path, "exists", fake_exists), \
+             mock.patch("os.path.realpath", return_value="/sys/devices/virtual/net/br-wan"), \
+             mock.patch.object(vm_mgr, "_run") as m_run:
+            for mt_mode in ("passthrough", "bridge"):
+                with self.assertRaises(ValueError) as ctx:
+                    vm_mgr.attach_vm_nic("routeros-chr", "direct", "enp1s0", mode=mt_mode)
+                self.assertIn("br-wan", str(ctx.exception))
+            m_run.assert_not_called()
+
+        # 1b. Duplicate passthrough in persistent (--inactive) XML rejected before virsh attach-device
+        inactive_xml = (
+            "<domain><devices>"
+            "<interface type='direct'><source dev='enp1s0' mode='passthrough'/>"
+            "<model type='virtio'/><mac address='52:54:00:aa:bb:cc'/></interface>"
+            "</devices></domain>"
+        )
+
+        def fake_run_dup(cmd, timeout=20):
+            if cmd[:3] == ["virsh", "list", "--all"]:
+                return subprocess.CompletedProcess(cmd, 0, "routeros-chr\n", "")
+            if cmd == ["virsh", "dumpxml", "routeros-chr"]:
+                return subprocess.CompletedProcess(cmd, 0, "<domain><devices></devices></domain>", "")
+            if cmd == ["virsh", "domstate", "routeros-chr"]:
+                return subprocess.CompletedProcess(cmd, 0, "running\n", "")
+            if cmd == ["virsh", "dumpxml", "--inactive", "routeros-chr"]:
+                return subprocess.CompletedProcess(cmd, 0, inactive_xml, "")
+            raise AssertionError(f"unexpected virsh call: {cmd}")
+
+        with mock.patch.object(Path, "is_dir", lambda p: str(p) == "/sys/class/net/enp1s0"), \
+             mock.patch.object(Path, "exists", lambda p: False), \
+             mock.patch.object(Path, "is_symlink", lambda p: False), \
+             mock.patch.object(vm_mgr, "_run", side_effect=fake_run_dup):
+            with self.assertRaises(ValueError) as ctx:
+                vm_mgr.attach_vm_nic("routeros-chr", "direct", "enp1s0", mode="passthrough")
+            self.assertIn("routeros-chr", str(ctx.exception))
+
+        # 1c. Running VM: attach-device --config --live failure MUST raise RuntimeError
+        #     and NEVER silently fall back to --config-only 200 OK
+        attach_calls = []
+
+        def fake_run_fail(cmd, timeout=30):
+            if cmd[:3] == ["virsh", "list", "--all"]:
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            if cmd == ["virsh", "domstate", "routeros-chr"]:
+                return subprocess.CompletedProcess(cmd, 0, "running\n", "")
+            if cmd[:2] == ["virsh", "attach-device"]:
+                attach_calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 1, "", "error: Device or resource busy")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(Path, "is_dir", lambda p: str(p) == "/sys/class/net/enp1s0"), \
+             mock.patch.object(Path, "exists", lambda p: False), \
+             mock.patch.object(Path, "is_symlink", lambda p: False), \
+             mock.patch.object(vm_mgr, "_run", side_effect=fake_run_fail):
+            with self.assertRaises(RuntimeError) as ctx:
+                vm_mgr.attach_vm_nic("routeros-chr", "direct", "enp1s0", mode="passthrough")
+            self.assertIn("Device or resource busy", str(ctx.exception))
+        self.assertEqual(len(attach_calls), 1, "must never retry --config only after --live fails")
+        self.assertIn("--live", attach_calls[0])
+
+    # --------------------- Issue 1: network_mgr membership + synchronous release
+    def test_nic_bridge_membership_and_release_for_macvtap(self):
+        cfg = {
+            "schema_version": 2,
+            "nics": [
+                {"bdf": "0000:01:00.0", "iface": "enp1s0", "mac": "aa:bb:cc:dd:ee:01",
+                 "role": "bridge-member", "bridge": "br-wan", "mode": "none", "address": "", "gateway": "", "dns": ""},
+                {"bdf": "0000:02:00.0", "iface": "enp2s0", "mac": "aa:bb:cc:dd:ee:02",
+                 "role": "bridge-member", "bridge": "br-lan", "mode": "none", "address": "", "gateway": "", "dns": ""},
+            ],
+            "bridges": [
+                {"name": "br-lan", "internal": False, "vlan_filtering": False, "stp": False, "mtu": None,
+                 "mode": "dhcp", "address": "", "gateway": "", "dns": ""},
+                {"name": "br-wan", "internal": False, "vlan_filtering": False, "stp": False, "mtu": None,
+                 "mode": "dhcp", "address": "", "gateway": "", "dns": ""},
+            ],
+            "vlans": [],
+            "extra_vfio_bdfs": [],
+        }
+        live_ifaces = [
+            {"name": "enp1s0", "kind": "physical", "bdf": "0000:01:00.0", "mac": "aa:bb:cc:dd:ee:01",
+             "master": "br-wan", "state": "up", "ipv4": []},
+            {"name": "enp2s0", "kind": "physical", "bdf": "0000:02:00.0", "mac": "aa:bb:cc:dd:ee:02",
+             "master": "br-lan", "state": "up", "ipv4": []},
+            {"name": "br-lan", "kind": "bridge", "state": "up", "ipv4": ["172.16.0.148/24"], "master": "", "ports": ["enp2s0"]},
+            {"name": "br-wan", "kind": "bridge", "state": "up", "ipv4": [], "master": "", "ports": ["enp1s0"]},
+        ]
+
+        with mock.patch.object(network_mgr, "load_network_config", return_value=json.loads(json.dumps(cfg))), \
+             mock.patch.object(network_mgr, "list_interfaces", return_value=live_ifaces), \
+             mock.patch.object(Path, "exists", lambda p: False), \
+             mock.patch.object(Path, "is_symlink", lambda p: False):
+            m_wan = network_mgr.get_nic_bridge_membership("enp1s0", active_host_ip="172.16.0.148")
+            self.assertTrue(m_wan["in_bridge"])
+            self.assertEqual(m_wan["bridge"], "br-wan")
+            self.assertFalse(m_wan["is_active_mgmt"])
+
+            m_lan = network_mgr.get_nic_bridge_membership("enp2s0", active_host_ip="172.16.0.148")
+            self.assertTrue(m_lan["in_bridge"])
+            self.assertEqual(m_lan["bridge"], "br-lan")
+            self.assertTrue(m_lan["is_active_mgmt"])
+
+        import contextlib
+        with tempfile.TemporaryDirectory() as td:
+            net_dir = Path(td) / "network"
+            net_dir.mkdir()
+            net_json = Path(td) / "network.json"
+            run_cmds = []
+
+            def fake_run(cmd, **kw):
+                run_cmds.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(network_mgr, "NET_DIR", net_dir), \
+                 mock.patch.object(network_mgr, "NET_JSON", net_json), \
+                 mock.patch.object(network_mgr, "_config_lock", return_value=contextlib.nullcontext()), \
+                 mock.patch.object(network_mgr, "load_network_config", return_value=json.loads(json.dumps(cfg))), \
+                 mock.patch.object(network_mgr, "list_interfaces", return_value=live_ifaces), \
+                 mock.patch.object(network_mgr, "_run", side_effect=fake_run), \
+                 mock.patch.object(network_mgr, "_apply_networkd_now") as m_apply:
+                res = network_mgr.release_nic_for_macvtap("enp1s0", active_host_ip="172.16.0.148")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["detached_from"], "br-wan")
+                saved = json.loads(net_json.read_text(encoding="utf-8"))
+                enp1 = next(n for n in saved["nics"] if n["iface"] == "enp1s0")
+                self.assertEqual(enp1["role"], "macvtap-wan")
+                self.assertEqual(enp1["bridge"], "")
+                br_wan = next(b for b in saved["bridges"] if b["name"] == "br-wan")
+                self.assertTrue(br_wan["internal"], "emptied DHCP bridge must remain valid as internal")
+                self.assertIn(["ip", "link", "set", "enp1s0", "nomaster"], run_cmds)
+                self.assertIn(["ip", "addr", "flush", "dev", "enp1s0"], run_cmds)
+                self.assertIn(["ip", "link", "set", "enp1s0", "up"], run_cmds)
+                m_apply.assert_called_once()
+
+    # --------------------- Issue 1 & 3: HTTP routes (/api/vms/list, nic-attach, dhcp-renew)
+    def test_nic_attach_and_dhcp_renew_http_routes(self):
+        import threading
+        web = _load_appliance_web()
+        with tempfile.TemporaryDirectory() as td:
+            marker = Path(td) / "initialized"
+            marker.write_text("ok\n", encoding="utf-8")
+            sess_file = Path(td) / "sessions.json"
+            saved = (web.INIT_MARKER, web_auth.SESSION_STORE, dict(web_auth.SESSIONS))
+            web.INIT_MARKER = marker
+            web_auth.SESSION_STORE = sess_file
+            web_auth.SESSIONS.clear()
+            token = web.create_session()
+            cookie = f"appliance_sid={token}"
+            httpd = web.ReusableThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(0))
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, daemon=True)
+            th.start()
+            try:
+                # Unauthenticated /api/network/dhcp-renew -> 401
+                st, _ = self._http_req(port, "POST", "/api/network/dhcp-renew", body={"iface": "br-lan"})
+                self.assertEqual(st, 401)
+
+                # GET /api/vms/list includes macvtap_nic_details
+                live = [
+                    {"name": "enp1s0", "kind": "physical", "master": "br-wan"},
+                    {"name": "enp2s0", "kind": "physical", "master": "br-lan"},
+                    {"name": "br-lan", "kind": "bridge", "master": ""},
+                ]
+                ncfg = {
+                    "nics": [
+                        {"iface": "enp1s0", "role": "bridge-member", "bridge": "br-wan"},
+                        {"iface": "enp2s0", "role": "bridge-member", "bridge": "br-lan"},
+                    ],
+                    "bridges": [{"name": "br-lan"}],
+                    "vlans": [],
+                }
+                with mock.patch.object(vm_mgr, "list_vms", return_value={"available": True, "vms": []}), \
+                     mock.patch.object(vm_mgr, "list_templates", return_value=[]), \
+                     mock.patch.object(network_mgr, "list_interfaces", return_value=live), \
+                     mock.patch.object(network_mgr, "load_network_config", return_value=ncfg):
+                    st, payload = self._http_req(port, "GET", "/api/vms/list", cookie)
+                    self.assertEqual(st, 200)
+                    details = {d["name"]: d for d in payload.get("macvtap_nic_details") or []}
+                    self.assertEqual(details["enp1s0"]["bridge"], "br-wan")
+                    self.assertEqual(details["enp2s0"]["bridge"], "br-lan")
+
+                # POST /api/vms/nic-attach on bridged NIC -> 409 NIC_IN_BRIDGE
+                with mock.patch.object(network_mgr, "get_nic_bridge_membership", return_value={
+                    "iface": "enp1s0", "in_bridge": True, "bridge": "br-wan",
+                    "role": "bridge-member", "is_active_mgmt": False,
+                }) as m_mem, \
+                     mock.patch.object(network_mgr, "release_nic_for_macvtap", return_value={
+                         "ok": True, "iface": "enp1s0", "detached_from": "br-wan",
+                     }) as m_rel, \
+                     mock.patch.object(vm_mgr, "attach_vm_nic", return_value={
+                         "ok": True, "message": "Attached direct:enp1s0 (virtio) to 'routeros-chr'.",
+                     }) as m_att:
+                    st, payload = self._http_req(port, "POST", "/api/vms/nic-attach", cookie, body={
+                        "name": "routeros-chr", "type": "direct", "target": "enp1s0", "mode": "passthrough",
+                    })
+                    self.assertEqual(st, 409)
+                    self.assertEqual(payload.get("code"), "NIC_IN_BRIDGE")
+                    self.assertEqual(payload.get("bridge"), "br-wan")
+                    m_att.assert_not_called()
+                    m_rel.assert_not_called()
+
+                    # force_detach_bridge=True -> release + attach -> 200
+                    st, payload = self._http_req(port, "POST", "/api/vms/nic-attach", cookie, body={
+                        "name": "routeros-chr", "type": "direct", "target": "enp1s0",
+                        "mode": "passthrough", "force_detach_bridge": True,
+                    })
+                    self.assertEqual(st, 200)
+                    self.assertEqual(payload.get("detached_from_bridge"), "br-wan")
+                    m_rel.assert_called_once()
+                    m_att.assert_called_once()
+
+                    # Active management NIC + force_detach_bridge=True -> 400
+                    m_mem.return_value = {
+                        "iface": "enp2s0", "in_bridge": True, "bridge": "br-lan",
+                        "role": "bridge-member", "is_active_mgmt": True,
+                    }
+                    st, payload = self._http_req(port, "POST", "/api/vms/nic-attach", cookie, body={
+                        "name": "routeros-chr", "type": "direct", "target": "enp2s0",
+                        "mode": "passthrough", "force_detach_bridge": True,
+                    })
+                    self.assertEqual(st, 400)
+                    self.assertIn("active management", payload.get("error", ""))
+
+                # POST /api/network/dhcp-renew -> 200 / 400
+                with mock.patch.object(network_mgr, "renew_dhcp", return_value={
+                    "ok": True, "iface": "br-lan", "message": "DHCP renewal triggered for 'br-lan'.",
+                }) as m_ren:
+                    st, payload = self._http_req(port, "POST", "/api/network/dhcp-renew", cookie, body={"iface": "br-lan"})
+                    self.assertEqual(st, 200)
+                    self.assertEqual(payload.get("iface"), "br-lan")
+                    m_ren.assert_called_once_with("br-lan")
+
+                    m_ren.side_effect = ValueError("not a managed DHCP interface")
+                    st, payload = self._http_req(port, "POST", "/api/network/dhcp-renew", cookie, body={"iface": "br-transit"})
+                    self.assertEqual(st, 400)
+            finally:
+                httpd.shutdown()
+                th.join(timeout=5)
+                httpd.server_close()
+                web.INIT_MARKER, web_auth.SESSION_STORE, saved_sessions = saved
+                web_auth.SESSIONS.clear()
+                web_auth.SESSIONS.update(saved_sessions)
+
+    # --------------------- Issue 2: add_bridge_simple in-place order & idempotent no-op
+    def test_add_bridge_simple_inplace_order_and_idempotent_noop(self):
+        import contextlib
+        base_cfg = {
+            "schema_version": 2,
+            "nics": [
+                {"bdf": "0000:02:00.0", "iface": "enp2s0", "mac": "aa:bb:cc:dd:ee:02",
+                 "role": "bridge-member", "bridge": "br-lan", "mode": "none", "address": "", "gateway": "", "dns": ""},
+            ],
+            "bridges": [
+                {"name": "br-transit", "internal": True, "vlan_filtering": False, "stp": False, "mtu": "",
+                 "mode": "static", "address": "10.254.0.2/30", "gateway": "", "dns": ""},
+                {"name": "br-lan", "internal": False, "vlan_filtering": False, "stp": False, "mtu": "",
+                 "mode": "dhcp", "address": "", "gateway": "", "dns": ""},
+            ],
+            "vlans": [],
+            "extra_vfio_bdfs": [],
+        }
+        live_phys = [{"name": "enp2s0", "kind": "physical", "bdf": "0000:02:00.0", "mac": "aa:bb:cc:dd:ee:02"}]
+
+        # 2a. Identical br-transit already live with 10.254.0.2/30 -> unchanged=True, NO apply_network_config_async
+        with mock.patch.object(network_mgr, "_config_lock", return_value=contextlib.nullcontext()), \
+             mock.patch.object(network_mgr, "load_network_config", return_value=json.loads(json.dumps(base_cfg))), \
+             mock.patch.object(network_mgr, "list_interfaces", return_value=live_phys), \
+             mock.patch.object(Path, "is_dir", lambda p: str(p) == "/sys/class/net/br-transit"), \
+             mock.patch.object(network_mgr, "_bridge_live_has_addr", return_value=True), \
+             mock.patch.object(network_mgr, "apply_network_config_async") as m_apply:
+            res = network_mgr.add_bridge_simple({
+                "name": "br-transit", "ports": [], "internal": True,
+                "mode": "static", "address": "10.254.0.2/30", "safe_mode": False,
+            })
+            self.assertTrue(res["ok"])
+            self.assertTrue(res.get("unchanged"))
+            m_apply.assert_not_called()
+
+        # 2b. Modifying br-transit preserves index 0 (never deletes & appends to tail!)
+        captured = {}
+
+        def fake_apply(cfg, **kw):
+            captured["bridges"] = [b["name"] for b in cfg["bridges"]]
+            return {"ok": True, "config": cfg}
+
+        with mock.patch.object(network_mgr, "_config_lock", return_value=contextlib.nullcontext()), \
+             mock.patch.object(network_mgr, "load_network_config", return_value=json.loads(json.dumps(base_cfg))), \
+             mock.patch.object(network_mgr, "list_interfaces", return_value=live_phys), \
+             mock.patch.object(Path, "is_dir", lambda p: False), \
+             mock.patch.object(network_mgr, "apply_network_config_async", side_effect=fake_apply):
+            network_mgr.add_bridge_simple({
+                "name": "br-transit", "ports": [], "internal": True,
+                "mode": "static", "address": "10.254.0.6/30", "safe_mode": False,
+            })
+        self.assertEqual(captured["bridges"], ["br-transit", "br-lan"],
+                         "updating existing bridge must preserve array index")
+
+    # --------------------- Issue 3: udev offload rule, live tx off, renew_dhcp
+    def test_bridge_tx_offload_udev_and_renew_dhcp(self):
+        import threading
+        udev_rule = REPO_ROOT / "config/includes.chroot/etc/udev/rules.d/81-appliance-bridge-offload.rules"
+        self.assertTrue(udev_rule.is_file(), "81-appliance-bridge-offload.rules must exist")
+        rule_txt = udev_rule.read_text(encoding="utf-8")
+        self.assertNotIn("\r", rule_txt)
+        self.assertIn('ATTR{bridge/stp_state}=="*"', rule_txt)
+        self.assertIn("ethtool -K %k tx off", rule_txt)
+
+        # _migrate_port_to_bridge_live disables bridge TX checksum offload
+        cmds = []
+        with mock.patch.object(Path, "is_dir", lambda p: str(p) == "/sys/class/net/br-lan"), \
+             mock.patch.object(network_mgr, "_run", side_effect=lambda c, **kw: (cmds.append(list(c)), subprocess.CompletedProcess(c, 0, "", ""))[1]):
+            network_mgr._migrate_port_to_bridge_live("br-lan", [], {"name": "br-lan", "mode": "dhcp"}, {})
+        self.assertIn(["ethtool", "-K", "br-lan", "tx", "off"], cmds)
+
+        # renew_dhcp validates DHCP-managed interfaces and rejects static bridges
+        cfg = {
+            "bridges": [
+                {"name": "br-lan", "mode": "dhcp"},
+                {"name": "br-transit", "mode": "static"},
+            ],
+            "vlans": [],
+            "nics": [],
+        }
+        with mock.patch.object(Path, "is_dir", lambda p: str(p) in ("/sys/class/net/br-lan", "/sys/class/net/br-lan/bridge", "/sys/class/net/br-transit")), \
+             mock.patch.object(network_mgr, "load_network_config", return_value=cfg), \
+             mock.patch.object(threading, "Thread") as m_th:
+            res = network_mgr.renew_dhcp("br-lan")
+            self.assertTrue(res["ok"])
+            m_th.assert_called_once()
+            with self.assertRaises(ValueError):
+                network_mgr.renew_dhcp("br-transit")
+
+    # --------------------- Issue 3: appliance-bridge-dhcp-watch script & unit probe logic
+    def test_bridge_dhcp_watch_service_and_probe_logic(self):
+        script = REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-bridge-dhcp-watch.sh"
+        unit = REPO_ROOT / "config/includes.chroot/etc/systemd/system/appliance-bridge-dhcp-watch.service"
+        wants = REPO_ROOT / "config/includes.chroot/etc/systemd/system/multi-user.target.wants/appliance-bridge-dhcp-watch.service"
+
+        self.assertTrue(script.is_file())
+        self.assertTrue(os.access(script, os.X_OK), "appliance-bridge-dhcp-watch.sh must be +x")
+        self.assertTrue(unit.is_file())
+        self.assertTrue(wants.is_symlink())
+        self.assertEqual(os.readlink(wants), "../appliance-bridge-dhcp-watch.service")
+        unit_txt = unit.read_text(encoding="utf-8")
+        self.assertNotIn("LogNamespace=", unit_txt, "must not alter the 9 managed LogNamespace services")
+        self.assertIn("/usr/local/sbin/appliance-bridge-dhcp-watch.sh", unit_txt)
+
+        r_syn = subprocess.run(["bash", "-n", str(script)], capture_output=True, text=True)
+        self.assertEqual(r_syn.returncode, 0, r_syn.stderr)
+
+        # Functional test of --check-bridge with stub ip/ping/networkctl
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            sys_net = root / "sys_net"
+            (sys_net / "br-lan").mkdir(parents=True)
+            (sys_net / "br-lan" / "ifindex").write_text("5\n", encoding="utf-8")
+            lease_dir = root / "leases"
+            lease_dir.mkdir()
+            (lease_dir / "5").write_text("SERVER_ADDRESS=172.16.0.1\nROUTER=172.16.0.1\n", encoding="utf-8")
+            net_json = root / "network.json"
+            net_json.write_text(json.dumps({"bridges": [{"name": "br-lan", "mode": "dhcp"}]}), encoding="utf-8")
+            reconf_log = root / "reconf.log"
+            neigh_log = root / "neigh.log"
+
+            # Stub `ip`
+            (fake_bin / "ip").write_text(
+                "#!/bin/bash\n"
+                "if [ \"$1\" = \"-4\" ] && [ \"$2\" = \"-o\" ]; then\n"
+                "  [ \"${FAKE_HAS_IP:-1}\" = \"1\" ] && echo '5: br-lan inet 172.16.0.148/24 brd 172.16.0.255 scope global dynamic br-lan'\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"$1\" = \"neigh\" ] && [ \"$2\" = \"del\" ]; then\n"
+                "  echo \"$*\" >> \"" + str(neigh_log) + "\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"$1\" = \"neigh\" ] && [ \"$2\" = \"show\" ]; then\n"
+                "  [ \"${FAKE_ARP_OK:-0}\" = \"1\" ] && echo '172.16.0.1 lladdr 52:54:00:b5:b3:e1 REACHABLE'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            (fake_bin / "ping").write_text(
+                "#!/bin/bash\n[ \"${FAKE_PING_OK:-0}\" = \"1\" ] && exit 0 || exit 1\n",
+                encoding="utf-8",
+            )
+            (fake_bin / "networkctl").write_text(
+                "#!/bin/bash\necho \"$*\" >> \"" + str(reconf_log) + "\"\nexit 0\n",
+                encoding="utf-8",
+            )
+            for b in ("ip", "ping", "networkctl"):
+                os.chmod(fake_bin / b, 0o755)
+
+            base_env = {
+                **os.environ,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+                "APPLIANCE_BRIDGE_DHCP_NET_JSON": str(net_json),
+                "APPLIANCE_BRIDGE_DHCP_SYS_NET": str(sys_net),
+                "APPLIANCE_BRIDGE_DHCP_LEASE_DIR": str(lease_dir),
+                "APPLIANCE_BRIDGE_DHCP_COOLDOWN_SEC": "0",
+            }
+
+            # Case 1: old gateway reachable -> evicts stale ARP first, pings OK -> NO reconfigure
+            env1 = {**base_env, "APPLIANCE_BRIDGE_DHCP_STATE_DIR": str(root / "st1"),
+                    "FAKE_HAS_IP": "1", "FAKE_PING_OK": "1", "FAKE_ARP_OK": "0"}
+            r1 = subprocess.run([str(script), "--check-bridge", "br-lan"], env=env1, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            self.assertTrue(neigh_log.is_file(), "must evict stale neighbor entry before probing")
+            self.assertFalse(reconf_log.exists(), "must NOT reconfigure when old DHCP server is still reachable")
+
+            # Case 2: old gateway unreachable -> triggers `networkctl reconfigure br-lan`
+            env2 = {**base_env, "APPLIANCE_BRIDGE_DHCP_STATE_DIR": str(root / "st2"),
+                    "FAKE_HAS_IP": "1", "FAKE_PING_OK": "0", "FAKE_ARP_OK": "0"}
+            r2 = subprocess.run([str(script), "--check-bridge", "br-lan"], env=env2, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertIn("reconfigure br-lan", reconf_log.read_text(encoding="utf-8"))
+
+            # Case 3: bridge has NO global IPv4 -> triggers `networkctl reconfigure br-lan`
+            reconf_log.unlink()
+            env3 = {**base_env, "APPLIANCE_BRIDGE_DHCP_STATE_DIR": str(root / "st3"),
+                    "FAKE_HAS_IP": "0", "FAKE_PING_OK": "0", "FAKE_ARP_OK": "0"}
+            r3 = subprocess.run([str(script), "--check-bridge", "br-lan"], env=env3, capture_output=True, text=True)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertIn("reconfigure br-lan", reconf_log.read_text(encoding="utf-8"))
+
+    # --------------------- Frontend wiring + i18n parity + module boundary
+    def test_frontend_macvtap_transit_and_dhcp_renew_wiring(self):
+        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
+        for tok in (
+            "macvtap_nic_details", "NIC_IN_BRIDGE", "force_detach_bridge",
+            "window._openConfirm", "quickTransitExists", "net_transit_exists",
+            "window._renewDhcp", "/api/network/dhcp-renew",
+        ):
+            self.assertIn(tok, js, f"app.js missing {tok}")
+        for key in (
+            "nic_in_bridge_title", "nic_in_bridge_msg", "nic_in_bridge_confirm",
+            "nic_in_bridge_active_err", "net_transit_exists",
+        ):
+            self.assertIn(f"{key}:", i18n, f"i18n.js missing {key}")
 
 
 if __name__ == "__main__":

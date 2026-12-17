@@ -267,7 +267,7 @@
     const existing = Array.from(stack.children).find((el) => el.dataset.toastText === msg && !el.classList.contains("is-leaving"));
     if (existing) {
       if (!existing.classList.contains(typeCls)) {
-        existing.classList.remove("ok", "err", "warn");
+        existing.classList.remove("ok", "err", "warn", "info");
         existing.classList.add(typeCls);
       }
       clearTimeout(_toastTimers.get(existing));
@@ -1475,6 +1475,9 @@
       requestAnimationFrame(() => { try { focusEl.focus({ preventScroll: true }); } catch (_) {} });
     });
   }
+  // Global handle for feature handlers that need the unified confirmation dialog
+  // (e.g. the macvtap bridge-detach flow in the VM NIC manager).
+  window._openConfirm = confirmAction;
 
   /**
    * promptAction({ title?, message?, label?, value?, placeholder?, confirmText?, cancelText? })
@@ -1673,17 +1676,35 @@
       }
 
       const ipStr = (i.ipv4 && i.ipv4.length) ? i.ipv4.join(", ") : "-";
+      // Manual DHCP renewal entry point for every DHCP-managed interface
+      // (bridge / unbound VLAN / host-direct physical NIC).
+      let isDhcpRenewable = false;
+      if (i.kind === "bridge") {
+        isDhcpRenewable = String((cfgBrMap[i.name] || {}).mode || "") === "dhcp";
+      } else if (i.kind === "vlan") {
+        const cvRenew = cfgVlanMap[i.name] || {};
+        isDhcpRenewable = !cvRenew.bridge && String(cvRenew.mode || "") === "dhcp";
+      } else if (i.kind === "physical") {
+        const cnRenew = cfgNicMap[i.name] || {};
+        isDhcpRenewable = cnRenew.role === "host-direct" && String(cnRenew.mode || "") === "dhcp";
+      }
+      const dhcpRenewBtn = isDhcpRenewable
+        ? `<button class="btn btn-secondary btn-sm" onclick="window._renewDhcp('${escJsStr(i.name)}')">${L("重新获取 DHCP", "Renew DHCP")}</button>`
+        : "";
       let actions = "";
       if (i.kind === "physical") {
         actions = `
+          ${dhcpRenewBtn}
           <button class="btn btn-secondary btn-sm" onclick="window._editPhys('${escJsStr(i.name)}')">${L("编辑", "Edit")}</button>
           <button class="btn btn-secondary btn-sm" onclick="window._openEthtool('${escJsStr(i.name)}')">${L("硬件", "Hardware")}</button>`;
       } else if (i.kind === "bridge") {
         actions = `
+          ${dhcpRenewBtn}
           <button class="btn btn-secondary btn-sm" onclick="window._editBridge('${escJsStr(i.name)}')">${L("编辑", "Edit")}</button>
           <button class="btn btn-danger btn-sm" onclick="window._delBridgeLive('${escJsStr(i.name)}')">${L("删除", "Delete")}</button>`;
       } else if (i.kind === "vlan") {
         actions = `
+          ${dhcpRenewBtn}
           <button class="btn btn-secondary btn-sm" onclick="window._editVlan('${escJsStr(i.name)}')">${L("编辑", "Edit")}</button>
           <button class="btn btn-danger btn-sm" onclick="window._delVlanLive('${escJsStr(i.name)}')">${L("删除", "Delete")}</button>`;
       } else if (i.kind === "wireguard") {
@@ -1746,7 +1767,20 @@
     });
 
     $("ifaceTableBody").innerHTML = rows.join("") || `<tr><td colspan="5" class="muted">${L("未检测到网络接口。", "No network interfaces found.")}</td></tr>`;
+    updateQuickTransitButton();
   }
+
+  window._renewDhcp = async (iface) => {
+    hideAlert("netMsg");
+    try {
+      const res = await api("/api/network/dhcp-renew", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ iface })
+      });
+      showAlert("netMsg", "ok", res.message || L("已触发 DHCP 重新获取。", "DHCP renewal triggered."));
+      setTimeout(() => { loadNetwork(); refreshOverview(); }, 2500);
+    } catch (e) { showAlert("netMsg", "err", e.message); }
+  };
 
   async function loadNetwork() {
     try {
@@ -1822,20 +1856,61 @@
     finally { btn.disabled = false; }
   });
   window._delBridgeLive = async (name) => {
-    if (!(await confirmAction({
-      message: { zh: `删除网桥「${name}」？其成员网卡将回退为宿主机直连 DHCP。`, en: `Delete bridge '${name}'? Member NICs will revert to host-direct DHCP.` },
-      confirmText: { zh: "删除", en: "Delete" },
+    let usage = null;
+    try { usage = await api(`/api/network/bridge-usage?name=${encodeURIComponent(name)}`); } catch (_) { usage = null; }
+    const occupied = Boolean(usage && usage.in_use);
+    if (occupied) {
+      const lines = [];
+      const push = (label, items) => { if (items && items.length) lines.push(`${label}: ${items.join(", ")}`); };
+      push(t("bridge_usage_vms"), (usage.vm_nics || []).map((v) => {
+        const nm = v.vm || "?";
+        const meta = [v.state, v.mac].filter(Boolean).join(" · ");
+        return meta ? `${nm} (${meta})` : nm;
+      }));
+      push(t("bridge_usage_vlans"), usage.vlans || []);
+      push(t("bridge_usage_vports"), usage.live_virtual_ports || []);
+      push(t("bridge_usage_services"), usage.service_refs || []);
+      push(t("bridge_usage_members"), usage.member_nics || []);
+      if (!(await confirmAction({
+        title: t("bridge_del_inuse_title"),
+        message: tf("bridge_del_inuse_msg", { name, items: lines.join("\n") }),
+        confirmText: t("bridge_del_inuse_confirm"),
+        danger: true,
+      }))) return;
+    } else if (!(await confirmAction({
+      title: t("bridge_del_title"),
+      message: tf("bridge_del_msg", { name }),
+      confirmText: t("bridge_del_confirm"),
+      danger: true,
     }))) return;
     hideAlert("netMsg");
+    const forceCleanup = Boolean(usage && ((usage.vm_nics || []).length || (usage.vlans || []).length));
     try {
       const res = await api("/api/network/bridge-delete", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, safe_mode: true })
+        body: JSON.stringify({ name, safe_mode: true, force_cleanup: forceCleanup })
       });
-      showAlert("netMsg", "ok", res.message || `Deleted ${name}`);
+      const details = [];
+      if (res.detached_vms && res.detached_vms.length) {
+        details.push(L(`已卸载 VM 桥接网卡：${res.detached_vms.join(", ")}`, `Detached VM bridge vNICs: ${res.detached_vms.join(", ")}`));
+      }
+      if (res.detached_vlans && res.detached_vlans.length) {
+        details.push(L(`已解绑 VLAN：${res.detached_vlans.join(", ")}`, `Unbound VLANs: ${res.detached_vlans.join(", ")}`));
+      }
+      if (res.warnings && res.warnings.length) {
+        details.push(L("部分操作未完成：", "Some steps did not complete: ") + res.warnings.join("; "));
+      }
+      showAlert("netMsg", "ok", (res.message || `Deleted ${name}`) + (details.length ? "\n" + details.join("\n") : ""));
       if (res.safe_mode) updateRollbackBanner({ pending: true, remaining_sec: res.rollback_sec });
-      setTimeout(() => { loadNetwork(); refreshOverview(); }, 2200);
-    } catch (e) { showAlert("netMsg", "err", e.message); }
+      const vmTouched = Boolean(res.detached_vms && res.detached_vms.length);
+      setTimeout(() => { loadNetwork(); refreshOverview(); if (vmTouched) loadVms(); }, 2200);
+    } catch (e) {
+      if (e && e.status === 409) {
+        showAlert("netMsg", "err", L("网桥占用状态已变化，请刷新接口列表后重试删除。", "Bridge occupancy changed; refresh the interface list and retry deletion."));
+      } else {
+        showAlert("netMsg", "err", e.message);
+      }
+    }
   };
 
   // --- VLAN Modal ---
@@ -1977,46 +2052,36 @@
     } catch (e) { showAlert("netMsg", "err", e.message); }
   });
 
-  // --- Presets ---
-  $("btnPresetDualMacvtap").addEventListener("click", async () => {
-    if (!(await confirmAction({
-      title: { zh: "应用双网卡旁路由预设", en: "Apply Dual-NIC Side-Router preset" },
-      message: { zh: "第一块网卡 -> macvtap-wan，第二块网卡 -> br-lan DHCP，并创建内部 br-transit 10.254.0.2/30？", en: "Apply preset (1st NIC -> macvtap-wan, 2nd NIC -> br-lan DHCP, + internal br-transit 10.254.0.2/30)?" },
-      confirmText: { zh: "应用", en: "Apply" },
-      danger: false,
-    }))) return;
-    hideAlert("netMsg");
-    const phys = (netState.interfaces || []).filter((i) => i.kind === "physical");
-    const payload = {
-      schema_version: 2,
-      nics: phys.map((p, idx) => ({
-        bdf: p.bdf || "", iface: p.name, mac: p.mac || "",
-        role: idx === 0 ? "macvtap-wan" : (idx === 1 ? "bridge-member" : "unassigned"),
-        bridge: idx === 1 ? "br-lan" : "", mode: "none", address: "", gateway: "", dns: ""
-      })),
-      bridges: [
-        { name: "br-lan", internal: false, vlan_filtering: false, mode: "dhcp", address: "", gateway: "", dns: "" },
-        { name: "br-transit", internal: true, vlan_filtering: false, mode: "static", address: "10.254.0.2/30", gateway: "", dns: "" }
-      ],
-      vlans: [], extra_vfio_bdfs: [], safe_mode: true
-    };
-    try {
-      const res = await api("/api/network/apply", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
-      });
-      showAlert("netMsg", "ok", res.message);
-      if (res.safe_mode) updateRollbackBanner({ pending: true, remaining_sec: res.rollback_sec });
-      setTimeout(() => { loadNetwork(); refreshOverview(); }, 2500);
-    } catch (e) { showAlert("netMsg", "err", e.message); }
-  });
+  function quickTransitExists() {
+    const cfgBrs = (netState.config && netState.config.bridges) || [];
+    if (cfgBrs.some((b) => b && b.name === "br-transit")) return true;
+    return (netState.interfaces || []).some((i) => i && i.kind === "bridge" && i.name === "br-transit");
+  }
+  function updateQuickTransitButton() {
+    const btn = $("btnQuickTransit");
+    if (!btn) return;
+    if (quickTransitExists()) {
+      btn.title = L("br-transit（10.254.0.2/30）已存在，无需重复创建。", "br-transit (10.254.0.2/30) already exists; no duplicate creation needed.");
+    } else {
+      btn.removeAttribute("title");
+    }
+  }
 
   $("btnQuickTransit").addEventListener("click", async () => {
     hideAlert("netMsg");
+    if (quickTransitExists()) {
+      showAlert("netMsg", "info", t("net_transit_exists"));
+      return;
+    }
     try {
       const res = await api("/api/network/bridge-add", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: "br-transit", ports: [], internal: true, mode: "static", address: "10.254.0.2/30", safe_mode: false })
       });
+      if (res && res.unchanged) {
+        showAlert("netMsg", "info", t("net_transit_exists"));
+        return;
+      }
       showAlert("netMsg", "ok", res.message || "Internal br-transit (10.254.0.2/30) created.");
       setTimeout(() => { loadNetwork(); refreshOverview(); }, 2000);
     } catch (e) { showAlert("netMsg", "err", e.message); }
@@ -11201,9 +11266,23 @@
   let currentNicMgrVm = "";
   function populateAttTarget() {
     const isDirect = $("vmAttType").value === "direct";
-    const items = isDirect ? (vmState.macvtap_nics || vmState.physical_nics || []) : (vmState.bridges || []);
-    $("vmAttTarget").innerHTML = items.map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join("")
-      || `<option value="">-- ${isDirect ? "No physical NIC / VLAN" : "No bridge (create one first)"} --</option>`;
+    const targetEl = $("vmAttTarget");
+    if (isDirect) {
+      // Annotate bridge-enslaved physical NICs so the macvtap conflict is visible
+      // before submitting (option.value stays the bare interface name).
+      const details = (vmState.macvtap_nic_details && vmState.macvtap_nic_details.length)
+        ? vmState.macvtap_nic_details
+        : (vmState.macvtap_nics || vmState.physical_nics || []).map((x) => ({ name: x, bridge: "" }));
+      targetEl.innerHTML = details.map((d) => {
+        const nm = d.name || d;
+        const label = d.bridge ? `${nm} (${d.bridge})` : nm;
+        return `<option value="${esc(nm)}">${esc(label)}</option>`;
+      }).join("") || `<option value="">-- No physical NIC / VLAN --</option>`;
+      return;
+    }
+    const items = vmState.bridges || [];
+    targetEl.innerHTML = items.map((x) => `<option value="${esc(x)}">${esc(x)}</option>`).join("")
+      || `<option value="">-- No bridge (create one first) --</option>`;
   }
   function renderVmNicMgrTable() {
     const vm = (vmState.vms || []).find((x) => x.name === currentNicMgrVm);
@@ -11247,17 +11326,44 @@
   $("btnCloseNicMgr").addEventListener("click", window._closeAllModals);
   $("btnVmAttachNic").addEventListener("click", async () => {
     hideAlert("vmNicMgrMsg");
-    try {
+    const doAttach = async (forceDetach) => {
       const r = await api("/api/vms/nic-attach", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           name: currentNicMgrVm, type: $("vmAttType").value,
-          target: $("vmAttTarget").value, model: $("vmAttModel").value, mode: $("vmAttMode").value
+          target: $("vmAttTarget").value, model: $("vmAttModel").value, mode: $("vmAttMode").value,
+          ...(forceDetach ? { force_detach_bridge: true } : {})
         })
       });
       showAlert("vmNicMgrMsg", "ok", r.message);
       await loadVms(); renderVmNicMgrTable();
-    } catch (e) { showAlert("vmNicMgrMsg", "err", e.message); }
+      if (forceDetach) loadNetwork();
+    };
+    try {
+      await doAttach(false);
+    } catch (e) {
+      if (e && e.status === 409 && e.data && e.data.code === "NIC_IN_BRIDGE") {
+        const iface = e.data.iface || $("vmAttTarget").value;
+        const br = e.data.bridge || "";
+        if (e.data.is_active_mgmt) {
+          showAlert("vmNicMgrMsg", "err", tf("nic_in_bridge_active_err", { iface, bridge: br }));
+          return;
+        }
+        const ok = await window._openConfirm({
+          title: t("nic_in_bridge_title"),
+          message: tf("nic_in_bridge_msg", { iface, bridge: br }),
+          confirmText: t("nic_in_bridge_confirm"),
+          danger: false,
+        });
+        openModal("vmNicMgrCard");
+        if (!ok) return;
+        try {
+          await doAttach(true);
+        } catch (e2) { showAlert("vmNicMgrMsg", "err", e2.message); }
+        return;
+      }
+      showAlert("vmNicMgrMsg", "err", e.message);
+    }
   });
 
   window._openVmConsole = (name) => openTerminalModal(`/ws/terminal/vm/${encodeURIComponent(name)}`);
