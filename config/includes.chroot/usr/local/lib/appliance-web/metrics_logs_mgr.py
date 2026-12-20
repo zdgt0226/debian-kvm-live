@@ -8,6 +8,8 @@ On-demand system telemetry, side-router pipeline diagnostics & systemd-journald 
 import glob
 import json
 import os
+import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -104,12 +106,147 @@ def read_uptime_sec():
         return 0
 
 
-def read_storage_stats():
-    """Read RAM overlay (/) and /run/vm tmpfs stats directly via os.statvfs (zero blkid/findmnt polling)."""
+def _used_pct_warn_level(used_pct) -> str:
+    """M3 water-level grading: >= 90% crit, >= 80% warn, else ok."""
+    try:
+        pct = float(used_pct)
+    except (TypeError, ValueError):
+        return "ok"
+    if pct >= 90:
+        return "crit"
+    if pct >= 80:
+        return "warn"
+    return "ok"
+
+
+SMART_CACHE_TTL_SEC = 600
+_SMART_CACHE = {"ts": 0.0, "data": None}
+# Overridable so unit tests can point the SMART probe at a temp by-label symlink.
+PERSIST_BY_LABEL = Path("/dev/disk/by-label/persistence")
+
+
+def _parent_block_device(resolved_dev: str) -> str:
+    """Map a partition device path to its parent block device (/dev/sda3 -> /dev/sda, /dev/nvme0n1p3 -> /dev/nvme0n1)."""
+    base = os.path.basename(str(resolved_dev or ""))
+    parent = re.sub(r"p?\d+$", "", base)
+    return f"/dev/{parent}" if parent and parent != base else str(resolved_dev or "")
+
+
+def _read_sysfs_first_line(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="ignore").strip().splitlines()[0].strip() if path.is_file() else ""
+    except OSError:
+        return ""
+
+
+def read_disk_smart_health(force: bool = False) -> dict:
+    """M3: S.M.A.R.T. health of the persistence disk's parent device.
+
+    600 s in-memory cache; degrades gracefully when smartctl is absent or the
+    device (e.g. a plain USB stick) does not support SMART. Never mounts anything.
+    """
+    now = time.monotonic()
+    if not force and _SMART_CACHE["data"] is not None and (now - _SMART_CACHE["ts"]) < SMART_CACHE_TTL_SEC:
+        return dict(_SMART_CACHE["data"])
+
+    by_label = PERSIST_BY_LABEL
+    resolved = ""
+    if by_label.exists():
+        try:
+            resolved = str(by_label.resolve())
+        except OSError:
+            resolved = str(by_label)
+    if not resolved:
+        out = {"available": False, "status": "unavailable", "device": "", "model": "", "vendor": "", "reason": "persistence device not found"}
+        _SMART_CACHE.update({"ts": now, "data": out})
+        return dict(out)
+
+    dev = _parent_block_device(resolved)
+    bdir = Path("/sys/block") / os.path.basename(dev) / "device"
+    model = _read_sysfs_first_line(bdir / "model")
+    vendor = _read_sysfs_first_line(bdir / "vendor")
+
+    smartctl = shutil.which("smartctl")
+    if not smartctl:
+        out = {"available": False, "status": "unavailable", "device": dev, "model": model, "vendor": vendor, "reason": "smartctl not installed"}
+        _SMART_CACHE.update({"ts": now, "data": out})
+        return dict(out)
+
+    try:
+        r = subprocess.run([smartctl, "-H", "-A", "-j", dev], text=True, capture_output=True, timeout=4)
+    except Exception as exc:
+        out = {"available": False, "status": "unavailable", "device": dev, "model": model, "vendor": vendor, "reason": f"smartctl error: {exc}"}
+        _SMART_CACHE.update({"ts": now, "data": out})
+        return dict(out)
+
+    data = {}
+    try:
+        parsed = json.loads(r.stdout)
+        if isinstance(parsed, dict):
+            data = parsed
+    except Exception:
+        data = {}
+    if not data:
+        out = {
+            "available": False,
+            "status": "unavailable",
+            "device": dev,
+            "model": model,
+            "vendor": vendor,
+            "reason": (r.stderr or r.stdout or f"smartctl exit {r.returncode}").strip()[:200] or "SMART unsupported",
+        }
+        _SMART_CACHE.update({"ts": now, "data": out})
+        return dict(out)
+
+    passed = bool((data.get("smart_status") or {}).get("passed"))
+    temperature_c = None
+    temp = data.get("temperature")
+    if isinstance(temp, dict) and temp.get("current") is not None:
+        try:
+            temperature_c = float(temp["current"])
+        except (TypeError, ValueError):
+            temperature_c = None
+    power_on_hours = None
+    for src in (data, data.get("nvme_smart_health_information_log")):
+        if isinstance(src, dict) and src.get("power_on_hours") is not None:
+            try:
+                power_on_hours = int(src["power_on_hours"])
+                break
+            except (TypeError, ValueError):
+                power_on_hours = None
+    wear_pct = None
+    nvme_log = data.get("nvme_smart_health_information_log")
+    if isinstance(nvme_log, dict) and nvme_log.get("percentage_used") is not None:
+        try:
+            wear_pct = int(nvme_log["percentage_used"])
+        except (TypeError, ValueError):
+            wear_pct = None
+
     out = {
-        "overlay": {"mounted": False, "used_mb": 0, "avail_mb": 0, "total_mb": 0, "used_pct": 0.0},
-        "ram_vm": {"mounted": False, "used_mb": 0, "avail_mb": 0, "total_mb": 0, "used_pct": 0.0},
-        "persistence": {"mounted": False, "device": "", "mountpoint": "", "used_mb": 0, "avail_mb": 0, "total_mb": 0, "used_pct": 0.0},
+        "available": True,
+        "status": "passed" if passed else "failed",
+        "device": dev,
+        "model": model or str(data.get("model_name") or ""),
+        "vendor": vendor,
+        "temperature_c": temperature_c,
+        "power_on_hours": power_on_hours,
+        "wear_pct": wear_pct,
+        "reason": "" if passed else str((data.get("smart_status") or {}).get("failed_status") or ""),
+    }
+    _SMART_CACHE.update({"ts": now, "data": out})
+    return dict(out)
+
+
+def read_storage_stats(force_smart: bool = False):
+    """Read RAM overlay (/) and /run/vm tmpfs stats directly via os.statvfs (zero blkid/findmnt polling).
+
+    M3: P3 usage is merged from the volatile /run cache written by
+    persistence_mgr.mount_persistence() — the USB stick is NEVER mounted here.
+    """
+    out = {
+        "overlay": {"mounted": False, "used_mb": 0, "avail_mb": 0, "total_mb": 0, "used_pct": 0.0, "warn_level": "ok", "cached": False},
+        "ram_vm": {"mounted": False, "used_mb": 0, "avail_mb": 0, "total_mb": 0, "used_pct": 0.0, "warn_level": "ok", "cached": False},
+        "persistence": {"mounted": False, "device": "", "mountpoint": "", "used_mb": 0, "avail_mb": 0, "total_mb": 0, "used_pct": 0.0, "warn_level": "ok", "cached": False},
     }
     for key, path in (("overlay", "/"), ("ram_vm", "/run/vm")):
         if os.path.isdir(path):
@@ -118,12 +255,15 @@ def read_storage_stats():
                 total = st.f_blocks * st.f_frsize
                 avail = st.f_bavail * st.f_frsize
                 used = max(0, total - st.f_bfree * st.f_frsize)
+                pct = round((used / total) * 100.0, 1) if total else 0.0
                 out[key] = {
                     "mounted": True,
                     "used_mb": round(used / (1024 * 1024), 1),
                     "avail_mb": round(avail / (1024 * 1024), 1),
                     "total_mb": round(total / (1024 * 1024), 1),
-                    "used_pct": round((used / total) * 100.0, 1) if total else 0.0,
+                    "used_pct": pct,
+                    "warn_level": _used_pct_warn_level(pct),
+                    "cached": False,
                 }
             except OSError:
                 pass
@@ -149,6 +289,23 @@ def read_storage_stats():
     out["persistence"]["device"] = dev_path
     out["persistence"]["mountpoint"] = mounted_at
     out["persistence"]["mounted"] = bool(mounted_at)
+
+    # M3: merge the volatile P3 usage cache (written only while mount_persistence()
+    # legitimately has the stick mounted) — never trigger a mount from here.
+    try:
+        if persistence_mgr.P3_USAGE_CACHE_FILE.is_file():
+            raw = json.loads(persistence_mgr.P3_USAGE_CACHE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for k in ("used_mb", "avail_mb", "total_mb", "used_pct"):
+                    if k in raw:
+                        out["persistence"][k] = raw[k]
+                out["persistence"]["cached"] = True
+                out["persistence"]["cache_updated_at"] = str(raw.get("updated_at") or "")
+    except Exception:
+        pass
+    out["persistence"]["warn_level"] = _used_pct_warn_level(out["persistence"].get("used_pct"))
+
+    out["smart"] = read_disk_smart_health(force=force_smart)
     return out
 
 

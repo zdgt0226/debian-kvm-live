@@ -28,7 +28,10 @@ import zlib
 from pathlib import Path
 
 import appinfo
+import applog
 import persistence_mgr
+
+log = applog.get_logger(__name__)
 
 BOOT_LABEL = "APPLIANCE"
 BOOT_MOUNT_DIR = Path("/run/appliance-boot-mnt")
@@ -48,6 +51,40 @@ OTA_BUILTIN_PUBKEY_PATH = Path("/usr/share/appliance/ota-pubkey.pem")
 OTA_PUBKEY_PATH = Path("/etc/appliance/ota-pubkey.pem")
 _PUBKEY_PEM_RE = re.compile(r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", re.DOTALL)
 MAX_OTA_STREAM_BYTES = 2 * 1024 * 1024 * 1024  # 2 GiB compressed upload cap
+
+
+class DowngradeRequiredError(ValueError):
+    """M3: OTA target firmware is older than the running version.
+
+    Raised fail-closed before any slot replacement or grubenv write unless the
+    caller explicitly opts into `allow_downgrade` (Web UI asks for confirmation).
+    """
+
+    def __init__(self, message: str, current_version: str = "", target_version: str = ""):
+        super().__init__(message)
+        self.current_version = str(current_version or "")
+        self.target_version = str(target_version or "")
+
+
+_VER_DIGITS_RE = re.compile(r"\d+")
+
+
+def compare_versions(target_ver: str, current_ver: str):
+    """Compare semantic versions numerically: -1 (downgrade), 0 (same), 1 (upgrade), None (unparseable, e.g. 'unknown')."""
+    def _nums(raw):
+        return [int(x) for x in _VER_DIGITS_RE.findall(str(raw or ""))]
+
+    t, c = _nums(target_ver), _nums(current_ver)
+    if not t or not c:
+        return None
+    width = max(len(t), len(c))
+    t += [0] * (width - len(t))
+    c += [0] * (width - len(c))
+    if t < c:
+        return -1
+    if t > c:
+        return 1
+    return 0
 
 _OTA_LOCK = threading.Lock()
 _OTA_STATE = {
@@ -223,11 +260,24 @@ def mount_boot_partition(mode: str = "ro", device: str = ""):
     finally:
         if mode == "rw":
             os.sync()
+        unmounted = False
         for _ in range(5):
             um = _run(["umount", str(BOOT_MOUNT_DIR)], timeout=15)
             if um.returncode == 0:
+                unmounted = True
                 break
             time.sleep(0.3)
+        # Audit A-09: same lazy-unmount fallback as persistence_mgr.mount_persistence
+        # — a stuck kernel thread must not leave the boot partition mounted
+        # forever (blocks the next OTA / slot inspection).
+        if not unmounted:
+            log.warning(
+                "boot mount still busy after 5 umount attempts; falling back to lazy unmount of %s",
+                BOOT_MOUNT_DIR,
+            )
+            lu = _run(["umount", "-l", str(BOOT_MOUNT_DIR)], timeout=15)
+            if lu.returncode != 0:
+                log.error("lazy unmount of %s failed: %s", BOOT_MOUNT_DIR, (lu.stderr or "").strip())
 
 
 # ==============================================================================
@@ -719,7 +769,7 @@ def _decode_fat32_dir_entries(data: bytes) -> list:
     return entries
 
 
-def extract_slot_a_from_unified_stream(raw_stream, dest_dir: Path, total_bytes: int = 0, on_progress=None, on_stage=None, allow_unsigned: bool = False) -> dict:
+def extract_slot_a_from_unified_stream(raw_stream, dest_dir: Path, total_bytes: int = 0, on_progress=None, on_stage=None, allow_unsigned: bool = False, allow_downgrade: bool = False) -> dict:
     """
     Stream-extract `/slots/a/{vmlinuz, initrd.img, filesystem.squashfs, slot.cfg, build-info.json, manifest.sha256}`
     directly from a unified GPT+FAT32 disk image stream (.img / .img.gz / .img.xz / .img.zst) into `dest_dir`
@@ -959,9 +1009,22 @@ def extract_slot_a_from_unified_stream(raw_stream, dest_dir: Path, total_bytes: 
                 f"Firmware requires disk layout v{img_layout} (host supports v{CURRENT_LAYOUT_VERSION}); full disk re-flash is required."
             )
 
+        # M3: fail-closed version downgrade gate — raised before the caller
+        # replaces the standby slot or writes grubenv Try-Once.
+        target_ver = str(build_info.get("version") or "unknown")
+        current_ver = appinfo.get_raw_version()
+        is_downgrade = compare_versions(target_ver, current_ver) == -1
+        if is_downgrade and not allow_downgrade:
+            raise DowngradeRequiredError(
+                f"Target firmware {target_ver} is older than running {current_ver}; explicit downgrade confirmation is required.",
+                current_version=current_ver,
+                target_version=target_ver,
+            )
+
         return {
             "ok": True,
             "version": str(build_info.get("version") or "unknown"),
+            "is_downgrade": is_downgrade,
             "kernel": str(build_info.get("kernel") or ""),
             "built_at": str(build_info.get("built_at") or ""),
             "layout_version": img_layout,
@@ -982,7 +1045,7 @@ def extract_slot_a_from_unified_stream(raw_stream, dest_dir: Path, total_bytes: 
 # High-Level OTA Actions (Stream Upload, URL Pull, Confirm, Switch Slot)
 # ==============================================================================
 
-def install_ota_from_stream(raw_stream, total_bytes: int = 0, source_label: str = "upload", allow_unsigned: bool = False) -> dict:
+def install_ota_from_stream(raw_stream, total_bytes: int = 0, source_label: str = "upload", allow_unsigned: bool = False, allow_downgrade: bool = False) -> dict:
     boot_dev = find_boot_device()
     if not boot_dev:
         raise RuntimeError(
@@ -1032,15 +1095,17 @@ def install_ota_from_stream(raw_stream, total_bytes: int = 0, source_label: str 
                 if staging_dir.exists():
                     shutil.rmtree(staging_dir, ignore_errors=True)
                 # Staging is extracted before the old target slot is deleted.
-                if free_mb < 380:
+                # Audit A-24: 380 -> 420 MiB headroom (vmlinuz+initrd+squashfs
+                # staging plus FAT32 cluster slack on larger firmware builds).
+                if free_mb < 420:
                     raise RuntimeError(
-                        f"Insufficient free space on {dev} ({BOOT_LABEL}): {free_mb} MiB free, need >= 380 MiB for atomic staging."
+                        f"Insufficient free space on {dev} ({BOOT_LABEL}): {free_mb} MiB free, need >= 420 MiB for atomic staging."
                     )
 
                 try:
                     info = extract_slot_a_from_unified_stream(
                         raw_stream, staging_dir, total_bytes=total_bytes, on_progress=_prog, on_stage=_stage,
-                        allow_unsigned=allow_unsigned,
+                        allow_unsigned=allow_unsigned, allow_downgrade=allow_downgrade,
                     )
                 except Exception:
                     shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1087,6 +1152,7 @@ def install_ota_from_stream(raw_stream, total_bytes: int = 0, source_label: str 
             "kernel": info["kernel"],
             "built_at": info["built_at"],
             "files": info["files"],
+            "is_downgrade": bool(info.get("is_downgrade")),
             "message": msg,
         }
     except Exception as exc:
@@ -1149,7 +1215,7 @@ class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def install_ota_from_url_async(url: str, allow_insecure_url: bool = False, allow_unsigned: bool = False) -> dict:
+def install_ota_from_url_async(url: str, allow_insecure_url: bool = False, allow_unsigned: bool = False, allow_downgrade: bool = False) -> dict:
     clean_url = str(url or "").strip()
     if not re.match(r"^https?://\S+$", clean_url):
         raise ValueError("URL must start with http:// or https://")
@@ -1167,7 +1233,18 @@ def install_ota_from_url_async(url: str, allow_insecure_url: bool = False, allow
             opener = urllib.request.build_opener(_SafeRedirectHandler(allow_insecure=allow_insecure_url))
             with opener.open(req, timeout=300) as resp:
                 cl = int(resp.headers.get("Content-Length") or 0)
-                install_ota_from_stream(resp, total_bytes=cl, source_label="url", allow_unsigned=allow_unsigned)
+                install_ota_from_stream(resp, total_bytes=cl, source_label="url", allow_unsigned=allow_unsigned, allow_downgrade=allow_downgrade)
+        except DowngradeRequiredError as exc:
+            # M3: surface the downgrade confirmation requirement to the UI poller.
+            _set_ota_state(
+                running=False,
+                state="error",
+                phase="error",
+                message=f"URL OTA failed: {exc}",
+                error_code="DOWNGRADE_CONFIRM_REQUIRED",
+                current_version=exc.current_version,
+                target_version=exc.target_version,
+            )
         except Exception as exc:
             _set_ota_state(running=False, state="error", phase="error", message=f"URL OTA failed: {exc}")
 
@@ -1178,7 +1255,7 @@ def install_ota_from_url_async(url: str, allow_insecure_url: bool = False, allow
 def confirm_current_slot() -> dict:
     boot_dev = find_boot_device()
     if not boot_dev:
-        return {"ok": True, "changed": False, "message": "No APPLIANCE boot partition (legacy ISO); skipped."}
+        return {"ok": True, "changed": False, "rolled_back": False, "message": "No APPLIANCE boot partition (legacy ISO); skipped."}
     running = get_running_slot() or "a"
     with persistence_mgr.appliance_lock():
         # Audit E-01 (was P2-2): read grubenv READ-ONLY first. The steady-state
@@ -1189,11 +1266,19 @@ def confirm_current_slot() -> dict:
             ge_path = mnt / "boot" / "grub" / "grubenv"
             ge = parse_grubenv(ge_path.read_bytes()) if ge_path.is_file() else {}
             if ge.get("active_slot") == running and ge.get("boot_ok") == "1" and not ge.get("try_slot"):
-                return {"ok": True, "changed": False, "active_slot": running, "message": f"Slot {running.upper()} already confirmed."}
+                return {"ok": True, "changed": False, "active_slot": running, "rolled_back": False, "message": f"Slot {running.upper()} already confirmed."}
         # Only an actual promotion needs the read-write mount (+ fsck.vfat).
         with mount_boot_partition("rw", device=boot_dev) as (mnt, dev):
             ge_path = mnt / "boot" / "grub" / "grubenv"
             ge = parse_grubenv(ge_path.read_bytes()) if ge_path.is_file() else {}
+            # M2: GRUB clears try_slot when arming a Try-Once boot, so a failed
+            # new-slot boot lands back on active_slot with boot_ok still "0" —
+            # that combination means GRUB already rolled back to the golden slot.
+            rolled_back = bool(
+                ge.get("boot_ok") == "0"
+                and running == ge.get("active_slot")
+                and not ge.get("try_slot")
+            )
             ge["active_slot"] = running
             ge["try_slot"] = ""
             ge["boot_ok"] = "1"
@@ -1203,6 +1288,7 @@ def confirm_current_slot() -> dict:
         "ok": True,
         "changed": True,
         "active_slot": running,
+        "rolled_back": rolled_back,
         "message": f"Confirmed Slot {running.upper()} as permanent active boot slot on {dev}.",
     }
 

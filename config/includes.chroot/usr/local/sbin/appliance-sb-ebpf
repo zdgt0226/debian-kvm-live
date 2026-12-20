@@ -560,7 +560,9 @@ def do_reconcile() -> dict:
         except Exception:
             st = {}
     current = [str(d) for d in (st.get("ifaces") or [])]
-    if target and target != current:
+    # Audit B-17: compare as SETS — a pure reordering of the same iface list
+    # must only refresh LPM maps, never trigger a full detach/reattach cycle.
+    if target and set(target) != set(current):
         out = do_up()
         return {"ok": True, "active": True, "changed": True, "ifaces": list(out.get("ifaces") or [])}
     info = do_reload_maps()

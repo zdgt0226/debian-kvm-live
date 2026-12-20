@@ -33,9 +33,17 @@ def load_wg_config():
     return {"interfaces": []}
 
 def save_wg_json(data):
+    # Audit A-19: crash-safe atomic write — tmp + fsync + chmod 0600 + replace
+    # (WireGuard configs hold private keys, so they must never land partially
+    # or world-readable).
     wg_common.APP_CONF_DIR.mkdir(parents=True, exist_ok=True)
-    WG_JSON.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.chmod(WG_JSON, 0o600)
+    tmp = WG_JSON.with_suffix(WG_JSON.suffix + ".tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+        f.flush()
+        os.fsync(f.fileno())
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, WG_JSON)
 
 def _sync_wg_autostart(data: dict):
     auto = persistence_mgr.load_autostart()
@@ -231,6 +239,10 @@ def upsert_wg_interface(payload: dict):
     }
 
     with wg_common._config_lock():
+        # M4 (If-Match): reject stale interface snapshots before writing;
+        # "revision" is transport-only and never lands in wireguard.json
+        # (entry below is rebuilt from explicit fields).
+        persistence_mgr.check_expected_revision(WG_JSON, payload.get("revision"), "wireguard")
         data = load_wg_config()
         ifaces = [x for x in data["interfaces"] if x.get("name") != name]
         ifaces.append(entry)
@@ -282,7 +294,7 @@ def get_wg_overview():
             for p in iface.get("peers", [])
         ]
         out.append({**iface, "up": bool(live.get("up", False)), "peers": enriched_peers})
-    return {"interfaces": out}
+    return {"interfaces": out, "revision": persistence_mgr.config_file_revision(WG_JSON)}
 
 def build_peer_client_conf(iface_name: str, peer_index: int, endpoint_host: str, dns_ip: str = ""):
     data = load_wg_config()

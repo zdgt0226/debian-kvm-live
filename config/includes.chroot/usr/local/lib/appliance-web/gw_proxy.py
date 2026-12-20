@@ -66,19 +66,26 @@ def save_proxy_config(engine: str, content: str) -> dict:
         json.loads(content)
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid {engine} JSON: {exc}") from exc
-    conf_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = conf_path.with_suffix(conf_path.suffix + ".tmp")
-    tmp.write_text(content if content.endswith("\n") else content + "\n", encoding="utf-8")
-    if engine == "sing-box":
+    # Audit DF-04②: stage + fsync + replace under the shared config lock so a
+    # concurrent profile apply / engine switch can never interleave a torn or
+    # stale config.json.
+    with gw_common._config_lock():
+        conf_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = conf_path.with_suffix(conf_path.suffix + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(content if content.endswith("\n") else content + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        # DF-01: both engines may execute their config under the unprivileged
+        # `proxy` service account, so keep it 0640 root:proxy (group-readable) —
+        # mirage-rs previously got 0600, unreadable after a dropped-privilege probe.
         os.chmod(tmp, 0o640)
         try:
             proxy_gid = grp.getgrnam("proxy").gr_gid
             os.chown(tmp, 0, proxy_gid)
         except (KeyError, OSError):
             pass
-    else:
-        os.chmod(tmp, 0o600)
-    os.replace(tmp, conf_path)
+        os.replace(tmp, conf_path)
     return {"ok": True, "engine": engine, "path": str(conf_path), "message": f"Saved {conf_path}."}
 
 def check_proxy_config(engine: str) -> dict:
@@ -87,7 +94,9 @@ def check_proxy_config(engine: str) -> dict:
         raise ValueError(f"Binary not installed ({bin_path}). Download or upload {engine} first.")
     if not conf_path.is_file():
         raise ValueError(f"Config file missing: {conf_path}")
-    r = gw_common._run([str(bin_path), "check", "-c", str(conf_path)], timeout=20)
+    # A-18: run `check` through the dropped-privilege runner — never execute the
+    # engine binary as root against a (possibly user-edited) config.
+    r = gw_binaries._run_dropped([str(bin_path), "check", "-c", str(conf_path)], timeout=20)
     out = (r.stdout + "\n" + r.stderr).strip()
     if r.returncode != 0:
         raise ValueError(out or f"{engine} check failed (exit {r.returncode})")

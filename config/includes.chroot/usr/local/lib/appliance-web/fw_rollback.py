@@ -10,9 +10,12 @@ import threading
 import time
 from pathlib import Path
 
+import applog
 import wg_common
 import fw_rules
 import fw_nft
+
+log = applog.get_logger(__name__)
 
 
 SYSCTL_FWD = Path("/etc/sysctl.d/99-appliance-forwarding.conf")
@@ -158,28 +161,44 @@ def _perform_fw_rollback():
     with _FW_ROLLBACK_LOCK:
         if not _FW_ROLLBACK_STATE["pending"]:
             return
-        prev_nft = _FW_ROLLBACK_STATE.get("prev_nft")
-        prev_json = _FW_ROLLBACK_STATE.get("prev_json")
-        _FW_ROLLBACK_STATE["pending"] = False
-        _FW_ROLLBACK_STATE["deadline"] = 0.0
-        _FW_ROLLBACK_STATE["timer"] = None
-        _FW_ROLLBACK_STATE["prev_nft"] = None
-        _FW_ROLLBACK_STATE["prev_json"] = None
-        _FW_ROLLBACK_STATE["has_state_file"] = False
-
-    _unlink_fw_rollback_state_file()
-
+    # Audit A-16 (rollback lock-order fix): acquire the CONFIG lock FIRST and
+    # only clear the in-memory pending flag / unlink the state file while
+    # holding it. The old order cleared both before taking the lock, so a
+    # config-lock timeout silently lost the rollback state (the systemd timer
+    # retry then found nothing to roll back to).
     with wg_common._config_lock():
+        with _FW_ROLLBACK_LOCK:
+            if not _FW_ROLLBACK_STATE["pending"]:
+                return
+            prev_nft = _FW_ROLLBACK_STATE.get("prev_nft")
+            prev_json = _FW_ROLLBACK_STATE.get("prev_json")
+            _FW_ROLLBACK_STATE["pending"] = False
+            _FW_ROLLBACK_STATE["deadline"] = 0.0
+            _FW_ROLLBACK_STATE["timer"] = None
+            _FW_ROLLBACK_STATE["prev_nft"] = None
+            _FW_ROLLBACK_STATE["prev_json"] = None
+            _FW_ROLLBACK_STATE["has_state_file"] = False
+        _unlink_fw_rollback_state_file()
+
         if prev_json is not None:
-            fw_nft.FW_JSON.write_text(prev_json, encoding="utf-8")
+            # Audit A-15: crash-safe restore writes (tmp + fsync + replace).
+            fw_nft._atomic_write_text(fw_nft.FW_JSON, prev_json, mode=0o644)
         else:
             fw_nft.FW_JSON.unlink(missing_ok=True)
         restored_cfg = fw_rules.load_fw_config()
         _apply_ip_forward(bool(restored_cfg.get("ip_forward", True)))
         if prev_nft is not None:
-            fw_nft.NFT_CONF.write_text(prev_nft, encoding="utf-8")
-            os.chmod(fw_nft.NFT_CONF, 0o755)
-            wg_common._run(["nft", "-f", str(fw_nft.NFT_CONF)])
+            fw_nft._atomic_write_text(fw_nft.NFT_CONF, prev_nft, mode=0o644)
+            nft_res = wg_common._run(["nft", "-f", str(fw_nft.NFT_CONF)])
+            if nft_res.returncode != 0:
+                # A failed kernel reload must stay visible: the persisted
+                # ruleset is restored, but the live dataplane may still carry
+                # the unconfirmed changes until the next apply/reboot.
+                log.warning(
+                    "Firewall rollback: 'nft -f %s' failed (rc=%d): %s",
+                    fw_nft.NFT_CONF, nft_res.returncode,
+                    (nft_res.stderr or nft_res.stdout or "").strip()[:300],
+                )
             _reapply_ebpf_fw_if_active()
         else:
             fw_nft.NFT_CONF.unlink(missing_ok=True)

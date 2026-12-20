@@ -8,11 +8,13 @@ import json
 import os
 import re
 import shutil
+import socket
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import alerts_mgr
 import applog
 import gw_common
 import gw_profile
@@ -37,6 +39,23 @@ BIRD_ROUTES_LAST_FILE = Path("/run/appliance-bird-routes-last.json")
 BIRD_TIMER_DROPIN = Path("/run/systemd/system/appliance-bird-routes.timer.d/override.conf")
 
 BIRD_TIMER_UNIT = "appliance-bird-routes.timer"
+
+# M3: periodic BIRD dataplane health gate (appliance-bird-health.timer).
+# Volatile /run state only — the USB stick stays fully detached at runtime.
+BIRD_HEALTH_STATE_FILE = Path("/run/appliance-bird-health.json")
+
+BIRD_HEALTH_FAIL_THRESHOLD = 3
+
+BIRD_HEALTH_PROBE_TIMEOUT_SEC = 2
+
+# Audit B-02: sing-box-ebpf dataplane attach verification inputs (module-level
+# paths so unit tests can point them at fakes).
+SB_EBPF_TC_PIN = Path("/sys/fs/bpf/appliance_sb_ebpf/tc_tproxy_ingress")
+SB_EBPF_STATE = Path("/run/appliance-sb-ebpf.json")
+
+# Audit A-10: live engine config directories — the JSON the service actually
+# runs with (direct Web UI edits land here, unlike the compiled profile).
+PROXY_CONF_DIR = Path("/etc/appliance/proxy")
 
 ROUTE_LINE_RE = re.compile(
     r'^route\s+\d{1,3}(?:\.\d{1,3}){3}/\d{1,2}\s+'
@@ -254,6 +273,255 @@ def get_bird_overview() -> dict:
         "current_next_hop": current_gw or default_gw,
         "route_config": route_cfg,
         "schedule_status": sched_st,
+        "health_gate": get_bird_health_gate_status(),
+    }
+
+
+def _proxy_engine_unit(engine: str) -> str:
+    return "mirage-rs.service" if engine == "mirage-rs" else "sing-box.service"
+
+
+def _active_tproxy_port(engine: str) -> int:
+    """TPROXY listen port of the active engine.
+
+    Audit A-10/B-01: prefer the engine's LIVE config.json (the service runs
+    exactly this file and direct Web UI edits land here), then fall back to the
+    last-saved gateway profile, then the per-engine default.
+    """
+    fallback = 12345 if engine == "mirage-rs" else 7893
+    conf_path = PROXY_CONF_DIR / ("mirage-rs" if engine == "mirage-rs" else "sing-box") / "config.json"
+    try:
+        doc = json.loads(conf_path.read_text(encoding="utf-8", errors="ignore"))
+        for ib in doc.get("inbounds") or []:
+            if not isinstance(ib, dict):
+                continue
+            if str(ib.get("type") or "").lower() not in ("tproxy", "transparent"):
+                continue
+            port = int(ib.get("listen_port") or ib.get("port") or 0)
+            if 1 <= port <= 65535:
+                return port
+    except Exception:
+        pass
+    try:
+        prof = gw_profile.load_gateway_profile(engine)
+        for ib in prof.get("inbounds") or []:
+            if str(ib.get("kind") or "").lower() in ("tproxy", "transparent") and ib.get("enabled", True):
+                port = int(ib.get("port") or ib.get("listen_port") or fallback)
+                if 1 <= port <= 65535:
+                    return port
+    except Exception:
+        pass
+    return fallback
+
+
+def _probe_ebpf_tc_attached() -> tuple:
+    """Verify the sing-box-ebpf dataplane attachment (Audit B-02).
+
+    Requires BOTH the bpffs program pin and every interface recorded in
+    /run/appliance-sb-ebpf.json to still carry the TC ingress filter — a
+    detached classifier silently blackholes all redirected LAN traffic while
+    the TCP port probe alone would still succeed. Fail-closed.
+
+    Returns (attached: bool, reason: str).
+    """
+    if not SB_EBPF_TC_PIN.exists():
+        return False, "eBPF TC program pin missing (/sys/fs/bpf/appliance_sb_ebpf/tc_tproxy_ingress)"
+    recorded = []
+    try:
+        raw = json.loads(SB_EBPF_STATE.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            recorded = [str(d).strip() for d in (raw.get("ifaces") or []) if str(d or "").strip()]
+    except Exception:
+        recorded = []
+    if not recorded:
+        return False, "eBPF attach record missing (/run/appliance-sb-ebpf.json has no ifaces)"
+    for dev in recorded:
+        r = gw_common._run(["tc", "filter", "show", "dev", dev, "ingress"], timeout=5)
+        if r.returncode != 0 or "bpf" not in (r.stdout or "").lower():
+            return False, f"TC ingress filter detached on {dev}"
+    return True, ""
+
+
+def _probe_proxy_dataplane() -> dict:
+    """Probe the active proxy engine dataplane: systemd unit active + short-timeout (2 s) local TCP connect on its TPROXY port."""
+    st = metrics_logs_mgr.read_proxy_status()
+    active_engine = str(st.get("active_engine") or "none")
+    if active_engine == "mirage-rs":
+        engine = "mirage-rs"
+    elif active_engine in ("sing-box", "sing-box-ebpf"):
+        engine = "sing-box"
+    else:
+        return {"healthy": False, "engine": "none", "target": "", "reason": "no proxy engine running"}
+    unit = _proxy_engine_unit(engine)
+    if gw_common._run(["systemctl", "is-active", "--quiet", unit], timeout=5).returncode != 0:
+        return {"healthy": False, "engine": engine, "target": "", "reason": f"{unit} not active"}
+    # Audit B-02: sing-box-ebpf additionally requires the pinned TC classifier
+    # to still be attached to every recorded interface.
+    if active_engine == "sing-box-ebpf":
+        attached, reason = _probe_ebpf_tc_attached()
+        if not attached:
+            return {"healthy": False, "engine": engine, "target": "", "reason": reason}
+    port = _active_tproxy_port(engine)
+    target = f"127.0.0.1:{port}"
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=BIRD_HEALTH_PROBE_TIMEOUT_SEC):
+            return {"healthy": True, "engine": engine, "target": target, "reason": "tproxy port reachable"}
+    except OSError as exc:
+        return {"healthy": False, "engine": engine, "target": target, "reason": f"dataplane probe failed: {exc}"}
+
+
+def _birdc_bin() -> str:
+    return shutil.which("birdc") or ("/usr/sbin/birdc" if Path("/usr/sbin/birdc").is_file() else "")
+
+
+def _read_bird_health_state() -> dict:
+    try:
+        if BIRD_HEALTH_STATE_FILE.is_file():
+            raw = json.loads(BIRD_HEALTH_STATE_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return {}
+
+
+def _write_bird_health_state(payload: dict) -> None:
+    try:
+        BIRD_HEALTH_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = BIRD_HEALTH_STATE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, BIRD_HEALTH_STATE_FILE)
+    except OSError as exc:
+        log.warning("Could not write BIRD health state: %s", exc)
+
+
+def run_bird_dataplane_health_check(threshold: int = BIRD_HEALTH_FAIL_THRESHOLD) -> dict:
+    """M3: one round of the periodic BIRD dataplane fail-open gate (appliance-bird-health.timer).
+
+    When the transparent proxy engine is unreachable for `threshold` consecutive
+    probes, BIRD disables the `ros_chr` export filter — withdrawing the non-China
+    BGP routes so RouterOS falls back to the direct WAN path (data-plane
+    fail-open). Once the dataplane recovers, `ros_chr` is re-enabled automatically.
+    State is atomic-write to the volatile /run health file; bird.service being
+    down simply records `skipped: bird_inactive`.
+    """
+    now_iso = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    state = _read_bird_health_state()
+    try:
+        failures = int(state.get("failures") or 0)
+    except (TypeError, ValueError):
+        failures = 0
+    tripped = bool(state.get("tripped"))
+
+    if gw_common._run(["systemctl", "is-active", "--quiet", "bird.service"], timeout=5).returncode != 0:
+        payload = {
+            "skipped": "bird_inactive",
+            "healthy": None,
+            "engine": "",
+            "target": "",
+            "reason": "bird.service not running",
+            "failures": failures,
+            "tripped": tripped,
+            "threshold": int(threshold),
+            "action": "",
+            "updated_at": now_iso,
+        }
+        _write_bird_health_state(payload)
+        return payload
+
+    probe = _probe_proxy_dataplane()
+    action = ""
+    if probe.get("healthy"):
+        if tripped:
+            # B-01: only clear `tripped` when `birdc enable ros_chr` actually
+            # succeeded — otherwise keep the previous state and retry next round.
+            birdc_bin = _birdc_bin()
+            r = gw_common._run([birdc_bin, "enable", "ros_chr"], timeout=10) if birdc_bin else None
+            if r is not None and r.returncode == 0:
+                tripped = False
+                failures = 0
+                action = "ros_chr re-enabled (fail-closed restored)"
+            else:
+                action = f"birdc failed (rc={r.returncode})" if r is not None else "birdc unavailable; tripped state kept"
+                log.warning("BIRD health gate: cannot re-enable ros_chr (%s).", action)
+        else:
+            failures = 0
+    else:
+        failures += 1
+        if failures >= int(threshold) and not tripped:
+            # B-01: only set `tripped` when `birdc disable ros_chr` actually
+            # succeeded — a failed withdrawal must not fake fail-open state.
+            birdc_bin = _birdc_bin()
+            r = gw_common._run([birdc_bin, "disable", "ros_chr"], timeout=10) if birdc_bin else None
+            if r is not None and r.returncode == 0:
+                tripped = True
+                action = "ros_chr disabled (dataplane fail-open)"
+                try:
+                    alerts_mgr.emit_alert_best_effort(
+                        "bird_failopen",
+                        "BIRD dataplane fail-open triggered",
+                        f"Transparent proxy dataplane unreachable after {failures} consecutive probes ({probe.get('reason', '')}); BIRD withdrew non-China routes (ros_chr disabled).",
+                        severity="warning",
+                        extra={"engine": str(probe.get("engine") or ""), "target": str(probe.get("target") or "")},
+                    )
+                except Exception as exc:
+                    log.warning("bird_failopen alert dispatch failed: %s", exc)
+            else:
+                action = f"birdc failed (rc={r.returncode})" if r is not None else "birdc unavailable; tripped state kept"
+                log.warning("BIRD health gate: cannot disable ros_chr (%s).", action)
+
+    payload = {
+        "skipped": "",
+        "healthy": bool(probe.get("healthy")),
+        "engine": str(probe.get("engine") or ""),
+        "target": str(probe.get("target") or ""),
+        "reason": str(probe.get("reason") or ""),
+        "failures": failures,
+        "tripped": tripped,
+        "threshold": int(threshold),
+        "action": action,
+        "updated_at": now_iso,
+    }
+    _write_bird_health_state(payload)
+    return payload
+
+
+def get_bird_health_gate_status() -> dict:
+    """Read the volatile BIRD dataplane health gate state (never mounts anything)."""
+    state = _read_bird_health_state()
+    if not state:
+        return {
+            "skipped": "",
+            "healthy": None,
+            "engine": "",
+            "target": "",
+            "reason": "",
+            "failures": 0,
+            "tripped": False,
+            "threshold": BIRD_HEALTH_FAIL_THRESHOLD,
+            "action": "",
+            "updated_at": "",
+        }
+    try:
+        failures = int(state.get("failures") or 0)
+    except (TypeError, ValueError):
+        failures = 0
+    try:
+        threshold = int(state.get("threshold") or BIRD_HEALTH_FAIL_THRESHOLD)
+    except (TypeError, ValueError):
+        threshold = BIRD_HEALTH_FAIL_THRESHOLD
+    return {
+        "skipped": str(state.get("skipped") or ""),
+        "healthy": state.get("healthy"),
+        "engine": str(state.get("engine") or ""),
+        "target": str(state.get("target") or ""),
+        "reason": str(state.get("reason") or ""),
+        "failures": failures,
+        "tripped": bool(state.get("tripped")),
+        "threshold": threshold,
+        "action": str(state.get("action") or ""),
+        "updated_at": str(state.get("updated_at") or ""),
     }
 
 def update_nchnroutes(content: str, min_prefixes: int = 100, max_prefixes: int = 50000) -> dict:
@@ -280,7 +548,16 @@ def update_nchnroutes(content: str, min_prefixes: int = 100, max_prefixes: int =
         chk = gw_common._run([bird_bin, "-p", "-c", str(BIRD_CONF)], timeout=15)
         if chk.returncode != 0:
             if old_content is not None:
-                NCHNROUTES_CONF.write_text(old_content, encoding="utf-8")
+                # Audit DF-04③: crash-safe rollback (tmp + fsync + os.replace)
+                # — the previous non-atomic write_text() could leave a torn
+                # nchnroutes.conf if power died mid-restore.
+                rb_tmp = NCHNROUTES_CONF.with_name(f".{NCHNROUTES_CONF.name}.rollback.tmp")
+                with open(rb_tmp, "w", encoding="utf-8") as f:
+                    f.write(old_content)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.chmod(rb_tmp, 0o644)
+                os.replace(rb_tmp, NCHNROUTES_CONF)
             else:
                 NCHNROUTES_CONF.unlink(missing_ok=True)
             raise ValueError(f"bird -p validation failed: {(chk.stderr or chk.stdout).strip()}")
@@ -295,7 +572,13 @@ def update_nchnroutes(content: str, min_prefixes: int = 100, max_prefixes: int =
             gw_common._run(["systemctl", "is-active", "--quiet", "sing-box.service"], timeout=5).returncode == 0
             or gw_common._run(["systemctl", "is-active", "--quiet", "mirage-rs.service"], timeout=5).returncode == 0
         ):
-            gw_common._run([birdc_bin, "enable", "ros_chr"], timeout=10)
+            # Audit B-09: never re-arm ros_chr while the M3 dataplane health
+            # gate is tripped — that would drag traffic back into the blackhole
+            # the gate just withdrew routes for (fail-open must stay fail-open).
+            if get_bird_health_gate_status().get("tripped"):
+                log.warning("Skipping `birdc enable ros_chr`: BIRD dataplane health gate is tripped (fail-open kept).")
+            else:
+                gw_common._run([birdc_bin, "enable", "ros_chr"], timeout=10)
 
     return {
         "ok": True,

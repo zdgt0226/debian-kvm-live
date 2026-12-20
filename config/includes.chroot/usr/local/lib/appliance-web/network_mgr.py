@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -60,6 +61,28 @@ def _config_lock():
 
 def _log(msg: str):
     print(f"[network_mgr] {msg}", file=sys.stderr, flush=True)
+
+
+def _atomic_write_text(path: Path, text: str, mode: int = 0o644) -> None:
+    """Audit A-20: crash-safe write — stage in the same directory, fsync,
+    chmod, then os.replace. Never leaves a torn .netdev/.network/network.json
+    behind on power loss."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
 
 
 def _run(cmd, timeout=30, log_err=False):
@@ -840,11 +863,12 @@ def _write_networkd_files(norm):
             if mac:
                 mac_line = f"MACAddress={mac}\n"
         mtu_line = f"MTUBytes={int(mtu)}\n" if mtu else ""
-        (NET_DIR / f"10-appliance-br-{idx:02d}-{bname}.netdev").write_text(
+        _atomic_write_text(
+            NET_DIR / f"10-appliance-br-{idx:02d}-{bname}.netdev",
             f"# Managed by appliance-web\n"
             f"[NetDev]\nName={bname}\nKind=bridge\n{mac_line}{mtu_line}\n"
             f"[Bridge]\nSTP={stp}\nForwardDelaySec={fwd_delay}\nVLANFiltering={vf}\n",
-            encoding="utf-8",
+            mode=0o644,
         )
         lines = ["# Managed by appliance-web", "[Match]", f"Name={bname}"]
         if mtu:
@@ -870,15 +894,16 @@ def _write_networkd_files(norm):
             lines.append("DHCP=no")
             lines.append("LinkLocalAddressing=no")
             lines.append("IPv6AcceptRA=no")
-        (NET_DIR / f"20-appliance-br-{idx:02d}-{bname}.network").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _atomic_write_text(NET_DIR / f"20-appliance-br-{idx:02d}-{bname}.network", "\n".join(lines) + "\n", mode=0o644)
 
     # 2. VLAN sub-interfaces
     for idx, v in enumerate(norm["vlans"]):
         vname = v["name"]
         safe = vname.replace(".", "-")
-        (NET_DIR / f"12-appliance-vlan-{idx:02d}-{safe}.netdev").write_text(
+        _atomic_write_text(
+            NET_DIR / f"12-appliance-vlan-{idx:02d}-{safe}.netdev",
             f"# Managed by appliance-web\n[NetDev]\nName={vname}\nKind=vlan\n\n[VLAN]\nId={v['id']}\n",
-            encoding="utf-8",
+            mode=0o644,
         )
         lines = ["# Managed by appliance-web", "[Match]", f"Name={vname}", "", "[Network]", "ConfigureWithoutCarrier=yes"]
         if v["bridge"]:
@@ -897,7 +922,7 @@ def _write_networkd_files(norm):
         else:
             lines.append("DHCP=no")
             lines.append("LinkLocalAddressing=no")
-        (NET_DIR / f"16-appliance-vlan-{idx:02d}-{safe}.network").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _atomic_write_text(NET_DIR / f"16-appliance-vlan-{idx:02d}-{safe}.network", "\n".join(lines) + "\n", mode=0o644)
 
     # 3. Physical NICs (explicit unit for EVERY role so macvtap-wan & unassigned never fall back to DHCP)
     for idx, n in enumerate(norm["nics"]):
@@ -934,7 +959,7 @@ def _write_networkd_files(norm):
             lines.append("DHCP=no")
             lines.append("LinkLocalAddressing=no")
             lines.append("IPv6AcceptRA=no")
-        (NET_DIR / f"14-appliance-phys-{idx:02d}-{p}.network").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        _atomic_write_text(NET_DIR / f"14-appliance-phys-{idx:02d}-{p}.network", "\n".join(lines) + "\n", mode=0o644)
 
     clean_cfg = {
         "schema_version": 2,
@@ -943,7 +968,7 @@ def _write_networkd_files(norm):
         "vlans": norm["vlans"],
         "extra_vfio_bdfs": norm["extra_vfio_bdfs"],
     }
-    NET_JSON.write_text(json.dumps(clean_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_text(NET_JSON, json.dumps(clean_cfg, ensure_ascii=False, indent=2) + "\n", mode=0o644)
     return clean_cfg
 
 
@@ -1136,17 +1161,22 @@ def _perform_rollback(created_netdevs):
     with _ROLLBACK_LOCK:
         if not _ROLLBACK_STATE["pending"]:
             return
-        _ROLLBACK_STATE["pending"] = False
-        _ROLLBACK_STATE["deadline"] = 0.0
-        _ROLLBACK_STATE["timer"] = None
-        _ROLLBACK_STATE["has_state_file"] = False
-
-    try:
-        NET_ROLLBACK_STATE_FILE.unlink()
-    except OSError:
-        pass
-
+    # Audit A-16 (rollback lock-order fix): acquire the CONFIG lock FIRST and
+    # only clear the pending flag / unlink the state file while holding it —
+    # the old order cleared both up front, so a config-lock timeout silently
+    # lost the rollback state (systemd timer retry found nothing to restore).
     with _NET_LOCK, _config_lock():
+        with _ROLLBACK_LOCK:
+            if not _ROLLBACK_STATE["pending"]:
+                return
+            _ROLLBACK_STATE["pending"] = False
+            _ROLLBACK_STATE["deadline"] = 0.0
+            _ROLLBACK_STATE["timer"] = None
+            _ROLLBACK_STATE["has_state_file"] = False
+        try:
+            NET_ROLLBACK_STATE_FILE.unlink()
+        except OSError:
+            pass
         _log(f"Safe-mode 90s rollback triggered; removing {created_netdevs}")
         for f in NET_DIR.glob("*-appliance-*"):
             f.unlink(missing_ok=True)
@@ -1241,6 +1271,10 @@ def apply_network_config_async(cfg, safe_mode=True, rollback_sec=90, active_host
         safe_mode = False
 
     with _NET_LOCK, _config_lock():
+        # M4 (If-Match): reject stale full-snapshot applies before any write;
+        # "revision" is transport-only and never lands in network.json
+        # (validate_and_normalize/_write_networkd_files rebuild it explicitly).
+        persistence_mgr.check_expected_revision(NET_JSON, cfg.get("revision"), "network")
         norm = validate_and_normalize(cfg, active_host_ip=active_host_ip, allow_active_drop=skip_rollback)
 
         live_before = list_interfaces()
@@ -1283,6 +1317,9 @@ def apply_network_config_async(cfg, safe_mode=True, rollback_sec=90, active_host
                     pass
 
         clean_cfg = _write_networkd_files(norm)
+        # B-05: hand the freshly written revision token back so fine-grained
+        # UI writers can chain optimistic-lock tokens without a re-read.
+        new_revision = persistence_mgr.config_file_revision(NET_JSON)
         _NET_GEN += 1
         my_gen = _NET_GEN
 
@@ -1342,6 +1379,7 @@ def apply_network_config_async(cfg, safe_mode=True, rollback_sec=90, active_host
     return {
         "ok": True,
         "config": clean_cfg,
+        "revision": new_revision,
         "safe_mode": bool(safe_mode),
         "rollback_sec": rollback_sec if safe_mode else 0,
         "predicted_ips": predicted_ips,
@@ -1390,7 +1428,7 @@ def _bridge_live_has_addr(bname: str, address: str) -> bool:
     return False
 
 
-def add_bridge_simple(payload: dict, active_host_ip: str = "") -> dict:
+def add_bridge_simple(payload: dict, active_host_ip: str = "", expected_revision: str = "") -> dict:
     """Cockpit-style 1-click Add Bridge: creates/updates a bridge and assigns selected NICs cleanly."""
     bname = str(payload.get("name", "")).strip()
     if not re.match(r"^[a-zA-Z][a-zA-Z0-9_-]{0,14}$", bname):
@@ -1455,6 +1493,7 @@ def add_bridge_simple(payload: dict, active_host_ip: str = "") -> dict:
                         "vlans": cfg.get("vlans") or [],
                         "extra_vfio_bdfs": cfg.get("extra_vfio_bdfs") or [],
                     },
+                    "revision": persistence_mgr.config_file_revision(NET_JSON),
                     "message": f"Bridge '{bname}' already exists with identical configuration (no changes applied).",
                 }
             # Preserve the original array position. Never delete + re-append: the
@@ -1495,6 +1534,9 @@ def add_bridge_simple(payload: dict, active_host_ip: str = "") -> dict:
                 n["bridge"] = ""
                 n["mode"] = "dhcp"
         cfg["nics"] = nics
+        # B-05: fine-grained If-Match token — transport-only, validated inside
+        # apply_network_config_async() under the config lock.
+        cfg["revision"] = str(expected_revision or "").strip()
 
         return apply_network_config_async(
             cfg,
@@ -1577,7 +1619,8 @@ def inspect_bridge_usage(bname: str, vms: list | None = None, fw_cfg: dict | Non
     }
 
 
-def delete_bridge_simple(bname: str, active_host_ip: str = "", safe_mode: bool = True, detach_vlans: bool = False) -> dict:
+def delete_bridge_simple(bname: str, active_host_ip: str = "", safe_mode: bool = True,
+                         detach_vlans: bool = False, expected_revision: str = "") -> dict:
     """Cockpit-style Delete Bridge: removes bridge, optionally detaches enslaved VLANs,
     and restores its member NICs to host-direct DHCP."""
     bname = str(bname or "").strip()
@@ -1611,13 +1654,14 @@ def delete_bridge_simple(bname: str, active_host_ip: str = "", safe_mode: bool =
                 n["role"] = "host-direct"
                 n["bridge"] = ""
                 n["mode"] = "dhcp"
+        cfg["revision"] = str(expected_revision or "").strip()  # B-05 If-Match passthrough
         result = apply_network_config_async(cfg, safe_mode=safe_mode, rollback_sec=90, active_host_ip=active_host_ip)
         if isinstance(result, dict):
             result["detached_vlans"] = detached_vlans
         return result
 
 
-def update_physical_nic_simple(payload: dict, active_host_ip: str = "") -> dict:
+def update_physical_nic_simple(payload: dict, active_host_ip: str = "", expected_revision: str = "") -> dict:
     """Cockpit-style single physical NIC role/IP editor."""
     iface = str(payload.get("iface", "")).strip()
     if not iface:
@@ -1645,6 +1689,7 @@ def update_physical_nic_simple(payload: dict, active_host_ip: str = "") -> dict:
         found["gateway"] = str(payload.get("gateway", "")).strip() if role == "host-direct" and found["mode"] == "static" else ""
         found["dns"] = str(payload.get("dns", "")).strip() if role == "host-direct" and found["mode"] == "static" else ""
         cfg["nics"] = nics
+        cfg["revision"] = str(expected_revision or "").strip()  # B-05 If-Match passthrough
         return apply_network_config_async(
             cfg,
             safe_mode=bool(payload.get("safe_mode", True)),
@@ -1654,7 +1699,7 @@ def update_physical_nic_simple(payload: dict, active_host_ip: str = "") -> dict:
         )
 
 
-def upsert_vlan_simple(payload: dict, active_host_ip: str = "") -> dict:
+def upsert_vlan_simple(payload: dict, active_host_ip: str = "", expected_revision: str = "") -> dict:
     """Cockpit-style Add/Edit 802.1Q VLAN sub-interface (supports custom interface name)."""
     parent = str(payload.get("parent", "")).strip()
     vid = int(payload.get("id", 0))
@@ -1691,6 +1736,7 @@ def upsert_vlan_simple(payload: dict, active_host_ip: str = "") -> dict:
             }
         )
         cfg["vlans"] = vlans
+        cfg["revision"] = str(expected_revision or "").strip()  # B-05 If-Match passthrough
         return apply_network_config_async(
             cfg,
             safe_mode=bool(payload.get("safe_mode", True)),
@@ -1700,7 +1746,8 @@ def upsert_vlan_simple(payload: dict, active_host_ip: str = "") -> dict:
         )
 
 
-def delete_vlan_simple(vname: str, active_host_ip: str = "", safe_mode: bool = True) -> dict:
+def delete_vlan_simple(vname: str, active_host_ip: str = "", safe_mode: bool = True,
+                       expected_revision: str = "") -> dict:
     """Cockpit-style Delete VLAN sub-interface by interface name (supports custom names & parent.id)."""
     vname = str(vname or "").strip()
     if not vname:
@@ -1717,6 +1764,7 @@ def delete_vlan_simple(vname: str, active_host_ip: str = "", safe_mode: bool = T
         cfg["vlans"] = kept
         if len(cfg["vlans"]) == before:
             raise ValueError(f"VLAN '{vname}' not found in configuration.")
+        cfg["revision"] = str(expected_revision or "").strip()  # B-05 If-Match passthrough
         return apply_network_config_async(cfg, safe_mode=safe_mode, rollback_sec=90, active_host_ip=active_host_ip)
 
 

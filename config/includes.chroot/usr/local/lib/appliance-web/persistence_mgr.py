@@ -68,6 +68,11 @@ CONFIG_LOCK_FILE = Path("/run/appliance-config.lock")
 
 LAST_SAVED_FILE = Path("/run/appliance-last-saved.json")
 
+# M3: volatile /run cache of P3 (LABEL=persistence) usage, refreshed only while
+# mount_persistence() legitimately has the stick mounted (save/restore windows).
+# read_storage_stats() merges it without ever mounting the USB stick itself.
+P3_USAGE_CACHE_FILE = Path("/run/appliance-p3-usage.json")
+
 BOOT_STATUS_FILE = Path("/run/appliance-boot-status.json")
 
 RAM_VM_DIR = Path("/run/vm")
@@ -109,6 +114,7 @@ DEFAULT_MANIFEST = {
         "etc/appliance/usb-pm.json",
         "etc/appliance/devices.json",
         "etc/appliance/log-policy.json",
+        "etc/appliance/alerts.json",
         "etc/appliance/tls",
         "etc/appliance/ota-pubkey.pem",
         "etc/sysctl.d/99-appliance-forwarding.conf",
@@ -392,6 +398,43 @@ def appliance_lock(timeout: float = 30.0):
         finally:
             os.close(fd)
 
+class ConfigRevisionConflict(Exception):
+    """Raised when a write carries an ``expected_revision`` that no longer
+    matches the on-disk config (another session wrote it first). Same
+    If-Match semantics as :class:`gw_profile.ProfileRevisionConflict`:
+    carries the current revision so the API layer can answer 409 and the
+    UI can reload, let the user review, and retry."""
+
+    def __init__(self, current_revision: str, resource: str = ""):
+        super().__init__(
+            f"config revision conflict ({resource or 'config'}; current revision: {current_revision})"
+        )
+        self.revision = current_revision
+        self.resource = resource
+
+
+def config_file_revision(path) -> str:
+    """16-hex revision token of a config file (first 16 chars of the sha256
+    over the raw bytes). Missing file -> fixed ``"absent"`` token."""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
+    except OSError:
+        return "absent"
+
+
+def check_expected_revision(path, expected: str, resource: str = "") -> None:
+    """If-Match guard for config writes. ``expected`` empty/None -> no-op
+    (legacy callers stay compatible); otherwise the on-disk revision must
+    match or :class:`ConfigRevisionConflict` is raised. Call inside
+    ``config_lock()`` before writing so check-then-write stays atomic."""
+    expected = str(expected or "").strip()
+    if not expected:
+        return
+    current = config_file_revision(path)
+    if expected != current:
+        raise ConfigRevisionConflict(current, resource)
+
+
 def find_persistence_device() -> str:
     r = _run(["blkid", "-L", "persistence"], timeout=10)
     if r.returncode == 0 and r.stdout.strip():
@@ -400,6 +443,24 @@ def find_persistence_device() -> str:
     if by_label.exists():
         return str(by_label.resolve())
     return ""
+
+def _write_p3_usage_cache(device: str, used: int, avail: int, total: int) -> None:
+    """M3: best-effort atomic write of P3 usage to the volatile /run cache."""
+    payload = {
+        "device": str(device or ""),
+        "used_mb": round(used / (1024 * 1024), 1),
+        "avail_mb": round(avail / (1024 * 1024), 1),
+        "total_mb": round(total / (1024 * 1024), 1),
+        "used_pct": round((used / total) * 100.0, 1) if total else 0.0,
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    try:
+        P3_USAGE_CACHE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        tmp = P3_USAGE_CACHE_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, P3_USAGE_CACHE_FILE)
+    except OSError:
+        pass
 
 @contextlib.contextmanager
 def mount_persistence(mode: str = "ro"):
@@ -411,6 +472,16 @@ def mount_persistence(mode: str = "ro"):
     if r.returncode != 0:
         raise RuntimeError(f"Failed to mount {dev} ({mode}): {r.stderr.strip()}")
     try:
+        # M3: piggyback the already-mounted P3 filesystem to refresh the volatile
+        # /run usage cache (statvfs on the existing mount; never adds a mount).
+        try:
+            st = os.statvfs(str(USB_MNT_DIR))
+            total = st.f_blocks * st.f_frsize
+            avail = st.f_bavail * st.f_frsize
+            used = max(0, total - st.f_bfree * st.f_frsize)
+            _write_p3_usage_cache(dev, used, avail, total)
+        except OSError:
+            pass
         yield USB_MNT_DIR, dev
     finally:
         if mode == "rw":

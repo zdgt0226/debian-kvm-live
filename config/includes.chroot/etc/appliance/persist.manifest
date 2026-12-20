@@ -13,6 +13,7 @@
     "etc/appliance/usb-pm.json",
     "etc/appliance/devices.json",
     "etc/appliance/log-policy.json",
+    "etc/appliance/alerts.json",
     "etc/appliance/tls",
     "etc/appliance/ota-pubkey.pem",
     "etc/sysctl.d/99-appliance-forwarding.conf",

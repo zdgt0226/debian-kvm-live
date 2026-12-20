@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Periodic BIRD dataplane health gate (invoked by appliance-bird-health.timer)."""
+
+import sys
+
+sys.path.insert(0, "/usr/local/lib/appliance-web")
+import gw_bird
+
+
+def main() -> int:
+    try:
+        res = gw_bird.run_bird_dataplane_health_check()
+    except Exception as exc:
+        print(f"appliance-bird-health failed: {exc}", file=sys.stderr)
+        return 1
+    if res.get("skipped"):
+        print(f"skipped: {res['skipped']}")
+        return 0
+    state = "healthy" if res.get("healthy") else "unhealthy"
+    line = (
+        f"bird dataplane {state} ({res.get('failures', 0)}/{res.get('threshold', gw_bird.BIRD_HEALTH_FAIL_THRESHOLD)}) "
+        f"engine={res.get('engine') or '-'} tripped={str(bool(res.get('tripped'))).lower()}"
+    )
+    if res.get("action"):
+        line += f" action={res['action']}"
+    print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

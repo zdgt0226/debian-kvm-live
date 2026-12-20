@@ -228,6 +228,16 @@ def delete_ssh_key(fingerprint: str) -> dict:
         "message": "SSH public key removed. Click Save to USB to persist.",
     }
 
+def _sshd_directive_value(raw_value: str) -> str:
+    """Audit A-13: sshd directives may carry trailing '#' comments and
+    arbitrary capitalization ('PasswordAuthentication  NO # reason'). Strip
+    the comment, take the first token and lowercase it, so downstream
+    `== "no"` guards (e.g. the last-SSH-key deletion lock) cannot be fooled."""
+    val = str(raw_value or "").split("#", 1)[0].strip()
+    tok = val.split(None, 1)[0] if val else ""
+    return tok.lower()
+
+
 def get_ssh_status():
     permit_root = "unknown"
     pw_auth = "unknown"
@@ -235,9 +245,9 @@ def get_ssh_status():
         for line in web_common.SSHD_CONF.read_text(encoding="utf-8", errors="ignore").splitlines():
             s = line.strip()
             if s.startswith("PermitRootLogin "):
-                permit_root = s.split(None, 1)[1].strip()
+                permit_root = _sshd_directive_value(s.split(None, 1)[1])
             elif s.startswith("PasswordAuthentication "):
-                pw_auth = s.split(None, 1)[1].strip()
+                pw_auth = _sshd_directive_value(s.split(None, 1)[1])
     key_count = 0
     if web_common.SSH_AUTH_KEYS.exists():
         key_count = sum(

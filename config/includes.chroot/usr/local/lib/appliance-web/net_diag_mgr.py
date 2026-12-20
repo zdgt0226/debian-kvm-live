@@ -16,10 +16,18 @@ import subprocess
 import threading
 from pathlib import Path
 
+import persistence_mgr
+
 SYSCTL_CONF = Path("/etc/sysctl.d/99-appliance-net.conf")
 ETHTOOL_CONF = Path("/etc/appliance/ethtool.json")
 PCAP_PATH = Path("/run/appliance-capture.pcap")
 PROC_CONNTRACK = Path("/proc/net/nf_conntrack")
+
+# Audit A-06: /proc/net/nf_conntrack is scanned line-by-line with a hard scan
+# cap so a huge conntrack table can never blow the panel's 192M memory budget
+# (the old read_text() slurped the whole file into RAM).
+CONNTRACK_SCAN_MAX_LINES = 50000
+CONNTRACK_SCAN_MAX_BYTES = 16 * 1024 * 1024
 
 _TCPDUMP_LOCK = threading.Lock()
 _IFACE_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,14}$")
@@ -558,10 +566,25 @@ def apply_sysctl_config(values: dict) -> dict:
         applied.append(f"{key}={val}")
         persisted[key] = val
 
-    SYSCTL_CONF.parent.mkdir(parents=True, exist_ok=True)
-    tmp = SYSCTL_CONF.with_suffix(".conf.tmp")
-    tmp.write_text(render_sysctl_conf(persisted), encoding="utf-8")
-    os.replace(tmp, SYSCTL_CONF)
+    # Audit A-07: merge into the EXISTING persisted tuning under the config
+    # lock — a single-key UI update must never wipe other persisted sysctl
+    # keys — then write atomically (tmp + fsync + os.replace).
+    with persistence_mgr.config_lock():
+        saved = {}
+        try:
+            if SYSCTL_CONF.is_file():
+                saved = parse_sysctl_conf(SYSCTL_CONF.read_text(encoding="utf-8", errors="ignore"))
+        except OSError:
+            saved = {}
+        saved.update(persisted)
+        SYSCTL_CONF.parent.mkdir(parents=True, exist_ok=True)
+        tmp = SYSCTL_CONF.with_suffix(".conf.tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(render_sysctl_conf(saved))
+            f.flush()
+            os.fsync(f.fileno())
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, SYSCTL_CONF)
 
     return {
         "ok": True,
@@ -671,9 +694,20 @@ def get_conntrack_state(proto="", ip_filter="", port="", mark="", state="", limi
     raw_lines = []
     source = "none"
 
+    scan_truncated = False
     if PROC_CONNTRACK.is_file():
         try:
-            raw_lines = PROC_CONNTRACK.read_text(encoding="utf-8", errors="ignore").splitlines()
+            # Audit A-06: bounded streaming scan — stop at the line/byte cap
+            # and flag the result as truncated instead of reading it all.
+            raw_lines = []
+            scan_bytes = 0
+            with open(PROC_CONNTRACK, "r", encoding="utf-8", errors="ignore") as fh:
+                for ln in fh:
+                    if len(raw_lines) >= CONNTRACK_SCAN_MAX_LINES or scan_bytes >= CONNTRACK_SCAN_MAX_BYTES:
+                        scan_truncated = True
+                        break
+                    raw_lines.append(ln)
+                    scan_bytes += len(ln)
             source = "/proc/net/nf_conntrack"
         except OSError:
             raw_lines = []
@@ -734,7 +768,8 @@ def get_conntrack_state(proto="", ip_filter="", port="", mark="", state="", limi
         "source": source,
         "has_conntrack_cli": has_cli,
         "total_matched": total_matched,
-        "truncated": total_matched > len(entries),
+        # Audit A-06: True also when the bounded proc scan hit its cap.
+        "truncated": bool(scan_truncated or total_matched > len(entries)),
         "entries": entries,
     }
 

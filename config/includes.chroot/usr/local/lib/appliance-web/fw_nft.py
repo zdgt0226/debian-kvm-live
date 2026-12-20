@@ -16,6 +16,7 @@ from pathlib import Path
 import wg_common
 import fw_rollback
 import fw_rules
+import persistence_mgr
 
 
 FW_JSON = wg_common.APP_CONF_DIR / "firewall.json"
@@ -508,12 +509,16 @@ def _read_table_counters(table_name: str) -> dict:
 
 def apply_firewall_config(fw_cfg: dict, safe_mode: bool = True, rollback_sec: int = 60, preserve_rollback: bool = False):
     with wg_common._config_lock():
+        # M4 (If-Match): reject stale applies before any write; "revision" is
+        # transport-only and must never land in firewall.json.
+        persistence_mgr.check_expected_revision(FW_JSON, (fw_cfg or {}).get("revision"), "firewall")
         existing = fw_rules.load_fw_config()
         cfg = fw_rules.default_fw_config()
         if isinstance(existing.get("policy_routing"), dict):
             cfg["policy_routing"] = existing["policy_routing"]
         clean_in = dict(fw_cfg or {})
         clean_in.pop("safe_mode", None)
+        clean_in.pop("revision", None)
         cfg.update(clean_in)
 
         rendered = render_nftables_conf(cfg)
@@ -994,11 +999,12 @@ def mutate_live_set_element(set_name: str, element: str, action: str = "add", ti
             elif action == "delete":
                 elems = [x for x in elems if x != raw_val]
             target_set["elements"] = elems
-            FW_JSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            # Audit A-04: atomic tmp + fsync + replace (no partial firewall.json
+            # / nftables.conf on crash); NFT_CONF stays a plain 0644 config file.
+            _atomic_write_text(FW_JSON, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", mode=0o644)
             try:
                 rendered = render_nftables_conf(cfg)
-                NFT_CONF.write_text(rendered, encoding="utf-8")
-                os.chmod(NFT_CONF, 0o755)
+                _atomic_write_text(NFT_CONF, rendered, mode=0o644)
             except Exception:
                 pass
 
@@ -1016,11 +1022,10 @@ def delete_live_nft_table(family: str, name: str) -> dict:
     if (fam, tname) == ("inet", "appliance_fw"):
         cfg = fw_rules.load_fw_config()
         cfg["enabled"] = False
-        wg_common.APP_CONF_DIR.mkdir(parents=True, exist_ok=True)
-        FW_JSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        # Audit A-04: atomic writes (FW_JSON + NFT_CONF as plain 0644 config).
+        _atomic_write_text(FW_JSON, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", mode=0o644)
         rendered = render_nftables_conf(cfg)
-        NFT_CONF.write_text(rendered, encoding="utf-8")
-        os.chmod(NFT_CONF, 0o755)
+        _atomic_write_text(NFT_CONF, rendered, mode=0o644)
     return {"ok": True, "message": f"Table '{fam} {tname}' deleted from kernel."}
 
 _TRACE_LOCK = threading.Lock()
@@ -1146,6 +1151,7 @@ def get_firewall_overview():
     proxy_live = wg_common._run(["nft", "list", "table", "inet", "appliance_proxy"])
     return {
         "config": cfg,
+        "revision": persistence_mgr.config_file_revision(FW_JSON),
         "builtin_rules": fw_rules.get_system_builtin_rules(cfg),
         "wg_linked_rules": fw_rules.build_wg_linked_rules(cfg),
         "counters": _read_table_counters("appliance_fw"),

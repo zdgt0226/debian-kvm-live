@@ -6,6 +6,7 @@ import ipaddress
 import json
 import re
 
+import persistence_mgr
 import wg_common
 import fw_rules
 import fw_nft
@@ -129,10 +130,16 @@ def _build_ip_route_cmd(r: dict, action: str) -> list:
 def apply_policy_routing_config(pr_cfg: dict) -> dict:
     """Validate, reconcile into Linux kernel, and persist custom ip rule & policy route tables in firewall.json."""
     raw = pr_cfg if isinstance(pr_cfg, dict) else {}
+    # Audit A-19: optional If-Match revision token (transport-only — never
+    # persisted into firewall.json). Checked INSIDE the config lock so
+    # check-then-write stays atomic; stale clients get a 409 before any
+    # kernel rule/route mutation happens.
+    expected_revision = str(raw.get("revision") or "").strip()
     new_rules = [_validate_pr_rule(r) for r in (raw.get("rules") or []) if isinstance(r, dict)]
     new_routes = [_validate_pr_route(r) for r in (raw.get("routes") or []) if isinstance(r, dict)]
 
     with wg_common._config_lock():
+        persistence_mgr.check_expected_revision(fw_nft.FW_JSON, expected_revision, "firewall")
         cfg = fw_rules.load_fw_config()
         prev_pr = cfg.get("policy_routing") if isinstance(cfg.get("policy_routing"), dict) else {"rules": [], "routes": []}
 
@@ -195,8 +202,8 @@ def apply_policy_routing_config(pr_cfg: dict) -> dict:
             raise
 
         cfg["policy_routing"] = {"rules": new_rules, "routes": new_routes}
-        wg_common.APP_CONF_DIR.mkdir(parents=True, exist_ok=True)
-        fw_nft.FW_JSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        # Audit A-16/A-19: crash-safe atomic write (tmp + fsync + replace).
+        fw_nft._atomic_write_text(fw_nft.FW_JSON, json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", mode=0o644)
 
     return {
         "ok": True,

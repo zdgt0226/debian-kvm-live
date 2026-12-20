@@ -40,6 +40,7 @@ LIB_DIR = "/usr/local/lib/appliance-web"
 if LIB_DIR not in sys.path:
     sys.path.insert(0, LIB_DIR)
 import applog
+import alerts_mgr
 import gw_binaries
 import gw_profile
 import gw_subs
@@ -103,6 +104,9 @@ REQUEST_SOCKET_TIMEOUT = 30.0
 HEADER_READ_TIMEOUT = REQUEST_SOCKET_TIMEOUT
 WS_CONN_SEM = threading.BoundedSemaphore(8)
 _PREINIT_REBOOT_ARMED = False
+# Audit A-21: serializes the /api/first-boot INIT_MARKER check-to-write flow
+# (see the do_POST first-boot branch for the non-blocking acquire + 409).
+_FIRST_BOOT_LOCK = threading.Lock()
 http.client._MAXHEADERS = 100
 
 # Audit P2-1 (2026-12-15 log audit): browsers/clients aborting mid-response
@@ -501,7 +505,7 @@ def make_handler(web_port):
             self.send_header("Referrer-Policy", "same-origin")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
                 "img-src 'self' data:; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
             )
 
@@ -758,6 +762,13 @@ def make_handler(web_port):
                 self.close_connection = True
                 self._send_json(400, {"error": str(exc)})
                 return
+            # Audit A-08: bound the whole upload window like the backup/OTA
+            # streams — a stalled client must not hold a worker + RAM buffer
+            # indefinitely.
+            try:
+                self.connection.settimeout(300.0)
+            except OSError:
+                pass
             try:
                 res = pm_backup_stream.stream_image_upload(raw_name, self.rfile, length, overwrite=overwrite)
                 self._send_json(200, res)
@@ -780,6 +791,8 @@ def make_handler(web_port):
             # P1-1: the unsigned-firmware escape hatch is NEVER available during
             # the unauthenticated first-boot pre-init phase.
             allow_unsigned = (not was_preinit) and ((qs.get("allow_unsigned") or ["0"])[0].strip().lower() in ("1", "true", "yes"))
+            # M3: explicit downgrade opt-in (UI confirms before re-uploading).
+            allow_downgrade = (qs.get("allow_downgrade") or ["0"])[0].strip().lower() in ("1", "true", "yes")
             try:
                 length = self._parse_content_length(required=True)
             except LookupError as exc:
@@ -802,7 +815,7 @@ def make_handler(web_port):
                 pass
             bounded = pm_backup_stream._BoundedReader(self.rfile, length)
             try:
-                res = ota_mgr.install_ota_from_stream(bounded, total_bytes=length, source_label=fname, allow_unsigned=allow_unsigned)
+                res = ota_mgr.install_ota_from_stream(bounded, total_bytes=length, source_label=fname, allow_unsigned=allow_unsigned, allow_downgrade=allow_downgrade)
                 # Drain exact remaining trailing bytes from HTTP body so browser XHR never receives TCP RST
                 while bounded.remaining > 0:
                     ck = bounded.read(min(65536, bounded.remaining))
@@ -815,6 +828,16 @@ def make_handler(web_port):
                 if was_preinit:
                     _arm_preinit_reboot()
                 self._send_json(200, res)
+            except ota_mgr.DowngradeRequiredError as exc:
+                # M3: fail-closed downgrade gate — 409 + structured codes so the
+                # UI can ask for explicit confirmation and retry with allow_downgrade=1.
+                self.close_connection = True
+                self._send_json(409, {
+                    "error": str(exc),
+                    "code": "DOWNGRADE_CONFIRM_REQUIRED",
+                    "current_version": exc.current_version,
+                    "target_version": exc.target_version,
+                })
             except ValueError as exc:
                 self.close_connection = True
                 self._send_json(400, {"error": str(exc)})
@@ -932,6 +955,17 @@ def make_handler(web_port):
                     self._send_json(500, {"error": str(exc)})
                 return
 
+            # M3: storage water-level + P3 cache + S.M.A.R.T. health snapshot.
+            if path == "/api/system/storage-health":
+                if not self._require_auth():
+                    return
+                refresh = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                try:
+                    self._send_json(200, metrics_logs_mgr.read_storage_stats(force_smart=refresh))
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
             if path == "/api/pipeline/status":
                 if not self._require_auth():
                     return
@@ -994,13 +1028,17 @@ def make_handler(web_port):
             if path == "/api/network/state":
                 if not self._require_auth():
                     return
+                wg_ov = wg_core.get_wg_overview()
                 self._send_json(
                     200,
                     {
                         "interfaces": network_mgr.list_interfaces(),
                         "config": network_mgr.load_network_config(),
                         "rollback": network_mgr.get_rollback_status(),
-                        "wireguard": wg_core.get_wg_overview().get("interfaces", []),
+                        "wireguard": wg_ov.get("interfaces", []),
+                        # M4 (If-Match): revision tokens for optimistic locking
+                        "revision": persistence_mgr.config_file_revision(network_mgr.NET_JSON),
+                        "wireguard_revision": wg_ov.get("revision", ""),
                     },
                 )
                 return
@@ -1417,6 +1455,16 @@ def make_handler(web_port):
                     self._send_json(500, {"error": str(exc)})
                 return
 
+            # M2: proactive alert push (webhook / Telegram) — config, overview & test.
+            if path == "/api/alerts/overview":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, alerts_mgr.get_alerts_overview())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
             if path == "/api/backup/remote/list":
                 if not self._require_auth():
                     return
@@ -1619,99 +1667,112 @@ def make_handler(web_port):
                 return
 
             if path == "/api/first-boot":
-                if INIT_MARKER.exists():
-                    self._send_json(403, {"error": "Already initialized; please log in."})
+                # Audit A-21: serialize the whole first-boot flow — from the
+                # INIT_MARKER existence check through marker-write completion —
+                # so two concurrent requests can never both pass the gate
+                # (double chpasswd / double session issue). Non-blocking
+                # acquire answers 409 instead of queueing behind the run.
+                if not _FIRST_BOOT_LOCK.acquire(blocking=False):
+                    self._send_json(409, {"error": "First-boot initialization already in progress."})
                     return
-                if not self._require_preinit_or_auth(qs=qs):
-                    return
-                hostname = str(data.get("hostname") or "").strip() or socket.gethostname()
-                root_pw = str(data.get("root_password") or "")
-                ssh_pubkey = str(data.get("ssh_public_key") or "").strip()
-                persist = bool(data.get("persist", True))
-                if not re.match(r"^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$", hostname):
-                    self._send_json(400, {"error": "Invalid hostname."})
-                    return
-                if len(root_pw) < 6 or any(ch in root_pw for ch in ("\n", "\r", "\x00")):
-                    self._send_json(400, {"error": "Root password must be at least 6 characters and cannot contain newlines."})
-                    return
-                if ssh_pubkey:
-                    try:
-                        parse_ssh_pubkeys_text(ssh_pubkey)
-                    except ValueError as exc:
-                        self._send_json(400, {"error": f"Invalid SSH public key: {exc}"})
-                        return
                 try:
-                    apply_hostname(hostname)
-                    # Audit E-12 (was P3-5): rotate the self-signed TLS cert so
-                    # CN/SAN cover the new hostname. Takes effect with the
-                    # reboot that follows initialization (or next web start).
-                    try:
-                        _crt = TLS_CERT_DIR / "server.crt"
-                        if _crt.is_file() and not _tls_cert_matches_hostname(_crt, hostname):
-                            ensure_self_signed_tls_cert(TLS_CERT_DIR, hostname, force=True)
-                    except Exception as _texc:
-                        print(f"[appliance-web] TLS cert rotation skipped: {_texc}", file=sys.stderr, flush=True)
-                    chp = run_cmd(["chpasswd"], input_text=f"root:{root_pw}\n")
-                    if chp.returncode != 0:
-                        raise RuntimeError(chp.stderr.strip() or "chpasswd failed")
-                    persistence_mgr.sync_credentials_shadow()
+                    if INIT_MARKER.exists():
+                        self._send_json(403, {"error": "Already initialized; please log in."})
+                        return
+                    if not self._require_preinit_or_auth(qs=qs):
+                        return
+                    hostname = str(data.get("hostname") or "").strip() or socket.gethostname()
+                    root_pw = str(data.get("root_password") or "")
+                    ssh_pubkey = str(data.get("ssh_public_key") or "").strip()
+                    persist = bool(data.get("persist", True))
+                    if not re.match(r"^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$", hostname):
+                        self._send_json(400, {"error": "Invalid hostname."})
+                        return
+                    if len(root_pw) < 6 or any(ch in root_pw for ch in ("\n", "\r", "\x00")):
+                        self._send_json(400, {"error": "Root password must be at least 6 characters and cannot contain newlines."})
+                        return
                     if ssh_pubkey:
-                        add_ssh_keys(ssh_pubkey)
-
-                    if run_cmd(["id", "-u", "user"]).returncode == 0:
-                        run_cmd(["passwd", "-l", "user"])
-                        run_cmd(["usermod", "-s", "/usr/sbin/nologin", "user"])
-                        run_cmd(["gpasswd", "-d", "user", "sudo"])
-                    Path("/etc/sudoers.d/live").unlink(missing_ok=True)
-
-                    NOAUTOLOGIN_CONF.parent.mkdir(parents=True, exist_ok=True)
-                    NOAUTOLOGIN_CONF.write_text(
-                        "# Disabled automatically after appliance-web initialization\n"
-                        'LIVE_CONFIG_NOAUTOLOGIN="true"\n'
-                        'LIVE_CONFIG_NOTTYAUTOLOGIN="true"\n'
-                        'LIVE_CONFIG_NOROOT="true"\n'
-                        'LIVE_CONFIG_NOCOMPONENTS="hostname,openssh-server,user-setup,sudo"\n',
-                        encoding="utf-8",
-                    )
-
-                    for dropin in glob.glob("/run/systemd/generator/getty@tty*.service.d/live-config_autologin.conf"):
                         try:
-                            os.unlink(dropin)
-                        except OSError:
-                            pass
-                    run_cmd(["systemctl", "daemon-reload"])
-
-                    write_sshd_policy("yes", "yes", "first-boot")
-
-                    INIT_MARKER.parent.mkdir(parents=True, exist_ok=True)
-                    now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                    INIT_MARKER.write_text(
-                        f"initialized_at={now_utc}\ninitialized_via=web\nhostname={hostname}\n",
-                        encoding="utf-8",
-                    )
-                    os.chmod(INIT_MARKER, 0o644)
-                    RUN_VM_DIR.mkdir(parents=True, exist_ok=True)
-                    update_console_issue(web_port=web_port)
-
-                    run_cmd(["pkill", "-f", "/usr/local/sbin/appliance-init"])
-                    run_cmd(["systemctl", "restart", "getty@tty1.service"])
-
-                    save_output = ""
-                    if persist:
+                            parse_ssh_pubkeys_text(ssh_pubkey)
+                        except ValueError as exc:
+                            self._send_json(400, {"error": f"Invalid SSH public key: {exc}"})
+                            return
+                    try:
+                        apply_hostname(hostname)
+                        # Audit E-12 (was P3-5): rotate the self-signed TLS cert so
+                        # CN/SAN cover the new hostname. Takes effect with the
+                        # reboot that follows initialization (or next web start).
                         try:
-                            sr = persistence_mgr.save_state()
-                            save_output = sr.get("message", "Saved to USB.")
-                        except Exception as exc:
-                            save_output = f"Initialized in RAM (USB save warning: {exc})"
+                            _crt = TLS_CERT_DIR / "server.crt"
+                            if _crt.is_file() and not _tls_cert_matches_hostname(_crt, hostname):
+                                ensure_self_signed_tls_cert(TLS_CERT_DIR, hostname, force=True)
+                        except Exception as _texc:
+                            print(f"[appliance-web] TLS cert rotation skipped: {_texc}", file=sys.stderr, flush=True)
+                        chp = run_cmd(["chpasswd"], input_text=f"root:{root_pw}\n")
+                        if chp.returncode != 0:
+                            raise RuntimeError(chp.stderr.strip() or "chpasswd failed")
+                        persistence_mgr.sync_credentials_shadow()
+                        if ssh_pubkey:
+                            add_ssh_keys(ssh_pubkey)
 
-                    sid = create_session()
-                    self._send_json(
-                        200,
-                        {"ok": True, "save_output": save_output, "status": get_system_status(web_port=web_port, force_refresh=True)},
-                        extra_headers={"Set-Cookie": self._cookie_header(sid)},
-                    )
-                except Exception as exc:
-                    self._send_json(500, {"error": str(exc)})
+                        if run_cmd(["id", "-u", "user"]).returncode == 0:
+                            run_cmd(["passwd", "-l", "user"])
+                            run_cmd(["usermod", "-s", "/usr/sbin/nologin", "user"])
+                            run_cmd(["gpasswd", "-d", "user", "sudo"])
+                        Path("/etc/sudoers.d/live").unlink(missing_ok=True)
+
+                        NOAUTOLOGIN_CONF.parent.mkdir(parents=True, exist_ok=True)
+                        NOAUTOLOGIN_CONF.write_text(
+                            "# Disabled automatically after appliance-web initialization\n"
+                            'LIVE_CONFIG_NOAUTOLOGIN="true"\n'
+                            'LIVE_CONFIG_NOTTYAUTOLOGIN="true"\n'
+                            'LIVE_CONFIG_NOROOT="true"\n'
+                            'LIVE_CONFIG_NOCOMPONENTS="hostname,openssh-server,user-setup,sudo"\n',
+                            encoding="utf-8",
+                        )
+
+                        for dropin in glob.glob("/run/systemd/generator/getty@tty*.service.d/live-config_autologin.conf"):
+                            try:
+                                os.unlink(dropin)
+                            except OSError:
+                                pass
+                        run_cmd(["systemctl", "daemon-reload"])
+
+                        write_sshd_policy("yes", "yes", "first-boot")
+
+                        INIT_MARKER.parent.mkdir(parents=True, exist_ok=True)
+                        now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        INIT_MARKER.write_text(
+                            f"initialized_at={now_utc}\ninitialized_via=web\nhostname={hostname}\n",
+                            encoding="utf-8",
+                        )
+                        os.chmod(INIT_MARKER, 0o644)
+                        RUN_VM_DIR.mkdir(parents=True, exist_ok=True)
+                        update_console_issue(web_port=web_port)
+
+                        run_cmd(["pkill", "-f", "/usr/local/sbin/appliance-init"])
+                        run_cmd(["systemctl", "restart", "getty@tty1.service"])
+
+                        save_output = ""
+                        if persist:
+                            try:
+                                sr = persistence_mgr.save_state()
+                                save_output = sr.get("message", "Saved to USB.")
+                            except Exception as exc:
+                                save_output = f"Initialized in RAM (USB save warning: {exc})"
+
+                        sid = create_session()
+                        self._send_json(
+                            200,
+                            {"ok": True, "save_output": save_output, "status": get_system_status(web_port=web_port, force_refresh=True)},
+                            extra_headers={"Set-Cookie": self._cookie_header(sid)},
+                        )
+                    except Exception as exc:
+                        self._send_json(500, {"error": str(exc)})
+                    return
+
+                finally:
+                    _FIRST_BOOT_LOCK.release()
                 return
 
             if path == "/api/auth/login":
@@ -1779,6 +1840,7 @@ def make_handler(web_port):
                         str(data.get("url", "")).strip(),
                         allow_insecure_url=bool(data.get("allow_insecure_url", False)),
                         allow_unsigned=bool(data.get("allow_unsigned", False)),
+                        allow_downgrade=bool(data.get("allow_downgrade", False)),
                     )
                     self._send_json(202, res)
                 except Exception as exc:
@@ -1892,8 +1954,18 @@ def make_handler(web_port):
                         active_host_ip=self._active_host_ip(),
                         skip_rollback=skip_rollback,
                     )
+                    res["revision"] = persistence_mgr.config_file_revision(network_mgr.NET_JSON)
                     threading.Timer(2.5, update_console_issue, kwargs={"web_port": web_port}).start()
                     self._send_json(200, res)
+                except persistence_mgr.ConfigRevisionConflict as exc:
+                    # M4 (If-Match): 409 + current revision so the UI reloads, lets
+                    # the user review, and retries.
+                    self._send_json(409, {
+                        "error": str(exc),
+                        "code": "REVISION_CONFLICT",
+                        "resource": exc.resource,
+                        "revision": exc.revision,
+                    })
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -1904,9 +1976,21 @@ def make_handler(web_port):
 
             if path == "/api/network/bridge-add":
                 try:
-                    res = network_mgr.add_bridge_simple(data, active_host_ip=self._active_host_ip())
+                    res = network_mgr.add_bridge_simple(
+                        data,
+                        active_host_ip=self._active_host_ip(),
+                        expected_revision=str(data.get("revision") or ""),
+                    )
                     threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
                     self._send_json(200, res)
+                except persistence_mgr.ConfigRevisionConflict as exc:
+                    # B-05: 409 + current revision (see /api/network/apply).
+                    self._send_json(409, {
+                        "error": str(exc),
+                        "code": "REVISION_CONFLICT",
+                        "resource": exc.resource,
+                        "revision": exc.revision,
+                    })
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -1947,6 +2031,7 @@ def make_handler(web_port):
                         active_host_ip=self._active_host_ip(),
                         safe_mode=safe_mode,
                         detach_vlans=force_cleanup,
+                        expected_revision=str(data.get("revision") or ""),
                     )
                     if isinstance(res, dict):
                         res.setdefault("detached_vlans", [])
@@ -1954,24 +2039,56 @@ def make_handler(web_port):
                         res["warnings"] = warnings
                     threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
                     self._send_json(200, res)
+                except persistence_mgr.ConfigRevisionConflict as exc:
+                    # B-05: 409 + current revision (see /api/network/apply).
+                    self._send_json(409, {
+                        "error": str(exc),
+                        "code": "REVISION_CONFLICT",
+                        "resource": exc.resource,
+                        "revision": exc.revision,
+                    })
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
             if path == "/api/network/nic-update":
                 try:
-                    res = network_mgr.update_physical_nic_simple(data, active_host_ip=self._active_host_ip())
+                    res = network_mgr.update_physical_nic_simple(
+                        data,
+                        active_host_ip=self._active_host_ip(),
+                        expected_revision=str(data.get("revision") or ""),
+                    )
                     threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
                     self._send_json(200, res)
+                except persistence_mgr.ConfigRevisionConflict as exc:
+                    # B-05: 409 + current revision (see /api/network/apply).
+                    self._send_json(409, {
+                        "error": str(exc),
+                        "code": "REVISION_CONFLICT",
+                        "resource": exc.resource,
+                        "revision": exc.revision,
+                    })
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
 
             if path == "/api/network/vlan-upsert":
                 try:
-                    res = network_mgr.upsert_vlan_simple(data, active_host_ip=self._active_host_ip())
+                    res = network_mgr.upsert_vlan_simple(
+                        data,
+                        active_host_ip=self._active_host_ip(),
+                        expected_revision=str(data.get("revision") or ""),
+                    )
                     threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
                     self._send_json(200, res)
+                except persistence_mgr.ConfigRevisionConflict as exc:
+                    # B-05: 409 + current revision (see /api/network/apply).
+                    self._send_json(409, {
+                        "error": str(exc),
+                        "code": "REVISION_CONFLICT",
+                        "resource": exc.resource,
+                        "revision": exc.revision,
+                    })
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -1982,9 +2099,18 @@ def make_handler(web_port):
                         str(data.get("name", "")).strip(),
                         active_host_ip=self._active_host_ip(),
                         safe_mode=bool(data.get("safe_mode", True)),
+                        expected_revision=str(data.get("revision") or ""),
                     )
                     threading.Timer(2.0, update_console_issue, kwargs={"web_port": web_port}).start()
                     self._send_json(200, res)
+                except persistence_mgr.ConfigRevisionConflict as exc:
+                    # B-05: 409 + current revision (see /api/network/apply).
+                    self._send_json(409, {
+                        "error": str(exc),
+                        "code": "REVISION_CONFLICT",
+                        "resource": exc.resource,
+                        "revision": exc.revision,
+                    })
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -2125,7 +2251,17 @@ def make_handler(web_port):
 
             if path == "/api/wg/upsert":
                 try:
-                    self._send_json(200, wg_core.upsert_wg_interface(data))
+                    res = wg_core.upsert_wg_interface(data)
+                    res["revision"] = persistence_mgr.config_file_revision(wg_core.WG_JSON)
+                    self._send_json(200, res)
+                except persistence_mgr.ConfigRevisionConflict as exc:
+                    # M4 (If-Match): 409 + current revision (see /api/network/apply).
+                    self._send_json(409, {
+                        "error": str(exc),
+                        "code": "REVISION_CONFLICT",
+                        "resource": exc.resource,
+                        "revision": exc.revision,
+                    })
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -2154,7 +2290,17 @@ def make_handler(web_port):
             if path == "/api/firewall/apply":
                 try:
                     safe_mode = bool(data.get("safe_mode", True))
-                    self._send_json(200, fw_nft.apply_firewall_config(data, safe_mode=safe_mode, rollback_sec=60))
+                    res = fw_nft.apply_firewall_config(data, safe_mode=safe_mode, rollback_sec=60)
+                    res["revision"] = persistence_mgr.config_file_revision(fw_nft.FW_JSON)
+                    self._send_json(200, res)
+                except persistence_mgr.ConfigRevisionConflict as exc:
+                    # M4 (If-Match): 409 + current revision (see /api/network/apply).
+                    self._send_json(409, {
+                        "error": str(exc),
+                        "code": "REVISION_CONFLICT",
+                        "resource": exc.resource,
+                        "revision": exc.revision,
+                    })
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -2202,6 +2348,14 @@ def make_handler(web_port):
             if path == "/api/firewall/routing/apply":
                 try:
                     self._send_json(200, fw_routing.apply_policy_routing_config(data))
+                except persistence_mgr.ConfigRevisionConflict as exc:
+                    # Audit A-19: 409 + current revision (see /api/network/apply).
+                    self._send_json(409, {
+                        "error": str(exc),
+                        "code": "REVISION_CONFLICT",
+                        "resource": exc.resource,
+                        "revision": exc.revision,
+                    })
                 except Exception as exc:
                     self._send_json(400, {"error": str(exc)})
                 return
@@ -2636,6 +2790,23 @@ def make_handler(web_port):
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            if path == "/api/alerts/config":
+                try:
+                    self._send_json(200, alerts_mgr.save_alerts_config(data))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/alerts/test":
+                cfg_override = data.get("config") if isinstance(data.get("config"), dict) else None
+                try:
+                    self._send_json(200, alerts_mgr.send_test_alert(cfg_override=cfg_override))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
             if path == "/api/backup/remote/test":
                 try:
                     self._send_json(200, remote_backup_mgr.test_remote_backup(data))
@@ -2678,6 +2849,23 @@ def make_handler(web_port):
                 except Exception as exc:
                     APP_LOG.warning("remote backup %s failed: %s", "restore", exc)  # Audit P2-8
                     self._send_json(400, {"error": str(exc)})
+                return
+
+            # M1: lossless remote-backup verification (dry-run) — download,
+            # decrypt (EtM-verified for APPLNC2) and validate the archive in RAM
+            # only; never touches USB or live configuration.
+            if path == "/api/backup/remote/dry-run":
+                try:
+                    res = remote_backup_mgr.dry_run_remote_backup(
+                        str(data.get("filename", "")).strip(),
+                        str(data.get("passphrase", "") or ""),
+                    )
+                    self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    APP_LOG.warning("remote backup %s failed: %s", "dry-run", exc)  # Audit P2-8
+                    self._send_json(500, {"error": str(exc)})
                 return
 
             # --- SSH & Password ---
@@ -2776,7 +2964,10 @@ def make_handler(web_port):
             self.end_headers()
 
         def log_message(self, fmt, *args):
-            sys.stdout.write(f"[appliance-web] {self.address_string()} - {fmt % args}\n")
+            # Audit A-12: redact access-log query secrets (download/OTA/export
+            # tokens travel as ?token=...) so they never reach journald.
+            msg = re.sub(r"(token=)[^&\s]*", r"\1***", fmt % args)
+            sys.stdout.write(f"[appliance-web] {self.address_string()} - {msg}\n")
             sys.stdout.flush()
 
     return WebHandler

@@ -23,6 +23,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -42,6 +43,7 @@ import gw_common
 import appinfo
 import web_auth
 import web_common
+import web_sshkeys
 import web_system
 import gw_binaries
 import gw_diag
@@ -75,6 +77,7 @@ import logs_policy_mgr
 import backup_crypto
 import remote_backup_mgr
 import gw_smartselect
+import alerts_mgr
 
 
 def _load_appliance_web():
@@ -83,6 +86,29 @@ def _load_appliance_web():
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
     return mod
+
+
+WEB_SHARE_DIR = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
+
+def read_frontend_js(web_share: Path = None) -> str:
+    """M5b: the frontend business JS is split across js/*.js classic-script
+    modules (zero bundler) and wired into index.html in dependency order.
+    Read and concatenate them in that exact declaration order so every
+    historical static UI regression assertion (token presence, TDZ scan,
+    i18n wiring, data-action coverage, ...) keeps working verbatim against
+    the whole frontend instead of a single app.js."""
+    base = Path(web_share) if web_share is not None else WEB_SHARE_DIR
+    html = (base / "index.html").read_text(encoding="utf-8")
+    chunks = []
+    for m in re.finditer(r'<script src="/static/js/([^"]+\.js)"></script>', html):
+        chunk = (base / "js" / m.group(1)).read_text(encoding="utf-8")
+        if not chunk.endswith("\n"):
+            chunk += "\n"
+        chunks.append(chunk)
+    if not chunks:
+        raise AssertionError("no /static/js/*.js modules referenced by index.html")
+    return "".join(chunks)
 
 
 class TestPersistenceMgr(unittest.TestCase):
@@ -976,6 +1002,10 @@ class TestApplianceWebGuards(unittest.TestCase):
                 inst.requestline = f"PUT {inst.path} HTTP/1.1"
                 inst.client_address = ("127.0.0.1", 12345)
                 inst.close_connection = True
+                # Audit A-08 added connection.settimeout(300.0) to the image
+                # upload stream; a real socketserver handler always carries
+                # `.connection`, so the bare fake needs one too.
+                inst.connection = mock.Mock()
                 inst.send_response = lambda c: codes.append(c)
                 inst.send_header = lambda k, v: None
                 inst.end_headers = lambda: None
@@ -2986,7 +3016,7 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         idx = (share / "index.html").read_text(encoding="utf-8")
         self.assertIn('value="rsync"', idx)
         self.assertIn('id="rbPaneRsync"', idx)
-        js = (share / "app.js").read_text(encoding="utf-8")
+        js = read_frontend_js(share)
         self.assertIn("rsync_target:", js)
         self.assertIn("rbPaneRsync", js)
         i18n = (share / "i18n.js").read_text(encoding="utf-8")
@@ -4465,7 +4495,7 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
         self.assertIn("(not was_preinit)", wsrc)
         # Web UI expert escape hatches + i18n parity
         html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
-        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        js = read_frontend_js(self.WEB_SHARE)
         i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
         for token in ('id="otaAllowUnsigned"', 'id="otaAllowInsecureUrl"'):
             self.assertIn(token, html)
@@ -4560,9 +4590,9 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not available")
-        src = (self.WEB_SHARE / "app.js").read_text()
+        src = read_frontend_js(self.WEB_SHARE)
         m = re.search(r"// \[WG-CONFPARSER-START\][^\n]*\n(.*?)// \[WG-CONFPARSER-END\]", src, re.S)
-        self.assertIsNotNone(m, "WG-CONFPARSER markers missing in app.js")
+        self.assertIsNotNone(m, "WG-CONFPARSER markers missing in frontend js")
         sample = (
             "# legacy wg0.conf\n"
             "[Interface]\n"
@@ -4627,7 +4657,7 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not available")
-        src = (self.WEB_SHARE / "app.js").read_text()
+        src = read_frontend_js(self.WEB_SHARE)
         m = re.search(r"// \[WG-CONFPARSER-START\][^\n]*\n(.*?)// \[WG-CONFPARSER-END\]", src, re.S)
         self.assertIsNotNone(m)
         sample_off = "[Interface]\nListenPort = 99999\nMTU = abc\nFwMark = off\n"
@@ -4662,7 +4692,7 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
         node = shutil.which("node")
         if not node:
             self.skipTest("node not available")
-        src = (self.WEB_SHARE / "app.js").read_text()
+        src = read_frontend_js(self.WEB_SHARE)
         m = re.search(r"// \[WG-CONFPARSER-START\][^\n]*\n(.*?)// \[WG-CONFPARSER-END\]", src, re.S)
         self.assertIsNotNone(m)
         sample = (
@@ -4698,7 +4728,7 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
     def test_wg_derive_route_and_import_wiring(self):
         # Source-level wiring checks for the legacy .conf import feature
         html = (self.WEB_SHARE / "index.html").read_text()
-        js = (self.WEB_SHARE / "app.js").read_text()
+        js = read_frontend_js(self.WEB_SHARE)
         web = (REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-web").read_text()
         self.assertIn('id="btnWgImportConf"', html)
         self.assertIn('id="wgConfFile"', html)
@@ -4856,7 +4886,7 @@ class TestBatch2ReliabilityAndCrypto(unittest.TestCase):
     def test_ui_preload_banner_and_i18n_parity(self):
         import re
         self.assertIn("preloadWarnBanner", (self.WEB_SHARE / "index.html").read_text())
-        self.assertIn("preloadWarnBanner", (self.WEB_SHARE / "app.js").read_text())
+        self.assertIn("preloadWarnBanner", read_frontend_js(self.WEB_SHARE))
         js = (self.WEB_SHARE / "i18n.js").read_text()
         m = re.search(r"\bzh\s*:\s*\{", js)
         m_en = re.search(r"\ben\s*:\s*\{", js)
@@ -4907,7 +4937,7 @@ class TestGatewayProfileAndUi(unittest.TestCase):
         """honk's empty-subgroup diagnostic: a zero-member urltest group must
         be explicitly warned in both the group card and the editor preview
         (matching our compile-time zero-member skip)."""
-        js = (self.WEB_SHARE / "app.js").read_text()
+        js = read_frontend_js(self.WEB_SHARE)
         self.assertIn("renderGwUrltestGroups", js)
         self.assertIn("updateGwGroupPreview", js)
         # group card warning (cnt === 0 branch) + editor preview warning
@@ -4920,7 +4950,7 @@ class TestGatewayProfileAndUi(unittest.TestCase):
         """Phase 1.5 quick wins (doona-lite parity): source-grouped node table
         headers, protocol filter dropdown and result counter."""
         html = (self.WEB_SHARE / "index.html").read_text()
-        js = (self.WEB_SHARE / "app.js").read_text()
+        js = read_frontend_js(self.WEB_SHARE)
         css = (self.WEB_SHARE / "app.css").read_text()
         self.assertIn('id="gwNodeProtoFilter"', html)
         self.assertIn('id="mrNodeProtoFilter"', html)
@@ -4944,7 +4974,7 @@ class TestGatewayProfileAndUi(unittest.TestCase):
         """The UI bundles the OFL Inter font and the deprecated Split Rules
         (Advanced) module, routes, DOM, and manifest entry are completely removed."""
         html = (self.WEB_SHARE / "index.html").read_text()
-        js = (self.WEB_SHARE / "app.js").read_text()
+        js = read_frontend_js(self.WEB_SHARE)
         css = (self.WEB_SHARE / "app.css").read_text()
         sbin = (SBIN_DIR / "appliance-web").read_text()
         manifest = (REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest").read_text()
@@ -5001,7 +5031,7 @@ class TestGatewayProfileAndUi(unittest.TestCase):
         (4) EN/ZH-symmetric overwrite-confirmation i18n keys."""
         import re as _re
         css = (self.WEB_SHARE / "app.css").read_text(encoding="utf-8")
-        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        js = read_frontend_js(self.WEB_SHARE)
         i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
 
         # --- Item 2: stable scrollbar gutter + locked content width ---
@@ -5217,7 +5247,7 @@ class TestStaticIntegrity(unittest.TestCase):
         before the `let` but invoked only after module init) are whitelisted.
         """
         import re as _re
-        lines = (self.WEB_SHARE / "app.js").read_text().splitlines()
+        lines = read_frontend_js(self.WEB_SHARE).splitlines()
 
         # Whitelist: module-scope `let`s referenced from hoisted function
         # bodies that only run after the declaration statement executed.
@@ -5272,7 +5302,7 @@ class TestStaticIntegrity(unittest.TestCase):
                     issues.append((i + 1, name, j + 1))
                     break
                 j -= 1
-        self.assertEqual(issues, [], f"app.js TDZ regressions (decl line, name, use line): {issues}")
+        self.assertEqual(issues, [], f"frontend js TDZ regressions (decl line, name, use line): {issues}")
 
         # Targeted assertion: runDelayProbe must declare `eng` exactly once.
         src_blob = "\n".join(lines)
@@ -5424,6 +5454,12 @@ class TestExternalAuditFixes(unittest.TestCase):
         self.assertTrue(backup_crypto.is_encrypted(enc))
         self.assertFalse(backup_crypto.is_encrypted(data))
         self.assertTrue(enc.startswith(backup_crypto.MAGIC))
+        # M1: encrypt_bytes now emits APPLNC2 (Encrypt-then-MAC) envelopes.
+        self.assertEqual(backup_crypto.MAGIC, backup_crypto.MAGIC_V2)
+        info = backup_crypto.inspect_envelope(enc)
+        self.assertTrue(info["encrypted"])
+        self.assertEqual(info["version"], 2)
+        self.assertTrue(info["authenticated"])
         self.assertEqual(backup_crypto.decrypt_bytes(enc, "correct horse battery"), data)
         with self.assertRaises(ValueError):
             backup_crypto.decrypt_bytes(enc, "wrong-passphrase")
@@ -5436,9 +5472,12 @@ class TestExternalAuditFixes(unittest.TestCase):
         backup_crypto.encrypt_stream_headed(io.BytesIO(data), buf, "stream-secret-1")
         raw = buf.getvalue()
         self.assertTrue(backup_crypto.is_encrypted(raw))
+        # M1: APPLNC2 envelopes carry a trailing 32-byte HMAC tag after the ciphertext.
+        self.assertTrue(raw.startswith(backup_crypto.MAGIC_V2))
+        self.assertGreaterEqual(len(raw), len(backup_crypto.MAGIC_V2) + len(data) + backup_crypto.MAC_LEN)
         # decrypt the payload half manually through openssl (same as import path)
         import subprocess as _sp
-        body = raw[len(backup_crypto.MAGIC):]
+        body = raw[len(backup_crypto.MAGIC):-backup_crypto.MAC_LEN]
         env = {**os.environ, backup_crypto._PASS_ENV: "stream-secret-1"}
         p = _sp.run(backup_crypto._OSSL_BASE + ["-d", "-in", "-", "-out", "-"],
                     input=body, env=env, stdout=_sp.PIPE, stderr=_sp.PIPE)
@@ -5608,7 +5647,7 @@ class TestExternalAuditFixes(unittest.TestCase):
         sbin_src = (REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-web").read_text()
         self.assertIn("web_system.TLS_PORT = args.tls_port", sbin_src)
         self.assertIn("https_url", sbin_src)
-        app_js = (self.WEB_SHARE / "app.js").read_text()
+        app_js = read_frontend_js(self.WEB_SHARE)
         self.assertIn("proto_https_available", app_js)
 
     # ---- E-14: rsync key generation ----------------------------------------
@@ -5616,7 +5655,7 @@ class TestExternalAuditFixes(unittest.TestCase):
         self.assertTrue(hasattr(remote_backup_mgr, "generate_rsync_ssh_key"))
         sbin_src = (REPO_ROOT / "config/includes.chroot/usr/local/sbin/appliance-web").read_text()
         self.assertIn("/api/backup/remote/genkey", sbin_src)
-        app_js = (self.WEB_SHARE / "app.js").read_text()
+        app_js = read_frontend_js(self.WEB_SHARE)
         self.assertIn("btnRbGenKey", app_js)
 
     # ---- E-12: hostname-change cert rotation -------------------------------
@@ -5714,7 +5753,7 @@ class TestPhase2ConcurrencyAndFinal(unittest.TestCase):
 
     def test_phase2_wiring(self):
         sbin_src = (SBIN_DIR / "appliance-web").read_text()
-        js = (TestGatewayProfileAndUi.WEB_SHARE / "app.js").read_text()
+        js = read_frontend_js(TestGatewayProfileAndUi.WEB_SHARE)
         html = (TestGatewayProfileAndUi.WEB_SHARE / "index.html").read_text()
         # sbin: apply route forwards revision + catches the conflict as 409
         self.assertIn('data.get("revision", "")', sbin_src)
@@ -6079,7 +6118,7 @@ class TestSimpleRoutingMode(unittest.TestCase):
     def test_simple_routing_ui_and_i18n_wiring(self):
         import re
         html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
-        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        js = read_frontend_js(self.WEB_SHARE)
         i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
 
         for token in ('data-sub="gw-simple"', 'id="sub-gw-simple"', 'id="modalSrRule"', 'id="srRulesBody"', 'id="btnSrSaveApply"'):
@@ -6091,7 +6130,7 @@ class TestSimpleRoutingMode(unittest.TestCase):
         for token in ('"gw-simple"', "loadSimpleRouting", "saveSimpleRouting", '"modalSrRule"', "/api/proxy/simple-routing/apply"):
             self.assertIn(token, js)
         for token in ("renderSrGroupsSection", "gwGroupAfterSaveCb", "btnSrEditQuickGroup"):
-            self.assertIn(token, js, f"app.js missing {token}")
+            self.assertIn(token, js, f"frontend js missing {token}")
 
         css = (self.WEB_SHARE / "app.css").read_text(encoding="utf-8")
         for token in (".sr-groups-grid", ".sr-group-item", ".sr-quick-reg-bar", ".sr-target-row"):
@@ -7371,7 +7410,15 @@ class TestSmartSelectApiAndService(unittest.TestCase):
                 # (a) live daemon mode: saved config enabled + engine running + live PID
                 #     -> delegate via SIGUSR1, no inline state write
                 pid_p.write_text("4242\n", encoding="utf-8")
-                with mock.patch.object(os, "kill") as m_kill:
+                # Audit B-08: notify_daemon() now validates /proc/<pid>/cmdline
+                # before signaling (PID-reuse guard), so the daemon-mode test
+                # simulates the daemon cmdline under a fake proc root.
+                fake_proc = Path(td) / "proc"
+                (fake_proc / "4242").mkdir(parents=True)
+                (fake_proc / "4242" / "cmdline").write_bytes(
+                    b"/usr/local/sbin/appliance-smart-select\x00\x00")
+                with mock.patch.object(gw_smartselect, "SMART_SELECT_PROC_ROOT", fake_proc), \
+                     mock.patch.object(os, "kill") as m_kill:
                     res = gw_smartselect.trigger_probe_now()
                 self.assertTrue(res["ok"])
                 self.assertEqual(res["mode"], "live")
@@ -7963,8 +8010,8 @@ class TestSmartSelectUiAndI18n(unittest.TestCase):
             self.assertIn(token, html, f"index.html missing {token}")
 
     def test_smart_select_js_wiring(self):
-        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
-        self.assertNotIn("\r", js, "app.js must stay pure LF")
+        js = read_frontend_js(self.WEB_SHARE)
+        self.assertNotIn("\r", js, "frontend js must stay pure LF")
         for token in ('"gw-smart"', '"modalSsLogs"', "loadSmartSelectStatus", "saveSmartSelect",
                       "triggerSmartSelectProbe", "/api/proxy/smart-select/status",
                       "/api/proxy/smart-select/apply", "/api/proxy/smart-select/probe-now",
@@ -7972,7 +8019,7 @@ class TestSmartSelectUiAndI18n(unittest.TestCase):
                       # Stage 2 dual-mode Probe Now wiring
                       "merged_node_delays", '"gw-smart-probe"', "ssIsPreviewMode",
                       "ssProbeProgressWrap", "ssProbeFastActive", "ssProbeWaitUntilTs"):
-            self.assertIn(token, js, f"app.js missing {token}")
+            self.assertIn(token, js, f"frontend js missing {token}")
 
     def test_smart_select_css_scope_styles(self):
         css = (self.WEB_SHARE / "app.css").read_text(encoding="utf-8")
@@ -9608,8 +9655,8 @@ class TestObservabilityAndRoutingUi(unittest.TestCase):
         self.assertIn('data-sub="gw-activity"', html)
 
     def test_observability_and_routing_js_wiring(self):
-        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
-        self.assertNotIn("\r", js, "app.js must stay pure LF")
+        js = read_frontend_js(self.WEB_SHARE)
+        self.assertNotIn("\r", js, "frontend js must stay pure LF")
         for token in (
             "/api/system/health",
             "/api/proxy/connections",
@@ -9629,7 +9676,7 @@ class TestObservabilityAndRoutingUi(unittest.TestCase):
             "gwSelCloseConns",
             "close_conns",
         ):
-            self.assertIn(token, js, f"app.js missing {token}")
+            self.assertIn(token, js, f"frontend js missing {token}")
 
     def test_observability_css_and_rose_pine_palette_clean(self):
         css = (self.WEB_SHARE / "app.css").read_text(encoding="utf-8")
@@ -9647,7 +9694,7 @@ class TestObservabilityAndRoutingUi(unittest.TestCase):
         import re as _re
         i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
         html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
-        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        js = read_frontend_js(self.WEB_SHARE)
         self.assertNotIn("\r", i18n, "i18n.js must stay pure LF")
         m_zh = _re.search(r"\bzh\s*:\s*\{", i18n)
         m_en = _re.search(r"\ben\s*:\s*\{", i18n)
@@ -10389,8 +10436,8 @@ class TestLogsPolicyAndDegradationI18n(unittest.TestCase):
         self.assertIn('<option value="appliance-smart-select">appliance-smart-select</option>', html)
 
     def test_batch_b_app_js_wiring(self):
-        js = (REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web/app.js").read_text(encoding="utf-8")
-        self.assertNotIn("\r", js, "app.js must stay pure LF")
+        js = read_frontend_js()
+        self.assertNotIn("\r", js, "frontend js must stay pure LF")
         for token in (
             "/api/logs/policy",
             "/api/logs/maintenance",
@@ -10407,7 +10454,7 @@ class TestLogsPolicyAndDegradationI18n(unittest.TestCase):
             "detail_key",
             "i18nKeyExists",
         ):
-            self.assertIn(token, js, f"app.js missing {token}")
+            self.assertIn(token, js, f"frontend js missing {token}")
         # xterm Escape/Tab passthrough guards: the terminal modal must not
         # swallow Escape (vim/less) or Tab (shell completion) while focused.
         self.assertGreaterEqual(js.count('activeModalId === "modalWebTerminal" && _inXterm'), 2)
@@ -10447,7 +10494,7 @@ class TestLogsPolicyAndDegradationI18n(unittest.TestCase):
         share = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
         i18n = (share / "i18n.js").read_text(encoding="utf-8")
         html = (share / "index.html").read_text(encoding="utf-8")
-        js = (share / "app.js").read_text(encoding="utf-8")
+        js = read_frontend_js(share)
         self.assertNotIn("\r", i18n, "i18n.js must stay pure LF")
         m_zh = _re.search(r"\bzh\s*:\s*\{", i18n)
         m_en = _re.search(r"\ben\s*:\s*\{", i18n)
@@ -10643,9 +10690,9 @@ class TestBridgeOccupancyAndGlobalConfirmModal(unittest.TestCase):
         import re as _re
         share = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
         html = (share / "index.html").read_text(encoding="utf-8")
-        js = (share / "app.js").read_text(encoding="utf-8")
+        js = read_frontend_js(share)
         i18n = (share / "i18n.js").read_text(encoding="utf-8")
-        for txt, label in ((html, "index.html"), (js, "app.js"), (i18n, "i18n.js")):
+        for txt, label in ((html, "index.html"), (js, "frontend js"), (i18n, "i18n.js")):
             self.assertNotIn("btnPresetDualMacvtap", txt, f"preset button id left in {label}")
             self.assertNotIn("net_preset_dual_macvtap", txt, f"preset i18n key left in {label}")
         self.assertNotIn("\r", i18n, "i18n.js must stay pure LF")
@@ -11424,14 +11471,14 @@ class TestMacvtapTransitAndBridgeDhcpFixes(unittest.TestCase):
 
     # --------------------- Frontend wiring + i18n parity + module boundary
     def test_frontend_macvtap_transit_and_dhcp_renew_wiring(self):
-        js = (self.WEB_SHARE / "app.js").read_text(encoding="utf-8")
+        js = read_frontend_js(self.WEB_SHARE)
         i18n = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
         for tok in (
             "macvtap_nic_details", "NIC_IN_BRIDGE", "force_detach_bridge",
             "window._openConfirm", "quickTransitExists", "net_transit_exists",
             "window._renewDhcp", "/api/network/dhcp-renew",
         ):
-            self.assertIn(tok, js, f"app.js missing {tok}")
+            self.assertIn(tok, js, f"frontend js missing {tok}")
         for key in (
             "nic_in_bridge_title", "nic_in_bridge_msg", "nic_in_bridge_confirm",
             "nic_in_bridge_active_err", "net_transit_exists",
@@ -11650,7 +11697,7 @@ class TestAuditImmediateFixes(unittest.TestCase):
     def test_ipv4_only_guidance_wiring_and_i18n(self):
         share = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
         idx = (share / "index.html").read_text(encoding="utf-8")
-        js = (share / "app.js").read_text(encoding="utf-8")
+        js = read_frontend_js(share)
         i18n = (share / "i18n.js").read_text(encoding="utf-8")
         self.assertIn("ipv4_only", idx)
         self.assertIn("gw_dns_strategy_note", idx)
@@ -11918,7 +11965,7 @@ class TestRoleBasedEbpfInterfaceResolution(unittest.TestCase):
         self.assertIn('value="auto"', lan_input)
         self.assertIn('placeholder="auto"', lan_input)
 
-        js = (REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web/app.js").read_text(encoding="utf-8")
+        js = read_frontend_js()
         self.assertIn('lan_iface: "auto"', js)
         self.assertIn('value.trim() || "auto"', js)
         self.assertIn('(p.transparent && p.transparent.lan_iface) || "auto"', js)
@@ -11934,6 +11981,3177 @@ class TestRoleBasedEbpfInterfaceResolution(unittest.TestCase):
         en_keys = set(re.findall(r"^\s*([A-Za-z0-9_]+)\s*:", en_sec, re.M))
         zh_keys = set(re.findall(r"^\s*([A-Za-z0-9_]+)\s*:", zh_sec, re.M))
         self.assertEqual(en_keys, zh_keys)
+
+
+class TestCgroupTmpfsIsolationFixes(unittest.TestCase):
+    """toram tmpfs hardening: cgroup v2 charges tmpfs (shmem) writes to the
+    writing process's cgroup, so heavy engine-binary work and /run/vm syncs must
+    never pile into appliance-web.service's 192M limit. Covers zero-copy
+    same-directory installs, transient-unit isolation via systemd-run, the
+    --isolated-op child entrypoint and the MemoryHigh headroom bump."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # ---- zero-copy atomic replace in _install_validated_binary_file
+    def test_install_validated_binary_zero_copy_same_dir(self):
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        target = bin_dir / "sing-box"
+        tmp_p = bin_dir / ".sing-box-elf-xyz"
+        payload = b"\x7fELF" + b"\x00" * 256
+        tmp_p.write_bytes(payload)
+        with mock.patch.object(gw_binaries, "SINGBOX_LOCAL_BIN", target), \
+             mock.patch.object(gw_binaries, "_run_dropped",
+                               return_value=subprocess.CompletedProcess(["v"], 0, "1.14.4\n", "")), \
+             mock.patch.object(gw_binaries.gw_common, "_run",
+                               return_value=subprocess.CompletedProcess(["sys"], 0, "inactive\n", "")), \
+             mock.patch.object(gw_binaries, "get_binary_info", return_value={"installed": True}), \
+             mock.patch.object(gw_binaries.shutil, "copy2") as m_copy:
+            res = gw_binaries._install_validated_binary_file("sing-box", tmp_p, persist_usb=False)
+        self.assertTrue(res["ok"])
+        self.assertEqual(target.read_bytes(), payload)
+        self.assertFalse((bin_dir / "sing-box.new").exists(),
+                         "same-dir install must not create a .new staging copy (shmem double-charge)")
+        m_copy.assert_not_called()
+        self.assertEqual(target.stat().st_mode & 0o777, 0o755, "chmod 0o755 must survive the replace")
+
+    def test_install_validated_binary_cross_dir_failure_cleans_staging(self):
+        src_dir = self.root / "src"
+        tgt_dir = self.root / "tgt"
+        src_dir.mkdir()
+        tgt_dir.mkdir()
+        tmp_p = src_dir / ".mirage-rs-elf-abc"
+        tmp_p.write_bytes(b"\x7fELF" + b"\x01" * 128)
+        target = tgt_dir / "mirage-rs"
+        with mock.patch.object(gw_binaries, "MIRAGE_BIN", target), \
+             mock.patch.object(gw_binaries, "_run_dropped",
+                               return_value=subprocess.CompletedProcess(["v"], 0, "1.0\n", "")), \
+             mock.patch.object(gw_binaries.gw_common, "_run",
+                               return_value=subprocess.CompletedProcess(["sys"], 0, "inactive\n", "")), \
+             mock.patch.object(gw_binaries.os, "replace", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                gw_binaries._install_validated_binary_file("mirage-rs", tmp_p, persist_usb=False)
+        self.assertFalse((tgt_dir / "mirage-rs.new").exists(),
+                         "failed cross-dir install must not leave a .new zombie (70 MiB tmpfs leak)")
+        self.assertFalse(target.exists())
+
+    # ---- _should_isolate_cgroup gating
+    def test_should_isolate_cgroup_gating(self):
+        cg = self.root / "cgroup"
+        sysdir = self.root / "systemd-system"
+        sysdir.mkdir()
+        # Inside appliance-web.service with systemd-run available -> isolate
+        cg.write_text("0::/system.slice/appliance-web.service\n1:name=systemd:/\n", encoding="utf-8")
+        with mock.patch.object(gw_binaries, "_SELF_CGROUP_PATH", cg), \
+             mock.patch.object(gw_binaries, "_SYSTEMD_SYSTEM_DIR", sysdir), \
+             mock.patch.object(gw_binaries.shutil, "which", return_value="/usr/bin/systemd-run"), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("APPLIANCE_BIN_ISOLATED", None)
+            self.assertTrue(gw_binaries._should_isolate_cgroup())
+        # Already inside the APPLIANCE_BIN_ISOLATED=1 child -> never recurse
+        with mock.patch.object(gw_binaries, "_SELF_CGROUP_PATH", cg), \
+             mock.patch.object(gw_binaries, "_SYSTEMD_SYSTEM_DIR", sysdir), \
+             mock.patch.object(gw_binaries.shutil, "which", return_value="/usr/bin/systemd-run"), \
+             mock.patch.dict(os.environ, {"APPLIANCE_BIN_ISOLATED": "1"}):
+            self.assertFalse(gw_binaries._should_isolate_cgroup())
+        # Not inside appliance-web.service -> direct in-process path
+        cg.write_text("0::/user.slice/user-0.slice/session.scope\n", encoding="utf-8")
+        with mock.patch.object(gw_binaries, "_SELF_CGROUP_PATH", cg), \
+             mock.patch.object(gw_binaries, "_SYSTEMD_SYSTEM_DIR", sysdir), \
+             mock.patch.object(gw_binaries.shutil, "which", return_value="/usr/bin/systemd-run"), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("APPLIANCE_BIN_ISOLATED", None)
+            self.assertFalse(gw_binaries._should_isolate_cgroup())
+        # systemd-run unavailable -> direct in-process path
+        cg.write_text("0::/system.slice/appliance-web.service\n", encoding="utf-8")
+        with mock.patch.object(gw_binaries, "_SELF_CGROUP_PATH", cg), \
+             mock.patch.object(gw_binaries, "_SYSTEMD_SYSTEM_DIR", sysdir), \
+             mock.patch.object(gw_binaries.shutil, "which", return_value=None), \
+             mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("APPLIANCE_BIN_ISOLATED", None)
+            self.assertFalse(gw_binaries._should_isolate_cgroup())
+
+    # ---- install_engine_from_github / install_engine_binary_file isolation dispatch
+    def test_install_from_github_isolated_transient_unit(self):
+        ok_payload = {"ok": True, "engine": "sing-box", "version": "1.14.4",
+                      "path": "/usr/local/bin/sing-box"}
+        recorded = {}
+        def fake_run(cmd, **kwargs):
+            recorded["cmd"] = cmd
+            return subprocess.CompletedProcess(cmd, 0, json.dumps(ok_payload).encode("utf-8"), b"")
+        with mock.patch.object(gw_binaries, "_should_isolate_cgroup", return_value=True), \
+             mock.patch.object(gw_binaries.subprocess, "run", side_effect=fake_run):
+            res = gw_binaries.install_engine_from_github("sing-box", version="1.14.4", persist_usb=False)
+        self.assertEqual(res, ok_payload)
+        cmd = recorded["cmd"]
+        self.assertEqual(cmd[0], "systemd-run")
+        for flag in ("--quiet", "--wait", "--collect", "--pipe"):
+            self.assertIn(flag, cmd)
+        self.assertTrue(any(c.startswith("--unit=appliance-bin-github-") for c in cmd), cmd)
+        self.assertIn("--setenv=APPLIANCE_BIN_ISOLATED=1", cmd)
+        here = Path(gw_binaries.__file__).resolve()
+        self.assertIn(f"--setenv=PYTHONPATH={here.parent}", cmd)
+        self.assertIn("/usr/bin/python3", cmd)
+        self.assertIn("-B", cmd)
+        self.assertEqual(cmd[cmd.index("--isolated-op") + 1], "github")
+        self.assertEqual(
+            cmd[cmd.index("--payload-json") + 1],
+            json.dumps({"engine": "sing-box", "version": "1.14.4", "mirror_prefix": "",
+                        "persist_usb": False, "allow_unverified": False}, ensure_ascii=False),
+        )
+
+    def test_install_from_github_isolated_error_restoration(self):
+        def fake_run_factory(rc, stdout):
+            def fake_run(cmd, **kwargs):
+                return subprocess.CompletedProcess(cmd, rc, stdout, b"")
+            return fake_run
+        cases = [
+            (1, json.dumps({"ok": False, "error_type": "ValueError",
+                            "error": "Invalid sing-box version format: 'bad'"}).encode("utf-8"), ValueError),
+            (1, json.dumps({"ok": False, "error_type": "RuntimeError",
+                            "error": "No matching sing-box GitHub Release found"}).encode("utf-8"), RuntimeError),
+            (1, b"Failed to enqueue unit: connection refused", RuntimeError),  # non-JSON garbage
+        ]
+        for rc, stdout, exc_type in cases:
+            with mock.patch.object(gw_binaries, "_should_isolate_cgroup", return_value=True), \
+                 mock.patch.object(gw_binaries.subprocess, "run",
+                                   side_effect=fake_run_factory(rc, stdout)):
+                with self.assertRaises(exc_type):
+                    gw_binaries.install_engine_from_github("sing-box", version="bad")
+
+    def test_install_binary_file_isolated_streams_stdin(self):
+        src = self.root / "upload.bin"
+        blob = b"\x7fELF" + b"\x00" * 128
+        src.write_bytes(blob)
+        captured = {}
+        def fake_run(cmd, stdin=None, capture_output=True, timeout=180):
+            captured["cmd"] = cmd
+            captured["piped"] = stdin.read() if stdin is not None else None
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"ok": True, "version": "1.14.4"}).encode("utf-8"), b"")
+        with mock.patch.object(gw_binaries, "_should_isolate_cgroup", return_value=True), \
+             mock.patch.object(gw_binaries.subprocess, "run", side_effect=fake_run):
+            res = gw_binaries.install_engine_binary_file("sing-box", "sing-box.tar.gz", src, persist_usb=True)
+        self.assertTrue(res["ok"])
+        self.assertEqual(captured["piped"], blob, "upload must be piped through the transient unit's stdin")
+        cmd = captured["cmd"]
+        self.assertEqual(cmd[0], "systemd-run")
+        self.assertIn("--pipe", cmd)
+        self.assertTrue(any(c.startswith("--unit=appliance-bin-stream-file-") for c in cmd), cmd)
+        self.assertEqual(cmd[cmd.index("--isolated-op") + 1], "stream-file")
+        self.assertEqual(
+            json.loads(cmd[cmd.index("--payload-json") + 1]),
+            {"engine": "sing-box", "filename": "sing-box.tar.gz", "persist_usb": True},
+        )
+
+    # ---- --isolated-op child entrypoint (main_isolated)
+    def test_isolated_op_main_handlers(self):
+        import contextlib
+        blob = b"\x7fELF" + b"\x02" * 256
+
+        class _FakeStdin:
+            def __init__(self, data):
+                self.buffer = io.BytesIO(data)
+
+        # stream-file: pipes stdin into a /tmp staging file, then reuses install_engine_binary_file
+        staged = {}
+        def fake_install(engine, filename, src_path, persist_usb=True):
+            staged["src"] = Path(src_path).read_bytes()
+            staged["args"] = (engine, filename, persist_usb)
+            staged["staged_exists"] = Path(src_path).is_file()
+            return {"ok": True, "version": "9.9.9"}
+        before_tmp = set(Path("/tmp").glob(".sing-box-elf-*"))
+        buf = io.StringIO()
+        with mock.patch.object(gw_binaries.sys, "stdin", _FakeStdin(blob)), \
+             mock.patch.object(gw_binaries, "install_engine_binary_file", side_effect=fake_install), \
+             contextlib.redirect_stdout(buf):
+            rc = gw_binaries.main_isolated([
+                "--isolated-op", "stream-file", "--payload-json",
+                json.dumps({"engine": "sing-box", "filename": "sing-box.tar.gz", "persist_usb": False}),
+            ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(staged["src"], blob)
+        self.assertEqual(staged["args"], ("sing-box", "sing-box.tar.gz", False))
+        self.assertEqual(json.loads(buf.getvalue()), {"ok": True, "version": "9.9.9"})
+        self.assertTrue(staged["staged_exists"], "stdin must be staged to a real file before install")
+        self.assertEqual(set(Path("/tmp").glob(".sing-box-elf-*")), before_tmp,
+                         "staging file must be cleaned up after the isolated op")
+
+        # github: delegates to install_engine_from_github with the full payload
+        buf2 = io.StringIO()
+        with mock.patch.object(gw_binaries, "install_engine_from_github",
+                               return_value={"ok": True, "version": "1.14.4"}) as m_gi, \
+             contextlib.redirect_stdout(buf2):
+            rc = gw_binaries.main_isolated([
+                "--isolated-op", "github", "--payload-json",
+                json.dumps({"engine": "sing-box", "version": "1.14.4",
+                            "mirror_prefix": "https://mirror.local/", "persist_usb": True,
+                            "allow_unverified": True}),
+            ])
+        self.assertEqual(rc, 0)
+        m_gi.assert_called_once_with(engine="sing-box", version="1.14.4",
+                                     mirror_prefix="https://mirror.local/",
+                                     persist_usb=True, allow_unverified=True)
+        self.assertEqual(json.loads(buf2.getvalue()), {"ok": True, "version": "1.14.4"})
+
+        # failure path: rc 1 + {"ok": false, error_type, error} JSON on stdout
+        buf3 = io.StringIO()
+        with mock.patch.object(gw_binaries, "install_engine_from_github",
+                               side_effect=ValueError("Invalid version")), \
+             contextlib.redirect_stdout(buf3):
+            rc = gw_binaries.main_isolated(["--isolated-op", "github", "--payload-json", "{}"])
+        self.assertEqual(rc, 1)
+        err = json.loads(buf3.getvalue())
+        self.assertFalse(err["ok"])
+        self.assertEqual(err["error_type"], "ValueError")
+        self.assertEqual(err["error"], "Invalid version")
+
+        # unknown mode -> rc 1 ValueError JSON
+        buf4 = io.StringIO()
+        with contextlib.redirect_stdout(buf4):
+            rc = gw_binaries.main_isolated(["--isolated-op", "bogus", "--payload-json", "{}"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(json.loads(buf4.getvalue())["error_type"], "ValueError")
+
+    # ---- pm_backup_stream /run/vm sync isolation
+    def _run_image_upload(self, isolated):
+        usb = self.root / "usb"
+        run_vm = self.root / "run_vm"
+        usb.mkdir()
+        run_vm.mkdir()
+        calls = []
+        def rec_run(cmd, timeout=60):
+            calls.append(cmd)
+            if "cp" in cmd and len(cmd) >= 2:
+                # Emulate the real cp materialising its destination so the
+                # post-copy ram_tmp.is_file() check + os.replace can proceed.
+                Path(cmd[-1]).write_bytes(b"Q" * 512)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        with mock.patch.object(persistence_mgr, "RAM_VM_DIR", run_vm), \
+             mock.patch.object(persistence_mgr, "appliance_lock"), \
+             mock.patch.object(persistence_mgr, "mount_persistence") as m_mnt, \
+             mock.patch.object(pm_backup_stream, "_should_isolate_vm_sync", return_value=isolated), \
+             mock.patch.object(persistence_mgr, "_run", side_effect=rec_run):
+            m_mnt.return_value.__enter__.return_value = (usb, "/dev/fake1")
+            res = pm_backup_stream.stream_image_upload("chr.qcow2", io.BytesIO(b"Q" * 512), 512)
+        self.assertTrue(res["ok"])
+        cp_calls = [c for c in calls if "cp" in c]
+        self.assertEqual(len(cp_calls), 1, calls)
+        return cp_calls[0], run_vm
+
+    def test_vm_sync_isolated_wraps_cp_in_systemd_run(self):
+        cmd, run_vm = self._run_image_upload(isolated=True)
+        # F1/A-01: the shared _copy_image_to_ram_tmp helper emits the unit as a
+        # single `--unit=<prefix>-<ms>` argument.
+        self.assertEqual(cmd[:4], ["systemd-run", "--quiet", "--wait", "--collect"])
+        self.assertTrue(cmd[4].startswith("--unit=appliance-vm-sync-"), cmd)
+        dst = self.root / "usb" / "v2" / "images" / "chr.qcow2"
+        self.assertEqual(cmd[5:], ["cp", "--sparse=always", "-p", str(dst),
+                                   str(run_vm / ".chr.qcow2.tmp")])
+        self.assertTrue((run_vm / "chr.qcow2").is_file(), "synced image must land in /run/vm")
+
+    def test_vm_sync_direct_cp_when_not_isolated(self):
+        cmd, run_vm = self._run_image_upload(isolated=False)
+        dst = self.root / "usb" / "v2" / "images" / "chr.qcow2"
+        self.assertEqual(cmd[0], "cp")
+        self.assertEqual(cmd[1:], ["--sparse=always", "-p", str(dst), str(run_vm / ".chr.qcow2.tmp")])
+        self.assertTrue((run_vm / "chr.qcow2").is_file())
+
+    # ---- appliance-web.service memory headroom
+    def test_appliance_web_service_memory_headroom(self):
+        unit = (REPO_ROOT / "config/includes.chroot/etc/systemd/system/appliance-web.service").read_text(encoding="utf-8")
+        self.assertIn("MemoryHigh=160M", unit)
+        self.assertIn("MemoryMax=192M", unit)
+        self.assertIn("PrivateTmp=yes", unit)
+
+
+class TestEncryptThenMacAndRemoteDryRun(unittest.TestCase):
+    """M1: APPLNC2 Encrypt-then-MAC envelopes + lossless remote dry-run verification."""
+
+    # ---- APPLNC2 buffered envelope ----------------------------------------
+    def test_applnc2_roundtrip_and_tamper_rejected(self):
+        data = os.urandom(5000)
+        enc = backup_crypto.encrypt_bytes(data, "etm-passphrase-1")
+        self.assertTrue(enc.startswith(backup_crypto.MAGIC_V2))
+        self.assertFalse(enc.startswith(backup_crypto.MAGIC_V1))
+        info = backup_crypto.inspect_envelope(enc)
+        self.assertEqual(info, {"encrypted": True, "version": 2, "authenticated": True})
+        self.assertEqual(backup_crypto.decrypt_bytes(enc, "etm-passphrase-1"), data)
+
+        # Wrong passphrase: the MAC mismatch must be rejected BEFORE decryption.
+        with self.assertRaises(ValueError) as cm:
+            backup_crypto.decrypt_bytes(enc, "wrong-passphrase")
+        self.assertIn("authentication tag mismatch", str(cm.exception))
+
+        # Any 1-bit flip (magic / Salted__ header / ciphertext / tag) must be rejected.
+        flip_positions = (
+            0,                                        # magic
+            len(backup_crypto.MAGIC_V2) + 3,          # inside 'Salted__'
+            len(backup_crypto.MAGIC_V2) + 40,         # ciphertext body
+            len(enc) - backup_crypto.MAC_LEN // 2,    # MAC tag
+        )
+        for pos in flip_positions:
+            bad = bytearray(enc)
+            bad[pos] ^= 0x01
+            with self.assertRaises(ValueError, msg=f"flip at offset {pos}"):
+                backup_crypto.decrypt_bytes(bytes(bad), "etm-passphrase-1")
+
+        # Truncated APPLNC2 envelope must be rejected, never fed to openssl.
+        with self.assertRaises(ValueError):
+            backup_crypto.decrypt_bytes(enc[:-backup_crypto.MAC_LEN], "etm-passphrase-1")
+
+    def test_applnc2_mac_key_domain_separation(self):
+        salt = b"\x01\x02\x03\x04\x05\x06\x07\x08"
+        key = backup_crypto.derive_mac_key("some-passphrase", salt)
+        self.assertEqual(len(key), backup_crypto.MAC_LEN)
+        # Deterministic and salt/passphrase dependent.
+        self.assertEqual(key, backup_crypto.derive_mac_key("some-passphrase", salt))
+        self.assertNotEqual(key, backup_crypto.derive_mac_key("other-passphrase", salt))
+        self.assertNotEqual(key, backup_crypto.derive_mac_key("some-passphrase", salt + b"x"))
+
+    # ---- APPLNC1 legacy backward compatibility ------------------------------
+    def test_applnc1_backward_compat(self):
+        data = os.urandom(2048)
+        enc = backup_crypto._encrypt_bytes_v1(data, "legacy-pass-1")
+        self.assertTrue(enc.startswith(backup_crypto.MAGIC_V1))
+        self.assertTrue(backup_crypto.is_encrypted(enc))
+        info = backup_crypto.inspect_envelope(enc)
+        self.assertEqual(info, {"encrypted": True, "version": 1, "authenticated": False})
+        self.assertEqual(backup_crypto.decrypt_bytes(enc, "legacy-pass-1"), data)
+        with self.assertRaises(ValueError):
+            backup_crypto.decrypt_bytes(enc, "wrong-legacy-pass")
+        # Plaintext inspection
+        self.assertEqual(
+            backup_crypto.inspect_envelope(data),
+            {"encrypted": False, "version": 0, "authenticated": False},
+        )
+
+    # ---- streaming APPLNC2 roundtrip via encrypt_stream_headed --------------
+    def test_encrypt_stream_headed_v2_roundtrip_and_tamper(self):
+        data = os.urandom(100000)
+        buf = io.BytesIO()
+        backup_crypto.encrypt_stream_headed(io.BytesIO(data), buf, "stream-etm-1")
+        raw = buf.getvalue()
+        self.assertTrue(raw.startswith(backup_crypto.MAGIC_V2))
+        self.assertEqual(backup_crypto.decrypt_bytes(raw, "stream-etm-1"), data)
+        bad = bytearray(raw)
+        bad[len(raw) // 2] ^= 0x01
+        with self.assertRaises(ValueError):
+            backup_crypto.decrypt_bytes(bytes(bad), "stream-etm-1")
+
+    # ---- streaming import via pm_backup_stream.import_backup_stream ---------
+    def test_import_stream_applnc2_roundtrip_and_zero_commit_on_tamper(self):
+        import contextlib
+
+        pass_ok = "stream-etm-import-1"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            (root / "etc").mkdir(parents=True)
+            (root / "etc/hostname").write_text("m1-box\n", encoding="utf-8")
+
+            enc_buf = io.BytesIO()
+            pm_backup_stream.stream_backup_export(enc_buf, include_images=False, root_dir=root, passphrase=pass_ok)
+            enc_blob = enc_buf.getvalue()
+            self.assertTrue(enc_blob.startswith(backup_crypto.MAGIC_V2))
+            self.assertGreater(len(enc_blob), 64)  # exercises the streaming branch
+
+            usb = Path(td) / "usb"
+            (usb / "v2").mkdir(parents=True)
+            sentinel = b"SENTINEL-PRE-EXISTING-STATE"
+            (usb / "v2/state.tar.gz").write_bytes(sentinel)
+
+            @contextlib.contextmanager
+            def _fake_mount(_mode="rw"):
+                yield usb, "/dev/fakeusb"
+
+            @contextlib.contextmanager
+            def _fake_lock():
+                yield
+
+            def _import(blob, pw=""):
+                with mock.patch.object(pm_backup_stream, "STREAM_RESTORE_THRESHOLD", 64), \
+                     mock.patch.object(persistence_mgr, "mount_persistence", side_effect=_fake_mount), \
+                     mock.patch.object(persistence_mgr, "appliance_lock", side_effect=_fake_lock), \
+                     mock.patch.object(persistence_mgr, "MANIFEST_FILE", Path(td) / "no-manifest"), \
+                     mock.patch.object(persistence_mgr, "RAM_VM_DIR", Path(td) / "ramvm"):
+                    return pm_backup_stream.import_backup_stream(io.BytesIO(blob), len(blob), passphrase=pw)
+
+            # 1. Tag-only tamper (ciphertext intact): decrypts fine, tar parses
+            #    fine, but the fail-closed MAC gate must reject BEFORE commit.
+            tag_bad = bytearray(enc_blob)
+            tag_bad[-1] ^= 0x01
+            with self.assertRaises(ValueError) as cm:
+                _import(bytes(tag_bad), pw=pass_ok)
+            self.assertIn("authentication tag mismatch", str(cm.exception))
+            self.assertEqual((usb / "v2/state.tar.gz").read_bytes(), sentinel)
+            self.assertEqual(sorted(pp.name for pp in (usb / "v2").iterdir()), ["state.tar.gz"])
+
+            # 2. Ciphertext tamper (magic + tag intact region irrelevant): still
+            #    rejected, target directory stays clean.
+            ct_bad = bytearray(enc_blob)
+            mid = len(backup_crypto.MAGIC_V2) + 16 + (len(enc_blob) - len(backup_crypto.MAGIC_V2) - backup_crypto.MAC_LEN) // 2
+            ct_bad[mid] ^= 0x01
+            with self.assertRaises(ValueError) as cm:
+                _import(bytes(ct_bad), pw=pass_ok)
+            self.assertIn("Decryption failed", str(cm.exception))
+            self.assertEqual((usb / "v2/state.tar.gz").read_bytes(), sentinel)
+            self.assertEqual(sorted(pp.name for pp in (usb / "v2").iterdir()), ["state.tar.gz"])
+
+            # 3. Happy path: intact APPLNC2 stream restores normally.
+            res = _import(enc_blob, pw=pass_ok)
+            self.assertTrue(res["ok"])
+            self.assertGreaterEqual(res["file_count"], 1)
+            with tarfile.open(fileobj=io.BytesIO((usb / "v2/state.tar.gz").read_bytes()), mode="r:gz") as stf:
+                self.assertIn("etc/hostname", stf.getnames())
+
+    # ---- remote backup dry-run ----------------------------------------------
+    def test_dry_run_remote_backup_variants(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "root"
+            (root / "etc").mkdir(parents=True)
+            (root / "etc/hostname").write_text("dryrun-box\n", encoding="utf-8")
+            raw_tgz, _sha, _meta = persistence_mgr.build_tar_bytes("tier1", root_dir=root)
+
+            rb_conf = Path(td) / "remote-backup.json"
+            rb_conf.write_text(json.dumps({
+                "enabled": True, "provider": "webdav", "tls_verify": False,
+                "webdav_url": "https://remote.example/dav/",
+            }), encoding="utf-8")
+
+            payload = {"data": b""}
+
+            def _fake_http(method, url, headers=None, body=b"", tls_verify=True, timeout=30,
+                           max_resp_bytes=20 * 1024 * 1024):
+                self.assertEqual(method, "GET")
+                return 200, {}, payload["data"]
+
+            with mock.patch.object(remote_backup_mgr, "REMOTE_BACKUP_CONF", rb_conf), \
+                 mock.patch.object(remote_backup_mgr, "_http_request", side_effect=_fake_http), \
+                 mock.patch.object(pm_backup_stream, "import_state_bytes",
+                                   side_effect=AssertionError("dry-run must never import")) as imp_m, \
+                 mock.patch.object(persistence_mgr, "appliance_lock",
+                                   side_effect=AssertionError("dry-run must never lock")) as lock_m:
+
+                # 1. Plaintext archive
+                payload["data"] = raw_tgz
+                res = remote_backup_mgr.dry_run_remote_backup("state-x.tar.gz")
+                self.assertTrue(res["ok"])
+                self.assertFalse(res["encrypted"])
+                self.assertEqual(res["envelope_version"], 0)
+                self.assertFalse(res["mac_verified"])
+                self.assertGreaterEqual(res["file_count"], 1)
+                self.assertEqual(res["download_bytes"], len(raw_tgz))
+                self.assertEqual(len(res["sha256"]), 64)
+                self.assertGreater(res["uncompressed_bytes"], 0)
+                self.assertTrue(isinstance(res["sample_files"], list) and res["sample_files"])
+                self.assertEqual(res["warnings"], [])
+
+                # 2. APPLNC2 encrypted: EtM verified (using configured passphrase)
+                rb_conf.write_text(json.dumps({
+                    "enabled": True, "provider": "webdav", "tls_verify": False,
+                    "webdav_url": "https://remote.example/dav/",
+                    "encryption_passphrase": "dry-pw-123",
+                }), encoding="utf-8")
+                payload["data"] = backup_crypto.encrypt_bytes(raw_tgz, "dry-pw-123")
+                res = remote_backup_mgr.dry_run_remote_backup("state-x.tar.gz")
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["encrypted"])
+                self.assertEqual(res["envelope_version"], 2)
+                self.assertTrue(res["mac_verified"])
+                self.assertGreaterEqual(res["file_count"], 1)
+
+                # 3. APPLNC1 legacy encrypted: works but flagged as unauthenticated
+                payload["data"] = backup_crypto._encrypt_bytes_v1(raw_tgz, "dry-pw-123")
+                res = remote_backup_mgr.dry_run_remote_backup("state-x.tar.gz")
+                self.assertTrue(res["ok"])
+                self.assertEqual(res["envelope_version"], 1)
+                self.assertFalse(res["mac_verified"])
+                self.assertTrue(res["warnings"])
+
+                # 4. Explicit passphrase wins over (missing) configured one
+                rb_conf.write_text(json.dumps({
+                    "enabled": True, "provider": "webdav", "tls_verify": False,
+                    "webdav_url": "https://remote.example/dav/",
+                }), encoding="utf-8")
+                payload["data"] = backup_crypto.encrypt_bytes(raw_tgz, "dry-pw-456")
+                res = remote_backup_mgr.dry_run_remote_backup("state-x.tar.gz", passphrase="dry-pw-456")
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["mac_verified"])
+
+                # 5. Encrypted but no passphrase anywhere -> ValueError
+                with self.assertRaises(ValueError):
+                    remote_backup_mgr.dry_run_remote_backup("state-x.tar.gz")
+
+                # 6. Corrupt archive -> ValueError (never touches local state)
+                payload["data"] = b"definitely-not-a-gzip-tarball"
+                with self.assertRaises(ValueError):
+                    remote_backup_mgr.dry_run_remote_backup("state-x.tar.gz")
+
+                imp_m.assert_not_called()
+                lock_m.assert_not_called()
+
+    # ---- POST /api/backup/remote/dry-run HTTP surface ------------------------
+    def test_dry_run_endpoint_auth_and_payloads(self):
+        import http.client
+        import threading
+
+        web = _load_appliance_web()
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            marker = td / "initialized"
+            marker.write_text("1")
+            store = td / "run" / "sessions.json"
+            httpd = web.ReusableThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(0))
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            saved = (web.INIT_MARKER, web_auth.SESSION_STORE, dict(web_auth.SESSIONS))
+
+            def _req(body, cookie=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    h = {"Content-Type": "application/json"}
+                    if cookie:
+                        h["Cookie"] = cookie
+                    data = json.dumps(body).encode()
+                    conn.request("POST", "/api/backup/remote/dry-run", body=data, headers=h)
+                    r = conn.getresponse()
+                    payload = json.loads(r.read().decode()) if r.getheader("Content-Type", "").startswith("application/json") else None
+                    return r.status, payload
+                finally:
+                    conn.close()
+
+            try:
+                web.INIT_MARKER = marker
+                web_auth.SESSION_STORE = store
+                web_auth.SESSIONS.clear()
+
+                # Unauthenticated -> 401
+                st, _ = _req({"filename": "x.tar.gz"})
+                self.assertEqual(st, 401)
+
+                tok = web.create_session()
+                cookie = f"appliance_sid={tok}"
+
+                fake_res = {"ok": True, "provider": "webdav", "source": "x.tar.gz", "file_count": 3}
+                with mock.patch.object(remote_backup_mgr, "dry_run_remote_backup", return_value=fake_res) as m_dry, \
+                     mock.patch.object(remote_backup_mgr, "_http_request",
+                                       side_effect=AssertionError("must not hit network")):
+                    st, payload = _req({"filename": "x.tar.gz"}, cookie)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(payload["ok"], True)
+                    m_dry.assert_called_once_with("x.tar.gz", "")
+
+                # Explicit passphrase is forwarded
+                with mock.patch.object(remote_backup_mgr, "dry_run_remote_backup", return_value=fake_res) as m_dry2:
+                    st, payload = _req({"filename": "x.tar.gz", "passphrase": "pw12345678"}, cookie)
+                    self.assertEqual(st, 200)
+                    m_dry2.assert_called_once_with("x.tar.gz", "pw12345678")
+
+                # ValueError -> 400 with the error message
+                with mock.patch.object(remote_backup_mgr, "dry_run_remote_backup",
+                                       side_effect=ValueError("authentication tag mismatch")):
+                    st, payload = _req({"filename": "x.tar.gz"}, cookie)
+                    self.assertEqual(st, 400)
+                    self.assertIn("authentication tag mismatch", payload["error"])
+
+                # RuntimeError -> 500
+                with mock.patch.object(remote_backup_mgr, "dry_run_remote_backup",
+                                       side_effect=RuntimeError("WebDAV GET failed (HTTP 500).")):
+                    st, payload = _req({"filename": "x.tar.gz"}, cookie)
+                    self.assertEqual(st, 500)
+                    self.assertIn("WebDAV GET failed", payload["error"])
+            finally:
+                httpd.shutdown()
+                th.join(timeout=5)
+                httpd.server_close()
+                web.INIT_MARKER, web_auth.SESSION_STORE, saved_sessions = saved
+                web_auth.SESSIONS.clear()
+                web_auth.SESSIONS.update(saved_sessions)
+
+    # ---- UI wiring ------------------------------------------------------------
+    def test_app_js_recognizes_both_envelope_magics_and_dry_run_button(self):
+        src = read_frontend_js()
+        # Upload-side envelope detection accepts APPLNC1 and APPLNC2 magic.
+        self.assertIn("0x43, 0x31, 0x0a", src)  # 'C1\n' tail of APPLNC1
+        self.assertIn("0x43, 0x32, 0x0a", src)  # 'C2\n' tail of APPLNC2
+        self.assertIn("magicV1.every((b, i) => headBuf[i] === b) || magicV2.every((b, i) => headBuf[i] === b)", src)
+        # Remote list exposes the dry-run action and calls the new endpoint.
+        self.assertIn("window._dryRunRemoteBackup(", src)
+        self.assertIn("/api/backup/remote/dry-run", src)
+
+
+class TestAlertsMgrAndHooks(unittest.TestCase):
+    """M2 (mid-term evolution batch 2): proactive alert push — alerts_mgr config
+    persistence & secret hygiene, webhook HMAC-SHA256 signature + custom header
+    and Telegram delivery, per-event cooldown, boot-anomaly detection
+    (watchdog card reset / OTA auto-rollback), the hook sites in
+    remote_backup_mgr & gw_smartselect, and the authenticated /api/alerts/*
+    HTTP routes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        root = Path(self.tmp.name)
+        self.conf_path = root / "alerts.json"
+        self.state_path = root / "alert-state.json"
+        self.hist_path = root / "alert-history.json"
+        self.wd_root = root / "sys-class-watchdog"
+        self.boot_status = root / "boot-status.json"
+        for target, attr, value in (
+            (alerts_mgr, "ALERTS_CONF", self.conf_path),
+            (alerts_mgr, "ALERTS_STATE_FILE", self.state_path),
+            (alerts_mgr, "ALERTS_HISTORY_FILE", self.hist_path),
+            (alerts_mgr, "WATCHDOG_SYSFS_DIR", self.wd_root),
+            (persistence_mgr, "BOOT_STATUS_FILE", self.boot_status),
+        ):
+            p = mock.patch.object(target, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+        # Keep config writes off the real /run lock file.
+        p = mock.patch.object(persistence_mgr, "config_lock")
+        p.start()
+        self.addCleanup(p.stop)
+
+    # ------------------------------------------------------------- manifest sync
+    def test_alerts_json_in_persist_manifest_and_default_manifest(self):
+        manifest = json.loads(
+            (REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest").read_text(encoding="utf-8")
+        )
+        self.assertIn("etc/appliance/alerts.json", manifest["tier1_paths"])
+        self.assertIn("etc/appliance/alerts.json", persistence_mgr.DEFAULT_MANIFEST["tier1_paths"])
+
+    # ---------------------------------------------------- save / load / sanitize
+    def test_save_load_sanitize_roundtrip_and_validation(self):
+        res = alerts_mgr.save_alerts_config({
+            "enabled": True,
+            "cooldown_sec": 600,
+            "events": {"watchdog_reboot": False},
+            "webhook": {
+                "enabled": True,
+                "url": "https://hooks.example.com/alerts",
+                "secret": "whsec-1",
+                "header_name": "X-Custom-Auth",
+                "header_value": "hv-1",
+                "tls_verify": False,
+            },
+            "telegram": {"enabled": True, "bot_token": "tg-token-1", "chat_id": "424242"},
+        })
+        self.assertTrue(res["ok"])
+        # Config file is written atomically with 0600 permissions.
+        self.assertEqual(self.conf_path.stat().st_mode & 0o777, 0o600)
+        # API-facing payloads never echo secrets — only *_set flags.
+        sanitized = res["config"]
+        self.assertEqual(sanitized["webhook"]["secret"], "")
+        self.assertTrue(sanitized["webhook"]["secret_set"])
+        self.assertEqual(sanitized["webhook"]["header_value"], "")
+        self.assertTrue(sanitized["webhook"]["header_value_set"])
+        self.assertEqual(sanitized["telegram"]["bot_token"], "")
+        self.assertTrue(sanitized["telegram"]["bot_token_set"])
+        # Round-trip through disk keeps the raw secrets for delivery.
+        loaded = alerts_mgr.load_alerts_config()
+        self.assertEqual(loaded["webhook"]["secret"], "whsec-1")
+        self.assertEqual(loaded["webhook"]["header_value"], "hv-1")
+        self.assertEqual(loaded["telegram"]["bot_token"], "tg-token-1")
+        self.assertEqual(loaded["events"]["watchdog_reboot"], False)
+        self.assertEqual(loaded["webhook"]["tls_verify"], False)
+        snap = alerts_mgr.sanitize_alerts_config(loaded)
+        self.assertEqual(snap["webhook"]["secret"], "")
+        self.assertTrue(snap["telegram"]["bot_token_set"])
+        # Blank secret submissions preserve the stored values.
+        alerts_mgr.save_alerts_config({
+            "webhook": {"secret": "", "header_value": ""},
+            "telegram": {"bot_token": ""},
+        })
+        loaded2 = alerts_mgr.load_alerts_config()
+        self.assertEqual(loaded2["webhook"]["secret"], "whsec-1")
+        self.assertEqual(loaded2["webhook"]["header_value"], "hv-1")
+        self.assertEqual(loaded2["telegram"]["bot_token"], "tg-token-1")
+        # Illegal URLs / header names / half-filled channels are rejected.
+        with self.assertRaises(ValueError):
+            alerts_mgr.save_alerts_config({"webhook": {"url": "ftp://hooks.example.com/x"}})
+        with self.assertRaises(ValueError):
+            alerts_mgr.save_alerts_config({"webhook": {"header_name": "Bad Header Name"}})
+        with self.assertRaises(ValueError):
+            alerts_mgr.save_alerts_config({"webhook": {"enabled": True, "url": ""}})
+        # clear_secrets wipes the stored secrets; disabling Telegram first lets
+        # the wipe succeed, then re-enabling without a token fails the gate.
+        alerts_mgr.save_alerts_config({"clear_secrets": True, "telegram": {"enabled": False}})
+        with self.assertRaises(ValueError):
+            alerts_mgr.save_alerts_config({"telegram": {"enabled": True}})
+        # Cooldown clamps into the legal range.
+        alerts_mgr.save_alerts_config({"cooldown_sec": 5})
+        self.assertEqual(alerts_mgr.load_alerts_config()["cooldown_sec"], alerts_mgr.COOLDOWN_MIN_SEC)
+
+    # ------------------------------------------------------- delivery transports
+    def test_emit_alert_webhook_signature_and_telegram_delivery(self):
+        import hashlib
+        import hmac as hmac_mod
+        alerts_mgr.save_alerts_config({
+            "enabled": True,
+            "cooldown_sec": 30,
+            "webhook": {"enabled": True, "url": "https://hooks.example.com/alerts",
+                        "secret": "whsec-1", "header_name": "X-Custom-Auth", "header_value": "hv-1"},
+            "telegram": {"enabled": True, "bot_token": "tg-token-1", "chat_id": "424242"},
+        })
+        calls = []
+
+        def fake_post(url, body, headers, tls_verify=True, timeout=alerts_mgr.DELIVERY_TIMEOUT_SEC):
+            calls.append({"url": url, "body": body, "headers": headers, "tls_verify": tls_verify})
+            return 200
+
+        with mock.patch.object(alerts_mgr, "_http_post", side_effect=fake_post):
+            res = alerts_mgr.emit_alert("watchdog_reboot", "Watchdog reset", "card reset detected", severity="critical")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["sent"])
+        self.assertEqual(len(calls), 2)
+        wh = next(c for c in calls if c["url"] == "https://hooks.example.com/alerts")
+        payload = json.loads(wh["body"].decode("utf-8"))
+        self.assertEqual(payload["event"], "watchdog_reboot")
+        self.assertEqual(payload["severity"], "critical")
+        # Webhook signing secret -> X-Appliance-Signature-256 HMAC-SHA256.
+        expected = "sha256=" + hmac_mod.new(b"whsec-1", wh["body"], hashlib.sha256).hexdigest()
+        self.assertEqual(wh["headers"].get("X-Appliance-Signature-256"), expected)
+        # Custom header name/value are attached verbatim.
+        self.assertEqual(wh["headers"].get("X-Custom-Auth"), "hv-1")
+        # Telegram delivery hits the bot sendMessage endpoint.
+        tg = next(c for c in calls if c["url"].endswith("/sendMessage"))
+        self.assertEqual(tg["url"], "https://api.telegram.org/bottg-token-1/sendMessage")
+        tg_body = json.loads(tg["body"].decode("utf-8"))
+        self.assertEqual(tg_body["chat_id"], "424242")
+        self.assertIn("Watchdog reset", tg_body["text"])
+        # Successful delivery is recorded in the volatile history.
+        hist = alerts_mgr._read_run_json(self.hist_path)
+        self.assertEqual(len(hist), 1)
+        self.assertEqual(hist[0]["event"], "watchdog_reboot")
+        self.assertTrue(hist[0]["sent"])
+        # Non-2xx responses are reported as delivery failures (not raised).
+        with mock.patch.object(alerts_mgr, "_http_post", return_value=500):
+            res2 = alerts_mgr.emit_alert("ota_rollback", "rollback", "details")
+        self.assertFalse(res2["sent"])
+        self.assertEqual(len(res2["channels"]), 2)
+        self.assertFalse(any(c["ok"] for c in res2["channels"]))
+
+    # --------------------------------------------- cooldown & forced test alert
+    def test_emit_alert_cooldown_and_send_test_alert_force(self):
+        alerts_mgr.save_alerts_config({
+            "enabled": True,
+            "cooldown_sec": 3600,
+            "webhook": {"enabled": True, "url": "https://hooks.example.com/alerts"},
+        })
+        with mock.patch.object(alerts_mgr, "_http_post", return_value=200):
+            r1 = alerts_mgr.emit_alert("backup_failed", "t", "d")
+            self.assertTrue(r1["sent"])
+            # Same event inside the cooldown window is suppressed.
+            r2 = alerts_mgr.emit_alert("backup_failed", "t", "d")
+            self.assertFalse(r2["sent"])
+            self.assertEqual(r2["suppressed"], "cooldown")
+            self.assertGreaterEqual(r2["retry_after_sec"], 1)
+            # Per-event switch off.
+            alerts_mgr.save_alerts_config({"events": {"backup_failed": False}})
+            r3 = alerts_mgr.emit_alert("backup_failed", "t", "d")
+            self.assertEqual(r3["suppressed"], "event_disabled")
+            # Global disable.
+            alerts_mgr.save_alerts_config({"enabled": False})
+            r4 = alerts_mgr.emit_alert("backup_failed", "t", "d")
+            self.assertEqual(r4["suppressed"], "disabled")
+            # The manual test button bypasses every gate via force=True.
+            r5 = alerts_mgr.send_test_alert()
+            self.assertTrue(r5["sent"])
+            self.assertEqual(r5["message"], "Test alert delivered.")
+        st = alerts_mgr._read_run_json(self.state_path)
+        self.assertIn("test", st.get("events", {}))
+
+    # ------------------------------------------------------ boot anomaly scan
+    def test_check_boot_anomalies_watchdog_and_ota_rollback(self):
+        wd = self.wd_root / "watchdog0"
+        wd.mkdir(parents=True)
+        # WDIOF_CARDRESET (0x20) set + rolled-back confirm result -> both events.
+        (wd / "bootstatus").write_text("0x20\n", encoding="utf-8")
+        res = alerts_mgr.check_boot_anomalies({"rolled_back": True})
+        self.assertEqual(res["triggered"], ["watchdog_reboot", "ota_rollback"])
+        # Clean watchdog -> OTA rollback only (from the confirm result).
+        (wd / "bootstatus").write_text("0x0\n", encoding="utf-8")
+        res2 = alerts_mgr.check_boot_anomalies({"rolled_back": True})
+        self.assertEqual(res2["triggered"], ["ota_rollback"])
+        # Fallback: the volatile boot-status file carries the rolled_back flag.
+        self.boot_status.write_text(json.dumps({"rolled_back": True}), encoding="utf-8")
+        res3 = alerts_mgr.check_boot_anomalies()
+        self.assertEqual(res3["triggered"], ["ota_rollback"])
+        # Everything clean -> nothing triggered.
+        self.boot_status.write_text(json.dumps({"rolled_back": False}), encoding="utf-8")
+        res4 = alerts_mgr.check_boot_anomalies({"rolled_back": False})
+        self.assertEqual(res4["triggered"], [])
+        # With a configured channel, a triggered anomaly is actually delivered.
+        alerts_mgr.save_alerts_config({
+            "enabled": True,
+            "webhook": {"enabled": True, "url": "https://hooks.example.com/alerts"},
+        })
+        posted = []
+        (wd / "bootstatus").write_text("0x20\n", encoding="utf-8")
+        self.boot_status.unlink()
+        with mock.patch.object(alerts_mgr, "_http_post",
+                               side_effect=lambda url, body, headers, **kw: posted.append(url) or 200):
+            res5 = alerts_mgr.check_boot_anomalies({"rolled_back": False})
+        self.assertEqual(res5["triggered"], ["watchdog_reboot"])
+        self.assertEqual(posted, ["https://hooks.example.com/alerts"])
+
+    # ----------------------------------------------------------- hook sites
+    def test_remote_backup_push_failure_emits_backup_failed_alert(self):
+        cfg = {"enabled": True, "provider": "webdav", "webdav_url": "https://dav.example.com/b/", "tls_verify": True}
+        with mock.patch.object(remote_backup_mgr, "load_remote_backup_config", return_value=cfg), \
+             mock.patch.object(remote_backup_mgr, "_write_last_run"), \
+             mock.patch.object(persistence_mgr, "sync_credentials_shadow"), \
+             mock.patch.object(persistence_mgr, "build_tar_bytes", side_effect=RuntimeError("tar build blew up")), \
+             mock.patch.object(alerts_mgr, "emit_alert_best_effort") as m_alert:
+            with self.assertRaises(RuntimeError):
+                remote_backup_mgr.push_remote_backup("timer")
+        m_alert.assert_called_once()
+        args, kwargs = m_alert.call_args
+        self.assertEqual(args[0], "backup_failed")
+        self.assertIn("webdav", str(args[1]))
+        self.assertEqual(kwargs.get("severity"), "error")
+
+    def test_smartselect_all_nodes_offline_emits_alert(self):
+        class _AllDownAdapter:
+            def __init__(self):
+                self.snap = {"active_node": "HK-01", "total_bytes": 0}
+                self.switch_calls = []
+
+            def read_runtime_snapshot(self, engine, api_base, group_tag):
+                return dict(self.snap)
+
+            def read_active_node_traffic(self, engine, api_base, group_tag, node_tag):
+                return {"active_conns": 0, "tx_bytes": 0, "rx_bytes": 0}
+
+            def probe_node(self, engine, api_base, node_obj, probe_url, timeout_ms, snap_nodes=None, force_active=False):
+                return (None, "clash_http")
+
+            def probe_pool(self, engine, api_base, candidate_nodes, probe_url, timeout_ms, snap_nodes=None, force_active=False, on_progress=None):
+                return {str((n or {}).get("tag") or ""): (None, None) for n in (candidate_nodes or [])}
+
+            def switch_node(self, engine, api_base, group_tag, node_tag):
+                self.switch_calls.append(node_tag)
+
+        nodes = [
+            {"type": "shadowsocks", "tag": "HK-01", "server": "hk-01.example.com", "server_port": 8388,
+             "method": "aes-256-gcm", "password": "pw", "enabled": True},
+            {"type": "shadowsocks", "tag": "SG-02", "server": "sg-02.example.com", "server_port": 8388,
+             "method": "aes-256-gcm", "password": "pw", "enabled": True},
+        ]
+        prof = sb_profile.default_gateway_profile("sing-box")
+        prof["nodes"] = nodes
+        smart = sb_profile.default_smart_select()
+        smart.update({"enabled": True, "fail_threshold": 1})
+        prof["smart_select"] = smart
+        ctl = gw_smartselect.SmartSelectController(adapter=_AllDownAdapter())
+        with mock.patch.object(alerts_mgr, "emit_alert_best_effort") as m_alert:
+            snap = ctl.step(prof, "sing-box", True, now_ts=1000.0)
+        self.assertEqual(snap["state_mode"], "probing_retry")
+        m_alert.assert_called_once()
+        args, kwargs = m_alert.call_args
+        self.assertEqual(args[0], "all_nodes_offline")
+        self.assertEqual(kwargs.get("severity"), "error")
+
+    # ----------------------------------------------------------- HTTP surface
+    def test_alerts_http_routes_auth_and_success(self):
+        import http.client
+        import threading
+
+        web = _load_appliance_web()
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            marker = td / "initialized"
+            marker.write_text("1", encoding="utf-8")
+            store = td / "run" / "sessions.json"
+            httpd = web.ReusableThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(0))
+            port = httpd.server_address[1]
+            th = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+            th.start()
+            saved = (web.INIT_MARKER, web_auth.SESSION_STORE, dict(web_auth.SESSIONS))
+
+            def _req(method, path, body=None, cookie=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    h = {"Content-Type": "application/json"}
+                    if cookie:
+                        h["Cookie"] = cookie
+                    data = json.dumps(body).encode() if body is not None else None
+                    conn.request(method, path, body=data, headers=h)
+                    r = conn.getresponse()
+                    payload = json.loads(r.read().decode()) if r.getheader("Content-Type", "").startswith("application/json") else None
+                    return r.status, payload
+                finally:
+                    conn.close()
+
+            try:
+                web.INIT_MARKER = marker
+                web_auth.SESSION_STORE = store
+                web_auth.SESSIONS.clear()
+
+                # Unauthenticated -> 401 on all three routes.
+                for method, path, body in (
+                    ("GET", "/api/alerts/overview", None),
+                    ("POST", "/api/alerts/config", {"enabled": True}),
+                    ("POST", "/api/alerts/test", {}),
+                ):
+                    st, _ = _req(method, path, body)
+                    self.assertEqual(st, 401, f"{method} {path}")
+
+                tok = web.create_session()
+                cookie = f"appliance_sid={tok}"
+
+                # GET overview (authenticated): sanitized config + history list.
+                st, payload = _req("GET", "/api/alerts/overview", None, cookie)
+                self.assertEqual(st, 200)
+                self.assertIn("config", payload)
+                self.assertEqual(payload["config"]["webhook"]["secret"], "")
+                self.assertIsInstance(payload["history"], list)
+
+                # POST config (authenticated): persists and echoes the sanitized config.
+                st, payload = _req("POST", "/api/alerts/config", {
+                    "enabled": True,
+                    "cooldown_sec": 120,
+                    "webhook": {"enabled": True, "url": "https://hooks.example.com/alerts", "secret": "sec-1"},
+                }, cookie)
+                self.assertEqual(st, 200)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["config"]["cooldown_sec"], 120)
+                self.assertEqual(payload["config"]["webhook"]["secret"], "")
+                self.assertTrue(payload["config"]["webhook"]["secret_set"])
+                stored = json.loads(self.conf_path.read_text(encoding="utf-8"))
+                self.assertEqual(stored["webhook"]["secret"], "sec-1")
+
+                # Illegal URL -> 400 with the validation message.
+                st, payload = _req("POST", "/api/alerts/config", {"webhook": {"url": "gopher://x"}}, cookie)
+                self.assertEqual(st, 400)
+                self.assertIn("http", payload["error"].lower())
+
+                # POST test (authenticated): forced delivery through the mocked transport.
+                with mock.patch.object(alerts_mgr, "_http_post", return_value=200) as m_post:
+                    st, payload = _req("POST", "/api/alerts/test", {}, cookie)
+                self.assertEqual(st, 200)
+                self.assertTrue(payload["sent"])
+                m_post.assert_called_once()
+
+                # Blank secret in the test override keeps the stored secret.
+                with mock.patch.object(alerts_mgr, "_http_post", return_value=200) as m_post2:
+                    st, payload = _req("POST", "/api/alerts/test", {"config": {"webhook": {"secret": ""}}}, cookie)
+                self.assertEqual(st, 200)
+                self.assertTrue(payload["sent"])
+                m_post2.assert_called_once()
+            finally:
+                httpd.shutdown()
+                th.join(timeout=5)
+                httpd.server_close()
+                web.INIT_MARKER, web_auth.SESSION_STORE, saved_sessions = saved
+                web_auth.SESSIONS.clear()
+                web_auth.SESSIONS.update(saved_sessions)
+
+    # ------------------------------------------------------------- UI wiring
+    def test_alerts_ui_card_and_i18n_parity(self):
+        share = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+        html = (share / "index.html").read_text(encoding="utf-8")
+        js = read_frontend_js(share)
+        i18n_src = (share / "i18n.js").read_text(encoding="utf-8")
+        for txt in (html, js, i18n_src):
+            self.assertNotIn("\r", txt, "web assets must stay pure LF")
+        # Card + required control ids exist in the HTML.
+        self.assertIn('id="alertsCard"', html)
+        for el_id in ("alEnabled", "alCooldown", "alEvWd", "alEvOta", "alEvBackup", "alEvNodes",
+                      "alWhEnabled", "alWhUrl", "alWhSecret", "alWhHdrName", "alWhHdrVal", "alWhTls",
+                      "alTgEnabled", "alTgToken", "alTgChatId", "alTgApiBase",
+                      "btnAlSave", "btnAlTest", "alMsg", "alHistTbody"):
+            self.assertIn(f'id="{el_id}"', html, f"index.html missing #{el_id}")
+        # frontend js exposes the M2 functions and hooks the overview into the maintenance tab.
+        for fn in ("loadAlertsOverview", "collectAlertsPayload", "saveAlertsConfig", "sendTestAlert"):
+            self.assertIn(f"function {fn}(", js, f"frontend js missing {fn}()")
+        self.assertIn('api("/api/alerts/overview")', js)
+        self.assertIn('api("/api/alerts/config"', js)
+        self.assertIn('api("/api/alerts/test"', js)
+        # Secret inputs advertise the stored-secret convention via placeholder.
+        self.assertIn("al_secret_kept", js)
+        # EN/ZH i18n key parity (same regex as the global parity gate).
+        import re as _re
+        m_en = _re.search(r"\ben\s*:\s*\{", i18n_src)
+        m_zh = _re.search(r"\bzh\s*:\s*\{", i18n_src)
+        self.assertTrue(m_en and m_zh)
+        a, b = sorted([m_en.start(), m_zh.start()])
+        key_re = _re.compile(r"^\s*[\"']?([A-Za-z0-9_]+)[\"']?\s*:", _re.M)
+        k_en = set(key_re.findall(i18n_src[a:b])) - {"en", "zh"}
+        k_zh = set(key_re.findall(i18n_src[b:])) - {"en", "zh"}
+        self.assertEqual(k_en ^ k_zh, set(), "i18n EN/ZH parity broken")
+        al_keys = {k for k in k_en if k.startswith("al_")}
+        self.assertIn("al_title", al_keys)
+        self.assertIn("al_secret_kept", al_keys)
+        # Every statically-referenced al_ key resolves in both locales.
+        used_al = set(_re.findall(r'\bt\(\s*["\']([a-zA-Z0-9_]+)["\']\s*\)', js))
+        used_al |= set(_re.findall(r'data-i18n(?:-placeholder|-title)?="([a-zA-Z0-9_]+)"', html))
+        used_al = {k for k in used_al if k.startswith("al_")}
+        self.assertTrue(used_al)
+        self.assertEqual(sorted(used_al - k_en), [])
+        self.assertEqual(sorted(used_al - k_zh), [])
+
+
+class TestM3ObservabilityAndOtaDowngrade(unittest.TestCase):
+    """M3: BIRD dataplane fail-open health gate, /run/vm + P3 + S.M.A.R.T. observability,
+    and the fail-closed OTA version downgrade confirmation gate."""
+
+    # ==================== 1. BIRD dataplane health gate ====================
+
+    def test_bird_health_gate_fail_open_and_recovery(self):
+        # Static artifacts: executable CLI with shebang + Persistent=false timer.
+        sbin = SBIN_DIR / "appliance-bird-health"
+        self.assertTrue(sbin.is_file())
+        self.assertTrue(os.access(sbin, os.X_OK), "appliance-bird-health must be +x")
+        self.assertTrue(sbin.read_text().splitlines()[0].startswith("#!"))
+        sys_dir = REPO_ROOT / "config/includes.chroot/etc/systemd/system"
+        timer_txt = (sys_dir / "appliance-bird-health.timer").read_text(encoding="utf-8")
+        self.assertIn("Persistent=false", timer_txt)
+        self.assertIn("OnBootSec=45s", timer_txt)
+        self.assertIn("OnUnitActiveSec=30s", timer_txt)
+        svc_txt = (sys_dir / "appliance-bird-health.service").read_text(encoding="utf-8")
+        self.assertIn("Type=oneshot", svc_txt)
+        self.assertIn("/usr/local/sbin/appliance-bird-health", svc_txt)
+
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "bird-health.json"
+            birdc_calls = []
+
+            def fake_run(cmd, timeout=30):
+                if "birdc" in str(cmd[0]):
+                    birdc_calls.append(list(cmd[1:]))
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            unhealthy = {"healthy": False, "engine": "sing-box", "target": "127.0.0.1:7893", "reason": "probe refused"}
+            healthy = {"healthy": True, "engine": "sing-box", "target": "127.0.0.1:7893", "reason": "ok"}
+
+            with mock.patch.object(gw_bird, "BIRD_HEALTH_STATE_FILE", state_file), \
+                 mock.patch.object(gw_common, "_run", side_effect=fake_run), \
+                 mock.patch.object(gw_bird, "_birdc_bin", return_value="/usr/sbin/birdc"), \
+                 mock.patch.object(alerts_mgr, "emit_alert_best_effort") as m_alert:
+                # 3 consecutive failures -> fail-open (disable ros_chr) + one alert
+                with mock.patch.object(gw_bird, "_probe_proxy_dataplane", return_value=dict(unhealthy)):
+                    r1 = gw_bird.run_bird_dataplane_health_check()
+                    self.assertEqual(r1["failures"], 1)
+                    self.assertFalse(r1["tripped"])
+                    r2 = gw_bird.run_bird_dataplane_health_check()
+                    self.assertEqual(r2["failures"], 2)
+                    self.assertFalse(r2["tripped"])
+                    self.assertEqual(birdc_calls, [])
+                    r3 = gw_bird.run_bird_dataplane_health_check()
+                    self.assertTrue(r3["tripped"])
+                    self.assertEqual(r3["failures"], 3)
+                    self.assertEqual(birdc_calls, [["disable", "ros_chr"]])
+                    m_alert.assert_called_once()
+                    self.assertEqual(m_alert.call_args[0][0], "bird_failopen")
+                # Recovery -> re-enable ros_chr, reset counters
+                with mock.patch.object(gw_bird, "_probe_proxy_dataplane", return_value=dict(healthy)):
+                    r4 = gw_bird.run_bird_dataplane_health_check()
+                    self.assertFalse(r4["tripped"])
+                    self.assertEqual(r4["failures"], 0)
+                    self.assertEqual(birdc_calls[-1], ["enable", "ros_chr"])
+
+            # State persisted atomically and readable through the gate status API
+            self.assertTrue(state_file.is_file())
+            with mock.patch.object(gw_bird, "BIRD_HEALTH_STATE_FILE", state_file):
+                gate = gw_bird.get_bird_health_gate_status()
+                self.assertFalse(gate["tripped"])
+                self.assertEqual(gate["failures"], 0)
+                self.assertTrue(gate["healthy"])
+            # overview embeds the health gate
+            with mock.patch.object(gw_bird, "get_bird_health_gate_status", return_value=gate):
+                self.assertIn("health_gate", gw_bird.get_bird_overview())
+
+            # bird.service down -> skipped without touching birdc
+            def fake_run_bird_down(cmd, timeout=30):
+                return subprocess.CompletedProcess(cmd, 3, "inactive\n", "")
+
+            with mock.patch.object(gw_bird, "BIRD_HEALTH_STATE_FILE", state_file), \
+                 mock.patch.object(gw_common, "_run", side_effect=fake_run_bird_down), \
+                 mock.patch.object(gw_bird, "_birdc_bin", return_value="/usr/sbin/birdc"):
+                r5 = gw_bird.run_bird_dataplane_health_check()
+                self.assertEqual(r5.get("skipped"), "bird_inactive")
+
+    # ==================== 2. Storage water-level / P3 cache / SMART ====================
+
+    def test_storage_stats_warn_levels_and_p3_cache_never_mounts(self):
+        self.assertEqual(metrics_logs_mgr._used_pct_warn_level(79.9), "ok")
+        self.assertEqual(metrics_logs_mgr._used_pct_warn_level(80), "warn")
+        self.assertEqual(metrics_logs_mgr._used_pct_warn_level(89.9), "warn")
+        self.assertEqual(metrics_logs_mgr._used_pct_warn_level(90), "crit")
+        self.assertEqual(metrics_logs_mgr._used_pct_warn_level(None), "ok")
+        # Parent block-device parsing (SATA / NVMe / eMMC partitions)
+        self.assertEqual(metrics_logs_mgr._parent_block_device("/dev/sda3"), "/dev/sda")
+        self.assertEqual(metrics_logs_mgr._parent_block_device("/dev/nvme0n1p3"), "/dev/nvme0n1")
+        self.assertEqual(metrics_logs_mgr._parent_block_device("/dev/mmcblk0p3"), "/dev/mmcblk0")
+
+        with tempfile.TemporaryDirectory() as td:
+            cache_file = Path(td) / "p3-usage.json"
+            cache_file.write_text(json.dumps({
+                "device": "/dev/sda3", "used_mb": 900.0, "avail_mb": 100.0,
+                "total_mb": 1000.0, "used_pct": 91.0, "updated_at": "2026-12-18T00:00:00+00:00",
+            }), encoding="utf-8")
+
+            def _no_mount(*a, **k):
+                raise AssertionError("read_storage_stats must never fork mount/blkid (USB stays detached)")
+
+            with mock.patch.object(persistence_mgr, "P3_USAGE_CACHE_FILE", cache_file), \
+                 mock.patch.object(persistence_mgr, "_run", side_effect=_no_mount), \
+                 mock.patch.object(metrics_logs_mgr, "read_disk_smart_health", return_value={"available": False}):
+                stats = metrics_logs_mgr.read_storage_stats()
+
+            p3 = stats["persistence"]
+            self.assertTrue(p3["cached"], "P3 usage must be merged from the /run cache")
+            self.assertEqual(p3["used_pct"], 91.0)
+            self.assertEqual(p3["warn_level"], "crit")
+            self.assertEqual(p3["cache_updated_at"], "2026-12-18T00:00:00+00:00")
+            self.assertIn("smart", stats)
+            for key in ("overlay", "ram_vm"):
+                self.assertIn("warn_level", stats[key])
+                self.assertFalse(stats[key]["cached"])
+
+    def test_disk_smart_health_parse_and_graceful_degrade(self):
+        cache = {"ts": 0.0, "data": None}
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            part = td_p / "sda3"
+            part.write_text("x", encoding="utf-8")
+            link = td_p / "persistence"
+            link.symlink_to(part)
+
+            # 1. smartctl missing -> graceful degradation
+            with mock.patch.object(metrics_logs_mgr, "PERSIST_BY_LABEL", link), \
+                 mock.patch.object(metrics_logs_mgr, "_SMART_CACHE", cache), \
+                 mock.patch.object(metrics_logs_mgr.shutil, "which", return_value=None):
+                res = metrics_logs_mgr.read_disk_smart_health(force=True)
+            self.assertFalse(res["available"])
+            self.assertEqual(res["status"], "unavailable")
+            self.assertEqual(res["device"], "/dev/sda")
+
+            # 2. smartctl -j success -> parsed health summary
+            smart_json = json.dumps({
+                "smart_status": {"passed": True},
+                "temperature": {"current": 38},
+                "power_on_hours": 1234,
+                "model_name": "TESTDISK",
+                "nvme_smart_health_information_log": {"percentage_used": 3},
+            })
+            fake_cp = subprocess.CompletedProcess([], 0, smart_json, "")
+            with mock.patch.object(metrics_logs_mgr, "PERSIST_BY_LABEL", link), \
+                 mock.patch.object(metrics_logs_mgr, "_SMART_CACHE", cache), \
+                 mock.patch.object(metrics_logs_mgr.shutil, "which", return_value="/usr/sbin/smartctl"), \
+                 mock.patch.object(metrics_logs_mgr.subprocess, "run", return_value=fake_cp):
+                res = metrics_logs_mgr.read_disk_smart_health(force=True)
+            self.assertTrue(res["available"])
+            self.assertEqual(res["status"], "passed")
+            self.assertEqual(res["temperature_c"], 38.0)
+            self.assertEqual(res["power_on_hours"], 1234)
+            self.assertEqual(res["wear_pct"], 3)
+
+            # 3. 600 s in-memory cache: a non-forced re-read must not re-run smartctl
+            with mock.patch.object(metrics_logs_mgr, "PERSIST_BY_LABEL", link), \
+                 mock.patch.object(metrics_logs_mgr, "_SMART_CACHE", cache), \
+                 mock.patch.object(metrics_logs_mgr.shutil, "which", return_value="/usr/sbin/smartctl"), \
+                 mock.patch.object(metrics_logs_mgr.subprocess, "run", side_effect=AssertionError("smart cache miss")):
+                res2 = metrics_logs_mgr.read_disk_smart_health()
+            self.assertEqual(res2["status"], "passed")
+
+            # 4. SMART-unsupported device (plain USB stick) -> graceful degradation
+            cache.update({"ts": 0.0, "data": None})
+            bad_cp = subprocess.CompletedProcess([], 2, "Smartctl open device: /dev/sdb failed\n", "")
+            with mock.patch.object(metrics_logs_mgr, "PERSIST_BY_LABEL", link), \
+                 mock.patch.object(metrics_logs_mgr, "_SMART_CACHE", cache), \
+                 mock.patch.object(metrics_logs_mgr.shutil, "which", return_value="/usr/sbin/smartctl"), \
+                 mock.patch.object(metrics_logs_mgr.subprocess, "run", return_value=bad_cp):
+                res3 = metrics_logs_mgr.read_disk_smart_health(force=True)
+            self.assertFalse(res3["available"])
+            self.assertEqual(res3["status"], "unavailable")
+            self.assertIn("failed", res3["reason"])
+
+    # ==================== 3. OTA version downgrade gate ====================
+
+    def test_ota_compare_versions(self):
+        self.assertEqual(ota_mgr.compare_versions("v4.7.6", "v4.7.7"), -1)
+        self.assertEqual(ota_mgr.compare_versions("v4.8", "v4.7.7"), 1)
+        self.assertEqual(ota_mgr.compare_versions("v4.7.7", "v4.7.7"), 0)
+        self.assertEqual(ota_mgr.compare_versions("v4.7.7.1", "v4.7.7"), 1)
+        self.assertIsNone(ota_mgr.compare_versions("unknown", "v4.7.7"))
+        self.assertIsNone(ota_mgr.compare_versions("", "v4.7.7"))
+
+    def test_ota_downgrade_http_409_and_allow_downgrade(self):
+        mod = _load_appliance_web()
+        handler_cls = mod.make_handler(8080)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            init_m = td / "initialized"
+            init_m.write_text("initialized_at=now\n", encoding="utf-8")
+            captured = {}
+
+            def fake_install(stream, total_bytes=0, source_label="", allow_unsigned=False, allow_downgrade=False):
+                captured["allow_downgrade"] = allow_downgrade
+                raise ota_mgr.DowngradeRequiredError(
+                    "Target firmware v4.6.0 is older than running v4.7.7; explicit downgrade confirmation is required.",
+                    current_version="v4.7.7", target_version="v4.6.0",
+                )
+
+            codes = []
+
+            def _put(qs_suffix):
+                inst = handler_cls.__new__(handler_cls)
+                inst.path = f"/api/ota/upload?filename=old.img.gz{qs_suffix}"
+                inst.headers = {"Cookie": f"appliance_sid={tok}", "Content-Length": "4"}
+                inst.rfile = io.BytesIO(b"DATA")
+                inst.wfile = io.BytesIO()
+                inst.request_version = "HTTP/1.1"
+                inst.requestline = f"PUT {inst.path} HTTP/1.1"
+                inst.client_address = ("127.0.0.1", 12345)
+                inst.connection = mock.Mock()
+                inst.close_connection = True
+                inst.send_response = lambda c: codes.append(c)
+                inst.send_header = lambda k, v: None
+                inst.end_headers = lambda: None
+                inst.do_PUT()
+                return json.loads(inst.wfile.getvalue().decode("utf-8"))
+
+            tok = web_auth.create_session()
+            try:
+                with mock.patch.object(mod, "INIT_MARKER", init_m), \
+                     mock.patch.object(web_auth, "SESSION_STORE", td / "sessions.json"), \
+                     mock.patch.object(ota_mgr, "install_ota_from_stream", side_effect=fake_install):
+                    body = _put("")
+                    self.assertEqual(codes[-1], 409)
+                    self.assertEqual(body.get("code"), "DOWNGRADE_CONFIRM_REQUIRED")
+                    self.assertEqual(body.get("current_version"), "v4.7.7")
+                    self.assertEqual(body.get("target_version"), "v4.6.0")
+                    self.assertFalse(captured["allow_downgrade"])
+                    # Explicit allow_downgrade=1 is passed through to the installer
+                    _put("&allow_downgrade=1")
+                    self.assertTrue(captured["allow_downgrade"])
+            finally:
+                web_auth.SESSIONS.pop(tok, None)
+
+    def test_ota_stream_downgrade_gate_end_to_end(self):
+        """Full streaming path: an older image is refused (DowngradeRequiredError,
+        grubenv untouched) until allow_downgrade=True explicitly releases it."""
+        import contextlib
+        import gzip as _gzip
+        import hashlib
+        import shutil as _shutil
+        if not (_shutil.which("sgdisk") and _shutil.which("mkfs.vfat") and _shutil.which("mmd") and _shutil.which("mcopy")):
+            self.skipTest("disk image toolchain unavailable")
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            disk = td_p / "test-downgrade.img"
+            disk.write_bytes(b"\x00" * (134 * 1024 * 1024))
+            subprocess.run(["sgdisk", "-Z", str(disk)], check=True, capture_output=True)
+            subprocess.run([
+                "sgdisk",
+                "-n", "1:2048:+1M", "-t", "1:ef02", "-c", "1:BIOSBOOT",
+                "-n", "2:4096:+130M", "-t", "2:ef00", "-c", "2:APPLIANCE",
+                str(disk),
+            ], check=True, capture_output=True)
+
+            p2_img = td_p / "p2.fat"
+            p2_img.write_bytes(b"\x00" * (130 * 1024 * 1024))
+            subprocess.run(["mkfs.vfat", "-F", "32", "-s", "4", "-S", "512", "-n", "APPLIANCE", str(p2_img)], check=True, capture_output=True)
+            subprocess.run(["mmd", "-i", str(p2_img), "::/slots", "::/slots/a"], check=True, capture_output=True)
+
+            payloads = {
+                "vmlinuz": b"FAKE_VMLINUZ_KERNEL_BYTES_" * 400,
+                "initrd.img": b"FAKE_INITRD_ZSTD_BYTES_" * 600,
+                "filesystem.squashfs": b"hsqs" + (b"SQUASHFS_DATA_BLOCK_" * 2000),
+                "slot.cfg": b'set slot_version="v4.6"\nset slot_kargs="boot=live toram"\n',
+                "build-info.json": b'{"version":"v4.6.0","kernel":"6.12.118+deb13-amd64","built_at":"2026-11-01T08:00:00Z"}\n',
+            }
+            manifest_lines = []
+            for fname, blob in payloads.items():
+                fp = td_p / fname
+                fp.write_bytes(blob)
+                manifest_lines.append(f"{hashlib.sha256(blob).hexdigest()}  {fname}")
+            (td_p / "manifest.sha256").write_text("\n".join(manifest_lines) + "\n", encoding="utf-8")
+
+            test_key = td_p / "ota-test-key.pem"
+            test_pub = td_p / "ota-test-pub.pem"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(test_key)], check=True, capture_output=True)
+            subprocess.run(["openssl", "pkey", "-in", str(test_key), "-pubout", "-out", str(test_pub)], check=True, capture_output=True)
+            subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", str(test_key), "-rawin", "-in", str(td_p / "manifest.sha256"),
+                            "-out", str(td_p / "manifest.sha256.sig")], check=True, capture_output=True)
+
+            for fname in (*payloads.keys(), "manifest.sha256", "manifest.sha256.sig"):
+                subprocess.run(["mcopy", "-i", str(p2_img), str(td_p / fname), f"::/slots/a/{fname}"], check=True, capture_output=True)
+
+            with disk.open("r+b") as df:
+                df.seek(4096 * 512)
+                df.write(p2_img.read_bytes())
+            gz_bytes = _gzip.compress(disk.read_bytes(), compresslevel=1)
+
+            boot_mnt = td_p / "boot_mnt"
+            (boot_mnt / "boot/grub").mkdir(parents=True)
+            (boot_mnt / "slots/a").mkdir(parents=True)
+            (boot_mnt / "boot/grub/grubenv").write_bytes(
+                ota_mgr.render_grubenv({"active_slot": "a", "try_slot": "", "boot_ok": "1"})
+            )
+            ver_file = td_p / "version"
+            ver_file.write_text("v4.7.7\n", encoding="utf-8")
+
+            @contextlib.contextmanager
+            def _fake_boot_mount(mode="ro", device=""):
+                yield boot_mnt, "/dev/mmcblk0p2"
+
+            @contextlib.contextmanager
+            def _fake_lock():
+                yield
+
+            with mock.patch.object(ota_mgr, "find_boot_device", return_value="/dev/mmcblk0p2"), \
+                 mock.patch.object(ota_mgr, "get_running_slot", return_value="a"), \
+                 mock.patch.object(ota_mgr, "mount_boot_partition", side_effect=_fake_boot_mount), \
+                 mock.patch.object(ota_mgr.persistence_mgr, "appliance_lock", side_effect=_fake_lock), \
+                 mock.patch.object(ota_mgr, "OTA_STATUS_FILE", td_p / "ota-status.json"), \
+                 mock.patch.object(ota_mgr, "OTA_BUILTIN_PUBKEY_PATH", test_pub), \
+                 mock.patch.object(ota_mgr, "OTA_PUBKEY_PATH", test_pub), \
+                 mock.patch.object(appinfo, "VERSION_FILE", ver_file):
+                # 1. Downgrade refused fail-closed, grubenv untouched
+                with self.assertRaises(ota_mgr.DowngradeRequiredError) as ctx:
+                    ota_mgr.install_ota_from_stream(io.BytesIO(gz_bytes), total_bytes=len(gz_bytes))
+                self.assertEqual(ctx.exception.current_version, "v4.7.7")
+                self.assertEqual(ctx.exception.target_version, "v4.6.0")
+                ge = ota_mgr.parse_grubenv((boot_mnt / "boot/grub/grubenv").read_bytes())
+                self.assertEqual(ge.get("try_slot", ""), "")
+                self.assertEqual(ge.get("boot_ok"), "1")
+                self.assertFalse((boot_mnt / "slots/b").exists())
+
+                # 2. Explicit allow_downgrade releases the gate
+                res = ota_mgr.install_ota_from_stream(
+                    io.BytesIO(gz_bytes), total_bytes=len(gz_bytes), allow_downgrade=True
+                )
+                self.assertTrue(res["ok"])
+                self.assertTrue(res["is_downgrade"])
+                self.assertEqual(res["version"], "v4.6.0")
+                self.assertEqual(res["target_slot"], "b")
+                ge2 = ota_mgr.parse_grubenv((boot_mnt / "boot/grub/grubenv").read_bytes())
+                self.assertEqual(ge2["try_slot"], "b")
+                self.assertEqual(ge2["boot_ok"], "0")
+
+
+class TestM4RevisionLocks(unittest.TestCase):
+    """M4: revision optimistic locking (If-Match semantics, mirroring
+    gw_profile.ProfileRevisionConflict) for the network / firewall /
+    WireGuard write APIs: shared helpers in persistence_mgr, per-entry
+    conflict guards inside config_lock(), HTTP 409 REVISION_CONFLICT and
+    frontend revision tracking."""
+
+    def test_config_revision_helpers(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "cfg.json"
+            p.write_text('{"a": 1}\n', encoding="utf-8")
+            rev = persistence_mgr.config_file_revision(p)
+            self.assertRegex(rev, r"^[0-9a-f]{16}$")
+            self.assertEqual(rev, hashlib.sha256(p.read_bytes()).hexdigest()[:16])
+            # missing file -> deterministic "absent" token
+            missing = Path(td) / "missing.json"
+            self.assertEqual(persistence_mgr.config_file_revision(missing), "absent")
+            # empty / None expected -> no-op (legacy caller compatibility)
+            persistence_mgr.check_expected_revision(p, "", "x")
+            persistence_mgr.check_expected_revision(p, None, "x")
+            persistence_mgr.check_expected_revision(missing, "", "x")
+            # matching revision -> passes
+            persistence_mgr.check_expected_revision(p, rev, "x")
+            # mismatch -> conflict carrying current revision + resource
+            with self.assertRaises(persistence_mgr.ConfigRevisionConflict) as ctx:
+                persistence_mgr.check_expected_revision(p, "0" * 16, "firewall")
+            self.assertEqual(ctx.exception.revision, rev)
+            self.assertEqual(ctx.exception.resource, "firewall")
+            # absent file + any expected revision -> conflict ("absent" token)
+            with self.assertRaises(persistence_mgr.ConfigRevisionConflict) as ctx:
+                persistence_mgr.check_expected_revision(missing, rev, "network")
+            self.assertEqual(ctx.exception.revision, "absent")
+
+    def test_network_apply_revision_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            net_json = Path(td) / "network.json"
+            net_json.write_text('{"schema_version": 2, "nics": []}\n', encoding="utf-8")
+            before = net_json.read_bytes()
+            rev1 = persistence_mgr.config_file_revision(net_json)
+            norm = {
+                "schema_version": 2, "nics": [], "bridges": [], "vlans": [],
+                "extra_vfio_bdfs": [], "_bridge_ports": {}, "_vlan_by_parent": {},
+                "_phys_by_name": {}, "_vfio_bdfs": [],
+            }
+            clean_cfg = {"schema_version": 2, "nics": [], "bridges": [], "vlans": [], "extra_vfio_bdfs": []}
+
+            def fake_write(_norm):
+                net_json.write_text(json.dumps(clean_cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                return clean_cfg
+
+            with mock.patch.object(network_mgr, "NET_JSON", net_json), \
+                 mock.patch.object(network_mgr, "validate_and_normalize", return_value=norm), \
+                 mock.patch.object(network_mgr, "_write_networkd_files", side_effect=fake_write), \
+                 mock.patch.object(network_mgr, "_backup_for_rollback"), \
+                 mock.patch.object(network_mgr, "_stop_rollback_unit"), \
+                 mock.patch.object(network_mgr, "_apply_networkd_now"), \
+                 mock.patch.object(network_mgr, "_write_rollback_state_file"), \
+                 mock.patch.object(network_mgr, "_arm_systemd_rollback", return_value=False):
+                # stale revision -> conflict, file bytes untouched
+                with self.assertRaises(persistence_mgr.ConfigRevisionConflict) as ctx:
+                    network_mgr.apply_network_config_async({"revision": "f" * 16})
+                self.assertEqual(ctx.exception.resource, "network")
+                self.assertEqual(ctx.exception.revision, rev1)
+                self.assertEqual(net_json.read_bytes(), before)
+                # legacy caller (no revision) stays compatible
+                res = network_mgr.apply_network_config_async({"schema_version": 2})
+                self.assertTrue(res["ok"])
+                # correct (current) revision passes
+                rev2 = persistence_mgr.config_file_revision(net_json)
+                res = network_mgr.apply_network_config_async({"revision": rev2, "schema_version": 2})
+                self.assertTrue(res["ok"])
+                # "revision" is transport-only: never persisted into network.json
+                stored = json.loads(net_json.read_text(encoding="utf-8"))
+                self.assertNotIn("revision", stored)
+
+    def test_firewall_apply_revision_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            td_p = Path(td)
+            nft_conf = td_p / "nftables.conf"
+            fw_json = td_p / "firewall.json"
+            fw_json.write_text('{"input_policy": "accept"}\n', encoding="utf-8")
+            before = fw_json.read_bytes()
+            rev1 = persistence_mgr.config_file_revision(fw_json)
+            with mock.patch.object(wg_common, "APP_CONF_DIR", td_p), \
+                 mock.patch.object(fw_nft, "NFT_CONF", nft_conf), \
+                 mock.patch.object(fw_nft, "FW_JSON", fw_json), \
+                 mock.patch.object(fw_rollback, "SYSCTL_FWD", td_p / "99-fwd.conf"), \
+                 mock.patch.object(wg_core, "load_wg_config", return_value={"interfaces": []}), \
+                 mock.patch.object(wg_common, "_run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                # stale revision -> conflict, firewall.json bytes untouched
+                with self.assertRaises(persistence_mgr.ConfigRevisionConflict) as ctx:
+                    fw_nft.apply_firewall_config({"revision": "e" * 16, "input_policy": "drop"})
+                self.assertEqual(ctx.exception.resource, "firewall")
+                self.assertEqual(ctx.exception.revision, rev1)
+                self.assertEqual(fw_json.read_bytes(), before)
+                # legacy caller (no revision) stays compatible
+                res = fw_nft.apply_firewall_config(fw_rules.default_fw_config(), safe_mode=True, rollback_sec=60)
+                self.assertTrue(res["ok"])
+                # correct revision passes; revision never leaks into firewall.json
+                rev2 = persistence_mgr.config_file_revision(fw_json)
+                cfg = fw_rules.default_fw_config()
+                cfg["revision"] = rev2
+                res = fw_nft.apply_firewall_config(cfg, safe_mode=True, rollback_sec=60)
+                self.assertTrue(res["ok"])
+                stored = json.loads(fw_json.read_text(encoding="utf-8"))
+                self.assertNotIn("revision", stored)
+                # overview exposes the revision token
+                ov = fw_nft.get_firewall_overview()
+                self.assertRegex(ov["revision"], r"^[0-9a-f]{16}$")
+
+    def test_wg_upsert_revision_lock(self):
+        with tempfile.TemporaryDirectory() as td:
+            wg_dir = Path(td)
+            wg_json = wg_dir / "wireguard.json"
+            with mock.patch.object(wg_common, "APP_CONF_DIR", wg_dir), \
+                 mock.patch.object(wg_core, "WG_DIR", wg_dir), \
+                 mock.patch.object(wg_core, "WG_JSON", wg_json), \
+                 mock.patch.object(wg_core, "derive_wg_pubkey", return_value="PUBKEY_A="), \
+                 mock.patch.object(wg_core, "_sync_wg_autostart"), \
+                 mock.patch.object(wg_common, "_run", return_value=subprocess.CompletedProcess(["systemctl"], 0, "", "")):
+                wg_json.write_text('{"interfaces": []}\n', encoding="utf-8")
+                before = wg_json.read_bytes()
+                rev1 = persistence_mgr.config_file_revision(wg_json)
+                payload = {
+                    "name": "wg0", "address": "10.10.0.2/24", "private_key": "PRIVKEY_A=",
+                    "bring_up": False,
+                    "peers": [{"name": "hub", "public_key": "HUB_PUB=", "allowed_ips": "10.10.0.0/24"}],
+                }
+                # stale revision -> conflict, wireguard.json bytes untouched
+                with self.assertRaises(persistence_mgr.ConfigRevisionConflict) as ctx:
+                    wg_core.upsert_wg_interface({**payload, "revision": "d" * 16})
+                self.assertEqual(ctx.exception.resource, "wireguard")
+                self.assertEqual(ctx.exception.revision, rev1)
+                self.assertEqual(wg_json.read_bytes(), before)
+                # legacy caller (no revision) stays compatible
+                res = wg_core.upsert_wg_interface({**payload})
+                self.assertTrue(res["ok"])
+                # correct revision passes; revision never leaks into wireguard.json
+                rev2 = persistence_mgr.config_file_revision(wg_json)
+                res = wg_core.upsert_wg_interface({**payload, "revision": rev2})
+                self.assertTrue(res["ok"])
+                stored = json.loads(wg_json.read_text(encoding="utf-8"))
+                self.assertNotIn("revision", stored)
+                # overview exposes the revision token
+                ov = wg_core.get_wg_overview()
+                self.assertRegex(ov["revision"], r"^[0-9a-f]{16}$")
+
+    def test_http_routes_revision_conflict_409(self):
+        mod = _load_appliance_web()
+        handler_cls = mod.make_handler(8080)
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            init_m = td / "initialized"
+            init_m.write_text("initialized_at=now\n", encoding="utf-8")
+            net_json = td / "network.json"
+            net_json.write_text('{"schema_version": 2}\n', encoding="utf-8")
+            fw_json = td / "firewall.json"
+            fw_json.write_text('{"input_policy": "accept"}\n', encoding="utf-8")
+            wg_json = td / "wireguard.json"
+            wg_json.write_text('{"interfaces": []}\n', encoding="utf-8")
+
+            def _post(path, body):
+                inst = handler_cls.__new__(handler_cls)
+                inst.path = path
+                inst.headers = {"Cookie": f"appliance_sid={tok}", "Content-Length": str(len(body))}
+                inst.rfile = io.BytesIO(body)
+                inst.wfile = io.BytesIO()
+                inst.request_version = "HTTP/1.1"
+                inst.requestline = f"POST {path} HTTP/1.1"
+                inst.client_address = ("127.0.0.1", 1234)
+                inst.connection = mock.Mock(getsockname=lambda: ("127.0.0.1", 0))
+                inst.close_connection = True
+                codes = []
+                inst.send_response = lambda c: codes.append(c)
+                inst.send_header = lambda k, v: None
+                inst.end_headers = lambda: None
+                inst.do_POST()
+                return codes[-1], json.loads(inst.wfile.getvalue().decode("utf-8"))
+
+            tok = web_auth.create_session()
+            try:
+                with mock.patch.object(mod, "INIT_MARKER", init_m), \
+                     mock.patch.object(web_auth, "SESSION_STORE", td / "sessions.json"), \
+                     mock.patch.object(network_mgr, "NET_JSON", net_json), \
+                     mock.patch.object(fw_nft, "FW_JSON", fw_json), \
+                     mock.patch.object(fw_nft, "NFT_CONF", td / "nftables.conf"), \
+                     mock.patch.object(wg_core, "WG_JSON", wg_json), \
+                     mock.patch.object(wg_core, "derive_wg_pubkey", return_value="PUBKEY_A="), \
+                     mock.patch.object(wg_common, "_run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+                    for path, body, resource in (
+                        ("/api/network/apply", {"revision": "9" * 16}, "network"),
+                        ("/api/firewall/apply", {"revision": "8" * 16}, "firewall"),
+                        ("/api/wg/upsert", {"name": "wg0", "address": "10.10.0.2/24", "private_key": "PRIV=", "revision": "7" * 16}, "wireguard"),
+                    ):
+                        st, resp = _post(path, json.dumps(body).encode("utf-8"))
+                        self.assertEqual(st, 409, path)
+                        self.assertEqual(resp.get("code"), "REVISION_CONFLICT")
+                        self.assertEqual(resp.get("resource"), resource)
+                        self.assertRegex(resp.get("revision", ""), r"^[0-9a-f]{16}$")
+            finally:
+                web_auth.SESSIONS.pop(tok, None)
+
+    def test_frontend_revision_wiring(self):
+        js = read_frontend_js()
+        # revisions tracked when the three configs load
+        self.assertIn("netRevision = netState.revision", js)
+        self.assertIn("wgRevision = netState.wireguard_revision", js)
+        self.assertIn("fwRevision = fwState.revision", js)
+        # firewall + wireguard submissions carry the revision token
+        self.assertIn("revision: fwRevision", js)
+        self.assertIn("revision: wgRevision", js)
+        # success paths adopt the server-issued revision
+        self.assertIn("if (res && res.revision) fwRevision = res.revision;", js)
+        self.assertIn("if (r && r.revision) wgRevision = r.revision;", js)
+        # 409 REVISION_CONFLICT handled in both submit paths (toast + auto reload)
+        self.assertGreaterEqual(js.count('e.data.code === "REVISION_CONFLICT"'), 2)
+        self.assertIn("防火墙配置已在其他会话中被修改", js)
+        self.assertIn("WireGuard configuration was changed in another session; reloaded — review and retry.", js)
+
+
+class TestM5aCspAndEventDelegation(unittest.TestCase):
+    """M5a: CSP `script-src 'self'` hardening — every inline <script> moved to
+    /static/js/theme-init.js and every inline event-handler attribute replaced
+    by the unified data-action / data-change delegation in the modular
+    frontend (js/*.js). Guards:
+    (1) no inline script/handler regressions in the web assets,
+    (2) every referenced data-action/data-change has an ACTION_HANDLERS key
+        (a typo silently kills the button),
+    (3) the server actually serves the CSP + the externalized theme script."""
+
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
+    def test_index_html_theme_script_externalized(self):
+        import re
+        import shutil
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        # every <script> tag must carry src= — zero inline scripts
+        for m in re.finditer(r"<script\b[^>]*>", html):
+            self.assertIn("src=", m.group(0), f"inline <script> without src: {m.group(0)}")
+        self.assertIn('<script src="/static/js/theme-init.js"></script>', html)
+        theme_js = self.WEB_SHARE / "js" / "theme-init.js"
+        self.assertTrue(theme_js.is_file(), "js/theme-init.js must exist (externalized theme bootstrap)")
+        theme_src = theme_js.read_text(encoding="utf-8")
+        self.assertIn("appliance_theme", theme_src)
+        self.assertIn("metaThemeColor", theme_src)
+        node = shutil.which("node")
+        if node:
+            proc = subprocess.run([node, "--check", str(theme_js)], capture_output=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr.decode("utf-8", "replace"))
+
+    def test_zero_inline_event_handler_attributes(self):
+        import re
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        js = read_frontend_js(self.WEB_SHARE)
+        # index.html: no inline on* handler attributes whatsoever
+        self.assertIsNone(re.search(r"\bon[a-z]+\s*=", html),
+                          "index.html must not carry inline on* handler attributes")
+        # frontend js templates: no quoted inline handlers. Native JS property
+        # assignments (ws.onmessage = ..., typedInp.oninput = ...) never quote
+        # the value and stay unaffected.
+        pat = re.compile(
+            r"\b(?:onclick|onchange|oninput|onsubmit|onkeydown|onkeyup|"
+            r"onmouseover|onfocus|onblur)\s*=\s*[\"']")
+        self.assertIsNone(pat.search(js),
+                          "frontend js templates must not carry inline event-handler attributes")
+
+    def test_every_data_action_has_dispatch_key(self):
+        import re
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        js = read_frontend_js(self.WEB_SHARE)
+
+        # -- registered keys: the ACTION_HANDLERS object literal --
+        m = re.search(r"const ACTION_HANDLERS = \{(.*?)\n  \};", js, re.S)
+        self.assertIsNotNone(m, "ACTION_HANDLERS registry missing in frontend js (core.js)")
+        registered = set(re.findall(r"^    ([A-Za-z_][A-Za-z0-9_]*)\s*:", m.group(1), re.M))
+        self.assertTrue(registered, "ACTION_HANDLERS registry parsed empty")
+        self.assertIn("window.__applianceRegisterAction", js)
+
+        # -- names referenced from index.html (all static) --
+        used = set(re.findall(r'\bdata-(?:action|change)="([^"$]+)"', html))
+        # -- static names in frontend js templates --
+        used |= set(re.findall(r'\bdata-(?:action|change)="([A-Za-z_][A-Za-z0-9_]*)"', js))
+        # -- dynamic ones: data-action="${ <expr> }" — quoted names inside --
+        for m2 in re.finditer(r'data-(?:action|change)="\$\{', js):
+            end = js.find("}", m2.end())
+            self.assertGreater(end, m2.end(), "unterminated dynamic data-action expression")
+            used |= set(re.findall(r'"([A-Za-z_][A-Za-z0-9_]*)"', js[m2.end():end]))
+        # -- ruleActAttr("name", ...) helper call sites --
+        used |= set(re.findall(r'\bruleActAttr\("([A-Za-z_][A-Za-z0-9_]*)"', js))
+
+        missing = sorted(used - registered)
+        self.assertEqual(missing, [],
+                         f"data-action/data-change names without ACTION_HANDLERS keys: {missing}")
+        # sanity: index.html-only actions and representative migrated ones wired
+        for name in ("closeAllModals", "closeNetDrawers", "gotoTab",
+                     "toggleFwRule", "syncGwSub", "hotAddSetFromInput"):
+            self.assertIn(name, registered)
+            self.assertIn(name, used)
+
+    def test_csp_script_src_and_theme_init_static_serving(self):
+        import http.client
+        import threading
+
+        web = _load_appliance_web()
+        httpd = web.ReusableThreadingHTTPServer(("127.0.0.1", 0), web.make_handler(0))
+        port = httpd.server_address[1]
+        th = threading.Thread(target=httpd.serve_forever, daemon=True)
+        th.start()
+        try:
+            # STATIC_DIR is an appliance absolute path; point it at the repo
+            # web assets (same pattern as the other static-serving tests).
+            with mock.patch.object(web, "STATIC_DIR", self.WEB_SHARE):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+                try:
+                    # externalized theme bootstrap is served (200 + JS mime)
+                    conn.request("GET", "/static/js/theme-init.js")
+                    r = conn.getresponse()
+                    body = r.read()
+                    self.assertEqual(r.status, 200)
+                    self.assertIn("javascript", r.getheader("Content-Type") or "")
+                    self.assertTrue(body)
+                    # CSP: script-src 'self', NO 'unsafe-inline' for scripts;
+                    # style-src keeps 'unsafe-inline' (dynamic inline style= bars).
+                    csp = r.getheader("Content-Security-Policy") or ""
+                    self.assertIn("script-src 'self'", csp)
+                    script_src = csp.split("script-src")[1].split(";")[0]
+                    self.assertNotIn("unsafe-inline", script_src)
+                    self.assertIn("style-src 'self' 'unsafe-inline'", csp)
+                    # index.html still served and references the external script
+                    conn.request("GET", "/")
+                    r2 = conn.getresponse()
+                    html_body = r2.read().decode("utf-8")
+                    self.assertEqual(r2.status, 200)
+                    self.assertIn('/static/js/theme-init.js', html_body)
+                finally:
+                    conn.close()
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            th.join(timeout=5)
+
+
+# Node `vm` smoke harness for M5b: executes every <script src="/static/...">
+# of index.html in document order inside one shared context under a minimal
+# DOM/window shim. Duplicate top-level let/const declarations across modules,
+# TDZ violations and missing cross-module names surface immediately as
+# SyntaxError/ReferenceError/TypeError here instead of dying silently in a
+# real browser. The fake fetch makes every API call fail with HTTP 500 so
+# bootCheck() deterministically lands in its catch path (showShell +
+# showAlert) without exercising deep rendering code.
+_M5B_VM_SMOKE_JS = r"""
+"use strict";
+const fs = require("fs");
+const path = require("path");
+const vm = require("vm");
+
+process.on("unhandledRejection", (e) => {
+  console.error("UNHANDLED REJECTION:", e && (e.stack || e));
+  process.exit(1);
+});
+
+const share = process.argv[1];
+const html = fs.readFileSync(path.join(share, "index.html"), "utf8");
+const srcs = Array.from(html.matchAll(/<script src="\/static\/([^"]+)"><\/script>/g), (m) => m[1]);
+if (!srcs.length) { console.error("no <script src> found in index.html"); process.exit(1); }
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...c) => c.forEach((x) => s.add(x)),
+    remove: (...c) => c.forEach((x) => s.delete(x)),
+    toggle: (c, force) => {
+      if (force === undefined) { if (s.has(c)) s.delete(c); else s.add(c); }
+      else if (force) s.add(c); else s.delete(c);
+    },
+    contains: (c) => s.has(c),
+  };
+}
+function makeEl(tag) {
+  return {
+    tagName: String(tag || "div").toUpperCase(),
+    children: [],
+    style: {},
+    dataset: {},
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    title: "",
+    type: "",
+    checked: false,
+    disabled: false,
+    selected: false,
+    options: [],
+    files: null,
+    offsetParent: null,
+    isConnected: false,
+    classList: makeClassList(),
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+    addEventListener() {},
+    removeEventListener() {},
+    appendChild(c) { this.children.push(c); return c; },
+    removeChild(c) { return c; },
+    insertBefore(c) { this.children.push(c); return c; },
+    contains() { return false; },
+    closest() { return null; },
+    matches() { return false; },
+    querySelector() { return null; },
+    querySelectorAll() { return []; },
+    getBoundingClientRect() { return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 }; },
+    scrollIntoView() {},
+    focus() {},
+    blur() {},
+    remove() {},
+    click() {},
+  };
+}
+
+const registry = Object.create(null);
+const docListeners = Object.create(null);
+const winListeners = Object.create(null);
+const document = {
+  documentElement: { dataset: {}, lang: "" },
+  body: makeEl("body"),
+  head: makeEl("head"),
+  activeElement: null,
+  hidden: false,
+  getElementById: (id) => registry[id] || (registry[id] = makeEl("div")),
+  createElement: (tag) => makeEl(tag),
+  createTextNode: (txt) => ({ textContent: txt }),
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  addEventListener: (type, fn) => { (docListeners[type] = docListeners[type] || []).push(fn); },
+  removeEventListener: () => {},
+  dispatchEvent: () => true,
+};
+
+function fakeFetch() {
+  return Promise.resolve({
+    ok: false,
+    status: 500,
+    json: () => Promise.resolve({ error: "m5b-smoke" }),
+    text: () => Promise.resolve(""),
+  });
+}
+
+const sandbox = {
+  console,
+  setTimeout, clearTimeout, setInterval, clearInterval, queueMicrotask,
+  Promise, JSON, Math, Date, RegExp,
+  Set, Map, WeakSet, WeakMap,
+  Object, Array, String, Number, Boolean, Error, TypeError, RangeError,
+  SyntaxError, ReferenceError, isNaN, parseInt, parseFloat,
+  encodeURIComponent, decodeURIComponent,
+  fetch: fakeFetch,
+  localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  history: { replaceState() {}, pushState() {} },
+  location: { protocol: "http:", hash: "", href: "http://m5b-smoke.local/" },
+  requestAnimationFrame: () => 1,
+  cancelAnimationFrame: () => {},
+  navigator: { userAgent: "node-m5b-smoke" },
+  performance: { now: () => Date.now() },
+  innerWidth: 1280,
+  innerHeight: 800,
+  devicePixelRatio: 1,
+  document,
+  addEventListener: (type, fn) => { (winListeners[type] = winListeners[type] || []).push(fn); },
+  removeEventListener: () => {},
+  dispatchEvent: () => true,
+};
+sandbox.window = sandbox;
+
+const ctx = vm.createContext(sandbox);
+let failed = null;
+let ran = 0;
+for (const rel of srcs) {
+  const file = path.join(share, rel);
+  if (!fs.existsSync(file)) continue; // build-time vendored assets (xterm/*)
+  const code = fs.readFileSync(file, "utf8");
+  try {
+    vm.runInContext(code, ctx, { filename: rel });
+    ran += 1;
+  } catch (e) {
+    failed = rel + ": " + (e && e.stack ? e.stack : String(e));
+    break;
+  }
+}
+if (failed) { console.error("SCRIPT EXECUTION FAILED:\n" + failed); process.exit(1); }
+
+// --- post-conditions -------------------------------------------------------
+if (typeof sandbox.window.__applianceRegisterAction !== "function") {
+  console.error("window.__applianceRegisterAction was not registered by core.js");
+  process.exit(1);
+}
+const clicks = docListeners.click || [];
+const changes = docListeners.change || [];
+if (!clicks.length || !changes.length) {
+  console.error("unified event delegation listeners missing (click/change)");
+  process.exit(1);
+}
+// Prove the delegation dispatches: register a probe action, then feed a
+// synthetic click through the FIRST document click listener (core.js loads
+// before every other listener-registering script).
+let fired = null;
+sandbox.window.__applianceRegisterAction("m5bSmokeAction", (args) => { fired = args; });
+const syntheticTarget = {
+  closest: (sel) => (sel === "[data-action]"
+    ? { dataset: { action: "m5bSmokeAction", arg: "x1" } }
+    : null),
+};
+try {
+  clicks[0]({ target: syntheticTarget, stopPropagation() {} });
+} catch (e) {
+  console.error("delegation dispatch threw: " + (e && e.stack ? e.stack : e));
+  process.exit(1);
+}
+if (!fired || fired[0] !== "x1") {
+  console.error("event delegation did not dispatch the registered action: " + JSON.stringify(fired));
+  process.exit(1);
+}
+// Let bootCheck()'s async chain (api -> catch -> showShell/showAlert) settle.
+setTimeout(() => {
+  console.log("SMOKE OK: " + ran + "/" + srcs.length + " scripts executed, "
+    + Object.keys(docListeners).length + " document listener types registered");
+  process.exit(0);
+}, 150);
+"""
+
+
+class TestM5bModularFrontend(unittest.TestCase):
+    """M5b: the ~15k-line monolithic app.js is split into js/*.js classic
+    scripts (zero bundler, CSP script-src 'self'). Guards:
+    (1) the monolith is gone, every module exists, is pure LF and parses;
+    (2) index.html wires the modules in dependency order (core.js first,
+        bootstrap.js last) with zero inline <script> / on* handlers;
+    (3) a Node `vm` sandbox executes the real script chain in index.html
+        order — duplicate top-level declarations, TDZ violations and missing
+        cross-module names explode as SyntaxError/ReferenceError/TypeError,
+        and the unified event delegation is proven to dispatch."""
+
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+    MODULES = ["core.js", "tab-overview.js", "tab-network.js", "tab-firewall.js",
+               "tab-gateway.js", "tab-vms.js", "tab-diag.js", "tab-system.js",
+               "bootstrap.js"]
+
+    def test_monolith_removed_and_modules_present(self):
+        self.assertFalse((self.WEB_SHARE / "app.js").exists(),
+                         "monolithic app.js must be removed by M5b")
+        self.assertTrue((self.WEB_SHARE / "js" / "theme-init.js").is_file(),
+                        "js/theme-init.js must remain (M5a head bootstrap)")
+        for name in self.MODULES:
+            p = self.WEB_SHARE / "js" / name
+            self.assertTrue(p.is_file(), f"js/{name} must exist after the M5b split")
+            txt = p.read_text(encoding="utf-8")
+            self.assertNotIn("\r", txt, f"js/{name} must stay pure LF")
+            self.assertTrue(txt.strip(), f"js/{name} must not be empty")
+
+    def test_modules_pass_node_check(self):
+        import shutil
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        # `node --check` validates only its FIRST file argument, so every
+        # module gets its own process (same discipline as gate 5 in
+        # tools/verify-release.sh).
+        for name in ["i18n.js", "js/theme-init.js"] + ["js/" + n for n in self.MODULES]:
+            p = self.WEB_SHARE / name
+            proc = subprocess.run([node, "--check", str(p)],
+                                  capture_output=True, timeout=60)
+            self.assertEqual(proc.returncode, 0,
+                             f"node --check failed on {name}: "
+                             f"{proc.stderr.decode('utf-8', 'replace')}")
+
+    def test_index_html_wires_modules_in_dependency_order(self):
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        # zero inline <script> and zero inline on* handler attributes
+        for m in re.finditer(r"<script\b[^>]*>", html):
+            self.assertIn("src=", m.group(0), f"inline <script> without src: {m.group(0)}")
+        self.assertIsNone(re.search(r"\bon[a-z]+\s*=", html),
+                          "index.html must not carry inline on* handler attributes")
+        self.assertNotIn("/static/app.js", html, "removed monolith must not be referenced")
+        srcs = re.findall(r'<script src="/static/([^"]+)"></script>', html)
+        # theme-init.js stays the synchronous <head> bootstrap (M5a)
+        self.assertEqual(srcs[0], "js/theme-init.js")
+        # business modules: exactly the expected set, in dependency order
+        body = [s for s in srcs if s.startswith("js/") and s != "js/theme-init.js"]
+        self.assertEqual(body, ["js/" + n for n in self.MODULES],
+                         "index.html must wire core.js first .. bootstrap.js last")
+
+    def test_node_vm_executes_full_script_chain(self):
+        import shutil
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        proc = subprocess.run([node, "-e", _M5B_VM_SMOKE_JS, str(self.WEB_SHARE)],
+                              capture_output=True, timeout=180)
+        out = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+        self.assertEqual(proc.returncode, 0, f"M5b frontend vm smoke failed:\n{out}")
+        self.assertIn("SMOKE OK", out)
+
+
+class TestAuditFixBatch1(unittest.TestCase):
+    """F1 code-audit batch 1 — five cross-verified P1/high-risk P2 fixes:
+    (A-01)  /run/vm sync cgroup isolation via the shared _copy_image_to_ram_tmp
+            helper (restore + upload paths);
+    (A-18/DF-01) engine binary version/config probes run dropped to `proxy`
+            instead of root; mirage-rs config stays 0640 root:proxy;
+    (A-02/DF-02) buffered-restore image caps + .sha256/.prev sidecar bomb
+            limits in both buffered and streaming import branches;
+    (A-17/B-03) orphan transient-unit cleanup when the isolated engine install
+            times out + explicit 185 s frontend timeout for /api/proxy/install;
+    (A-10/B-01/B-02/B-09) BIRD dataplane health gate closure: live
+            config.json TPROXY port, sing-box-ebpf TC attach probe, birdc rc
+            gating of `tripped`, tripped-aware ros_chr re-enable and the
+            bird_failopen alert event wiring (backend + UI + i18n)."""
+
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    # ---- 1. A-01: /run/vm sync cgroup isolation shared helper
+    def test_copy_image_to_ram_tmp_isolated_and_direct(self):
+        src = self.root / "src.qcow2"
+        src.write_bytes(b"Q" * 512)
+        ram_tmp = self.root / ".chr.qcow2.tmp"
+        calls = []
+
+        def fake_run(cmd, timeout=60):
+            calls.append(list(cmd))
+            Path(cmd[-1]).write_bytes(b"Q" * 512)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(persistence_mgr, "_run", side_effect=fake_run):
+            # Direct mode: plain `cp` untouched
+            with mock.patch.object(pm_backup_stream, "_should_isolate_vm_sync", return_value=False):
+                r = pm_backup_stream._copy_image_to_ram_tmp(src, ram_tmp)
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(calls[-1], ["cp", "--sparse=always", "-p", str(src), str(ram_tmp)])
+            # Isolated mode: transient systemd unit keeps the tmpfs shmem out of
+            # appliance-web.service's cgroup (MemoryMax=192M)
+            with mock.patch.object(pm_backup_stream, "_should_isolate_vm_sync", return_value=True):
+                r = pm_backup_stream._copy_image_to_ram_tmp(src, ram_tmp, unit_prefix="appliance-vm-sync", timeout=99)
+            self.assertEqual(r.returncode, 0)
+            cmd = calls[-1]
+            self.assertEqual(cmd[:4], ["systemd-run", "--quiet", "--wait", "--collect"])
+            self.assertRegex(cmd[4], r"^--unit=appliance-vm-sync-\d+$")
+            self.assertEqual(cmd[5:], ["cp", "--sparse=always", "-p", str(src), str(ram_tmp)])
+
+    def test_sync_image_to_ram_uses_isolated_helper(self):
+        src = self.root / "src.qcow2"
+        src.write_bytes(b"Q" * 512)
+        ram_dir = self.root / "run_vm"
+        ram_dir.mkdir()
+        calls = []
+
+        def fake_run(cmd, timeout=60):
+            calls.append(list(cmd))
+            Path(cmd[-1]).write_bytes(b"Q" * 512)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(persistence_mgr, "RAM_VM_DIR", ram_dir), \
+             mock.patch.object(pm_boot, "_mem_available_bytes", return_value=8 * 1024 * 1024 * 1024), \
+             mock.patch.object(pm_backup_stream, "_should_isolate_vm_sync", return_value=True), \
+             mock.patch.object(persistence_mgr, "_run", side_effect=fake_run):
+            warn = pm_backup_stream._sync_image_to_ram_best_effort(src, "chr.qcow2")
+        self.assertEqual(warn, "")
+        self.assertEqual(len(calls), 1, calls)
+        cmd = calls[0]
+        self.assertEqual(cmd[:4], ["systemd-run", "--quiet", "--wait", "--collect"])
+        self.assertRegex(cmd[4], r"^--unit=appliance-vm-sync-\d+$")
+        self.assertTrue((ram_dir / "chr.qcow2").is_file(), "image must land in /run/vm")
+
+    # ---- 2. A-18 + DF-01: dropped-privilege engine probes & mirage config perms
+    def test_get_binary_info_probes_version_dropped(self):
+        fake_bin = self.root / "sing-box"
+        fake_bin.write_bytes(b"\x7fELF" + b"\x00" * 64)
+        os.chmod(fake_bin, 0o755)
+        recorded = {}
+
+        def fake_dropped(cmd, timeout=10):
+            recorded["cmd"] = list(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "1.14.4\n", "")
+
+        def fail_root_run(*a, **k):
+            raise AssertionError("get_binary_info must not probe the binary as root via gw_common._run")
+
+        with mock.patch.object(gw_binaries, "resolve_engine_bin", return_value=fake_bin), \
+             mock.patch.object(gw_binaries, "_run_dropped", side_effect=fake_dropped), \
+             mock.patch.object(gw_binaries.gw_common, "_run", side_effect=fail_root_run):
+            info = gw_binaries.get_binary_info("sing-box")
+        self.assertEqual(info["version"], "1.14.4")
+        self.assertEqual(recorded["cmd"], [str(fake_bin), "version"])
+
+    def test_check_proxy_config_uses_dropped_runner(self):
+        fake_bin = self.root / "mirage-rs"
+        fake_bin.write_bytes(b"\x7fELF" + b"\x00" * 64)
+        os.chmod(fake_bin, 0o755)
+        conf = self.root / "config.json"
+        conf.write_text("{}\n", encoding="utf-8")
+        recorded = {}
+
+        def fake_dropped(cmd, timeout=10):
+            recorded["cmd"] = list(cmd)
+            recorded["timeout"] = timeout
+            return subprocess.CompletedProcess(cmd, 0, "", "configuration is valid")
+
+        def fail_root_run(*a, **k):
+            raise AssertionError("check_proxy_config must not run the engine as root via gw_common._run")
+
+        with mock.patch.object(gw_proxy, "_engine_paths", return_value=(fake_bin, conf)), \
+             mock.patch.object(gw_binaries, "_run_dropped", side_effect=fake_dropped), \
+             mock.patch.object(gw_proxy.gw_common, "_run", side_effect=fail_root_run):
+            res = gw_proxy.check_proxy_config("mirage-rs")
+        self.assertTrue(res["ok"])
+        self.assertEqual(recorded["cmd"], [str(fake_bin), "check", "-c", str(conf)])
+
+    def test_save_proxy_config_mirage_readable_by_proxy_group(self):
+        # DF-01: mirage-rs config must be 0640 root:proxy like sing-box — a
+        # dropped-privilege `proxy` account cannot read a 0600 root-owned file.
+        mr_conf = self.root / "mirage-rs" / "config.json"
+        with mock.patch.object(gw_proxy, "MIRAGE_CONF", mr_conf):
+            res = gw_proxy.save_proxy_config("mirage-rs", '{"inbounds": []}')
+        self.assertTrue(res["ok"])
+        self.assertEqual(mr_conf.stat().st_mode & 0o777, 0o640)
+        sb_conf = self.root / "sing-box" / "config.json"
+        with mock.patch.object(gw_proxy, "SINGBOX_CONF", sb_conf):
+            gw_proxy.save_proxy_config("sing-box", "{}")
+        self.assertEqual(sb_conf.stat().st_mode & 0o777, 0o640)
+
+    # ---- 3. A-02 + DF-02: buffered restore caps & sidecar bomb limits
+    def _make_bundle(self, extra_members):
+        """Bundle with one valid Tier 1 file plus the given (name, bytes) members."""
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            ti = tarfile.TarInfo("etc/appliance/network.json")
+            payload = b"{}\n"
+            ti.size = len(payload)
+            ti.mode = 0o644
+            tf.addfile(ti, io.BytesIO(payload))
+            for name, payload in extra_members:
+                ti = tarfile.TarInfo(name)
+                ti.size = len(payload)
+                ti.mode = 0o644
+                tf.addfile(ti, io.BytesIO(payload))
+        return buf.getvalue()
+
+    def _import_bundle(self, raw, usb_dir):
+        import contextlib
+
+        @contextlib.contextmanager
+        def _fake_mount(_mode="rw"):
+            yield usb_dir, "/dev/fakeusb"
+
+        @contextlib.contextmanager
+        def _fake_lock():
+            yield
+
+        with mock.patch.object(persistence_mgr, "mount_persistence", side_effect=_fake_mount), \
+             mock.patch.object(persistence_mgr, "appliance_lock", side_effect=_fake_lock), \
+             mock.patch.object(persistence_mgr, "MANIFEST_FILE", self.root / "no-manifest"), \
+             mock.patch.object(persistence_mgr, "RAM_VM_DIR", self.root / "ramvm"):
+            return pm_backup_stream.import_backup_stream(io.BytesIO(raw), len(raw))
+
+    def test_buffered_restore_rejects_oversized_image_member(self):
+        # A-02: a single image member beyond MAX_BUFFERED_IMAGE_BYTES is rejected
+        raw = self._make_bundle([("v2/images/big.qcow2", b"Z" * 200)])
+        usb = self.root / "usb1"
+        (usb / "v2").mkdir(parents=True)
+        with mock.patch.object(pm_backup_stream, "MAX_BUFFERED_IMAGE_BYTES", 64):
+            with self.assertRaises(ValueError) as cm:
+                self._import_bundle(raw, usb)
+        self.assertIn("buffered-restore limit", str(cm.exception))
+
+    def test_buffered_restore_rejects_cumulative_image_cap(self):
+        # Two 48-byte images individually fit, but the cumulative cap (64 B) rejects
+        raw = self._make_bundle([
+            ("v2/images/a.qcow2", b"A" * 48),
+            ("v2/images/b.qcow2", b"B" * 48),
+        ])
+        usb = self.root / "usb2"
+        (usb / "v2").mkdir(parents=True)
+        with mock.patch.object(pm_backup_stream, "MAX_BUFFERED_IMAGE_BYTES", 64):
+            with self.assertRaises(ValueError) as cm:
+                self._import_bundle(raw, usb)
+        self.assertIn("cumulative", str(cm.exception))
+
+    def test_buffered_restore_rejects_oversized_sidecar(self):
+        # DF-02: a .sha256/.prev sidecar beyond MAX_SIDECAR_MEMBER_BYTES is rejected
+        raw = self._make_bundle([("v2/images/chr.qcow2.sha256", b"S" * 128)])
+        usb = self.root / "usb3"
+        (usb / "v2").mkdir(parents=True)
+        with mock.patch.object(pm_backup_stream, "MAX_SIDECAR_MEMBER_BYTES", 16):
+            with self.assertRaises(ValueError) as cm:
+                self._import_bundle(raw, usb)
+        self.assertIn("Sidecar member", str(cm.exception))
+
+    def test_buffered_restore_small_bundle_still_imports(self):
+        # Regression guard: small images + sidecars under the caps still restore
+        raw = self._make_bundle([
+            ("v2/images/chr.qcow2", b"Q" * 32),
+            ("v2/images/chr.qcow2.sha256", b"deadbeef\n"),
+        ])
+        usb = self.root / "usb4"
+        (usb / "v2").mkdir(parents=True)
+        res = self._import_bundle(raw, usb)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["image_count"], 1)
+        self.assertEqual((usb / "v2" / "images" / "chr.qcow2").read_bytes(), b"Q" * 32)
+
+    def test_streaming_restore_rejects_sidecar_bomb(self):
+        # DF-02 streaming branch: an oversized .prev sidecar is rejected
+        # mid-stream without committing anything.
+        import contextlib
+        raw = self._make_bundle([("v2/images/chr.qcow2.prev", b"P" * 200)])
+        self.assertGreater(len(raw), 64, "bundle must exceed the patched stream threshold")
+        usb = self.root / "usb5"
+        (usb / "v2").mkdir(parents=True)
+        sentinel = b"PRE-EXISTING-STATE"
+        (usb / "v2" / "state.tar.gz").write_bytes(sentinel)
+
+        @contextlib.contextmanager
+        def _fake_mount(_mode="rw"):
+            yield usb, "/dev/fakeusb"
+
+        @contextlib.contextmanager
+        def _fake_lock():
+            yield
+
+        with mock.patch.object(pm_backup_stream, "STREAM_RESTORE_THRESHOLD", 64), \
+             mock.patch.object(pm_backup_stream, "MAX_SIDECAR_MEMBER_BYTES", 16), \
+             mock.patch.object(persistence_mgr, "mount_persistence", side_effect=_fake_mount), \
+             mock.patch.object(persistence_mgr, "appliance_lock", side_effect=_fake_lock), \
+             mock.patch.object(persistence_mgr, "MANIFEST_FILE", self.root / "no-manifest"), \
+             mock.patch.object(persistence_mgr, "RAM_VM_DIR", self.root / "ramvm6"):
+            with self.assertRaises(ValueError) as cm:
+                pm_backup_stream.import_backup_stream(io.BytesIO(raw), len(raw))
+        self.assertIn("Sidecar member", str(cm.exception))
+        self.assertEqual((usb / "v2" / "state.tar.gz").read_bytes(), sentinel,
+                         "failed sidecar restore must not commit state")
+
+    # ---- 4. A-17 + B-03: isolated install timeout cleanup + frontend timeout
+    def test_run_isolated_cli_timeout_stops_orphan_unit(self):
+        calls = []
+
+        def fake_run(cmd, **kwargs):
+            calls.append((list(cmd), kwargs))
+            if cmd[0] == "systemd-run":
+                raise subprocess.TimeoutExpired(cmd, 180)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(gw_binaries.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(RuntimeError) as cm:
+                gw_binaries._run_isolated_cli("github", {"engine": "sing-box"}, timeout=180)
+        self.assertIn("Engine installation timed out after 180s.", str(cm.exception))
+        # The orphan transient unit spawned by systemd-run must be stopped.
+        self.assertEqual(len(calls), 2, calls)
+        stop_cmd, stop_kw = calls[1]
+        self.assertEqual(stop_cmd[0], "systemctl")
+        self.assertEqual(stop_cmd[1], "stop")
+        self.assertRegex(stop_cmd[2], r"^appliance-bin-github-\d+$")
+        self.assertEqual(stop_kw.get("timeout"), 10)
+        # The cleanup unit name matches the one handed to systemd-run.
+        run_cmd = calls[0][0]
+        unit_arg = next(c for c in run_cmd if c.startswith("--unit=appliance-bin-github-"))
+        self.assertEqual(unit_arg[len("--unit="):], stop_cmd[2])
+
+    def test_frontend_install_uses_long_timeout(self):
+        # B-03: /api/proxy/install must pass an explicit 185 s timeout so slow
+        # CN links are not aborted by the 25 s api() default.
+        js = (self.WEB_SHARE / "js" / "tab-gateway.js").read_text(encoding="utf-8")
+        idx = js.index('api("/api/proxy/install"')
+        window = js[idx:idx + 600]
+        self.assertIn("timeoutMs: 185000", window)
+
+    # ---- 5. A-10 + B-01 + B-02 + B-09: BIRD health gate closure
+    def test_active_tproxy_port_prefers_live_config(self):
+        conf_dir = self.root / "proxy-conf"
+        (conf_dir / "sing-box").mkdir(parents=True)
+        (conf_dir / "sing-box" / "config.json").write_text(json.dumps({
+            "inbounds": [
+                {"type": "mixed", "listen_port": 2080},
+                {"type": "tproxy", "listen": "0.0.0.0", "listen_port": 9001},
+            ]
+        }), encoding="utf-8")
+        (conf_dir / "mirage-rs").mkdir()
+        (conf_dir / "mirage-rs" / "config.json").write_text(json.dumps({
+            "inbounds": [
+                {"type": "transparent", "listen": "0.0.0.0", "port": 9100},
+            ]
+        }), encoding="utf-8")
+        with mock.patch.object(gw_bird, "PROXY_CONF_DIR", conf_dir), \
+             mock.patch.object(gw_profile, "load_gateway_profile", return_value={"inbounds": []}):
+            self.assertEqual(gw_bird._active_tproxy_port("sing-box"), 9001)
+            self.assertEqual(gw_bird._active_tproxy_port("mirage-rs"), 9100)
+
+    def test_active_tproxy_port_falls_back_to_profile_then_default(self):
+        empty_dir = self.root / "empty-conf"  # no config.json at all
+        prof = {"inbounds": [{"kind": "tproxy", "port": 7001, "enabled": True}]}
+        with mock.patch.object(gw_bird, "PROXY_CONF_DIR", empty_dir), \
+             mock.patch.object(gw_profile, "load_gateway_profile", return_value=prof):
+            self.assertEqual(gw_bird._active_tproxy_port("sing-box"), 7001)
+        # Both sources missing -> per-engine defaults
+        with mock.patch.object(gw_bird, "PROXY_CONF_DIR", empty_dir), \
+             mock.patch.object(gw_profile, "load_gateway_profile", side_effect=RuntimeError("no profile")):
+            self.assertEqual(gw_bird._active_tproxy_port("sing-box"), 7893)
+            self.assertEqual(gw_bird._active_tproxy_port("mirage-rs"), 12345)
+
+    def test_probe_ebpf_tc_attached_fail_closed(self):
+        pin_dir = self.root / "bpffs" / "appliance_sb_ebpf"
+        pin_dir.mkdir(parents=True)
+        pin = pin_dir / "tc_tproxy_ingress"
+        state = self.root / "sb-ebpf.json"
+
+        # Missing pin -> unhealthy
+        with mock.patch.object(gw_bird, "SB_EBPF_TC_PIN", pin), \
+             mock.patch.object(gw_bird, "SB_EBPF_STATE", state):
+            ok, reason = gw_bird._probe_ebpf_tc_attached()
+        self.assertFalse(ok)
+        self.assertIn("pin missing", reason)
+
+        pin.write_text("")  # pin exists now
+        # Pin present but no iface record -> unhealthy (fail-closed)
+        with mock.patch.object(gw_bird, "SB_EBPF_TC_PIN", pin), \
+             mock.patch.object(gw_bird, "SB_EBPF_STATE", state):
+            ok, reason = gw_bird._probe_ebpf_tc_attached()
+        self.assertFalse(ok)
+        self.assertIn("attach record missing", reason)
+
+        # Recorded ifaces + TC filter attached -> healthy
+        state.write_text(json.dumps({"ifaces": ["br-lan", "enp2s0"]}), encoding="utf-8")
+
+        def fake_run(cmd, timeout=30):
+            return subprocess.CompletedProcess(cmd, 0,
+                f"filter ingress prio 1 handle 1 bpf da object-pinned {pin}\n", "")
+
+        with mock.patch.object(gw_bird, "SB_EBPF_TC_PIN", pin), \
+             mock.patch.object(gw_bird, "SB_EBPF_STATE", state), \
+             mock.patch.object(gw_common, "_run", side_effect=fake_run):
+            ok, reason = gw_bird._probe_ebpf_tc_attached()
+        self.assertTrue(ok)
+        self.assertEqual(reason, "")
+
+        # One iface detached (tc shows no bpf filter) -> unhealthy
+        def fake_run_detached(cmd, timeout=30):
+            if cmd[4] == "enp2s0":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 0, "filter ingress prio 1 bpf da object-pinned x\n", "")
+
+        with mock.patch.object(gw_bird, "SB_EBPF_TC_PIN", pin), \
+             mock.patch.object(gw_bird, "SB_EBPF_STATE", state), \
+             mock.patch.object(gw_common, "_run", side_effect=fake_run_detached):
+            ok, reason = gw_bird._probe_ebpf_tc_attached()
+        self.assertFalse(ok)
+        self.assertIn("detached on enp2s0", reason)
+
+    def test_probe_proxy_dataplane_ebpf_tc_detached_unhealthy(self):
+        st = {"active_engine": "sing-box-ebpf"}
+        # TC detached -> unhealthy even though systemd is active and the port
+        # would otherwise answer (B-02 blackhole guard).
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value=dict(st)), \
+             mock.patch.object(gw_common, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             mock.patch.object(gw_bird, "_probe_ebpf_tc_attached", return_value=(False, "TC ingress filter detached on br-lan")):
+            res = gw_bird._probe_proxy_dataplane()
+        self.assertFalse(res["healthy"])
+        self.assertEqual(res["engine"], "sing-box")
+        self.assertIn("detached on br-lan", res["reason"])
+
+        # Healthy ebpf dataplane: TC attached + TCP probe succeeds
+        with mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value=dict(st)), \
+             mock.patch.object(gw_common, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             mock.patch.object(gw_bird, "_probe_ebpf_tc_attached", return_value=(True, "")), \
+             mock.patch.object(gw_bird, "_active_tproxy_port", return_value=7893), \
+             mock.patch.object(gw_bird.socket, "create_connection") as m_cc:
+            res = gw_bird._probe_proxy_dataplane()
+        self.assertTrue(res["healthy"])
+        self.assertEqual(res["target"], "127.0.0.1:7893")
+        m_cc.assert_called_once()
+
+    def test_health_gate_birdc_failure_keeps_tripped(self):
+        with tempfile.TemporaryDirectory() as td:
+            state_file = Path(td) / "bird-health.json"
+            unhealthy = {"healthy": False, "engine": "sing-box", "target": "127.0.0.1:7893", "reason": "probe refused"}
+            healthy = {"healthy": True, "engine": "sing-box", "target": "127.0.0.1:7893", "reason": "ok"}
+
+            # disable ros_chr fails (rc=1): tripped must NOT be written
+            def fake_run_disable_fail(cmd, timeout=30):
+                if "birdc" in str(cmd[0]) and cmd[1:2] == ["disable"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "permission denied")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(gw_bird, "BIRD_HEALTH_STATE_FILE", state_file), \
+                 mock.patch.object(gw_common, "_run", side_effect=fake_run_disable_fail), \
+                 mock.patch.object(gw_bird, "_birdc_bin", return_value="/usr/sbin/birdc"), \
+                 mock.patch.object(alerts_mgr, "emit_alert_best_effort") as m_alert, \
+                 mock.patch.object(gw_bird, "_probe_proxy_dataplane", return_value=dict(unhealthy)), \
+                 mock.patch.object(gw_bird.log, "warning") as m_warn:
+                r1 = gw_bird.run_bird_dataplane_health_check()
+                r2 = gw_bird.run_bird_dataplane_health_check()
+                r3 = gw_bird.run_bird_dataplane_health_check()
+            self.assertFalse(r1["tripped"])
+            self.assertFalse(r2["tripped"])
+            self.assertFalse(r3["tripped"], "tripped must stay False while birdc disable keeps failing")
+            self.assertEqual(r3["failures"], 3)
+            self.assertIn("birdc failed (rc=1)", r3["action"])
+            m_alert.assert_not_called()
+            self.assertTrue(m_warn.called)
+
+            # Pre-tripped state + enable ros_chr fails (rc=1): tripped must stay True
+            state_file.write_text(json.dumps({"tripped": True, "failures": 5, "threshold": 3}), encoding="utf-8")
+
+            def fake_run_enable_fail(cmd, timeout=30):
+                if "birdc" in str(cmd[0]) and cmd[1:2] == ["enable"]:
+                    return subprocess.CompletedProcess(cmd, 1, "", "connection refused")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            with mock.patch.object(gw_bird, "BIRD_HEALTH_STATE_FILE", state_file), \
+                 mock.patch.object(gw_common, "_run", side_effect=fake_run_enable_fail), \
+                 mock.patch.object(gw_bird, "_birdc_bin", return_value="/usr/sbin/birdc"), \
+                 mock.patch.object(gw_bird, "_probe_proxy_dataplane", return_value=dict(healthy)):
+                r4 = gw_bird.run_bird_dataplane_health_check()
+                self.assertTrue(r4["tripped"], "tripped must stay True while birdc enable keeps failing")
+                self.assertIn("birdc failed (rc=1)", r4["action"])
+                gate = gw_bird.get_bird_health_gate_status()
+                self.assertTrue(gate["tripped"])
+
+    def test_update_nchnroutes_respects_tripped_gate(self):
+        # B-09: never re-arm ros_chr while the M3 health gate is tripped —
+        # that would drag traffic back into the blackhole the gate just
+        # withdrew routes for.
+        nchn = self.root / "nchnroutes.conf"
+        calls = []
+
+        def fake_run(cmd, timeout=30):
+            calls.append(list(cmd))
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(gw_bird, "NCHNROUTES_CONF", nchn), \
+             mock.patch.object(gw_bird, "BIRD_CONF", self.root / "bird.conf"), \
+             mock.patch.object(gw_bird.shutil, "which", return_value="/usr/sbin/birdc"), \
+             mock.patch.object(gw_common, "_run", side_effect=fake_run), \
+             mock.patch.object(gw_bird, "get_bird_health_gate_status", return_value={"tripped": True}):
+            res = gw_bird.update_nchnroutes("# cleared\n")
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["reloaded"])
+        self.assertFalse(any(c[1:3] == ["enable", "ros_chr"] for c in calls),
+                         "tripped gate must suppress birdc enable ros_chr")
+
+        # Gate not tripped -> enable proceeds
+        calls.clear()
+        with mock.patch.object(gw_bird, "NCHNROUTES_CONF", nchn), \
+             mock.patch.object(gw_bird, "BIRD_CONF", self.root / "bird.conf"), \
+             mock.patch.object(gw_bird.shutil, "which", return_value="/usr/sbin/birdc"), \
+             mock.patch.object(gw_common, "_run", side_effect=fake_run), \
+             mock.patch.object(gw_bird, "get_bird_health_gate_status", return_value={"tripped": False}):
+            res = gw_bird.update_nchnroutes("# cleared\n")
+        self.assertTrue(res["ok"])
+        self.assertTrue(any(c[1:3] == ["enable", "ros_chr"] for c in calls),
+                        "untripped gate must allow birdc enable ros_chr")
+
+    def test_bird_failopen_alert_event_and_ui_wiring(self):
+        # Backend: event registered -> defaults + config merge know it
+        self.assertIn("bird_failopen", alerts_mgr.ALERT_EVENTS)
+        self.assertTrue(alerts_mgr.default_alerts_config()["events"]["bird_failopen"])
+
+        # Frontend: checkbox + i18n keys + render wiring
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        i18n_src = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
+        tab_system = (self.WEB_SHARE / "js" / "tab-system.js").read_text(encoding="utf-8")
+        tab_gateway = (self.WEB_SHARE / "js" / "tab-gateway.js").read_text(encoding="utf-8")
+
+        self.assertIn('id="alEvBird"', html)
+        self.assertIn('data-i18n="al_ev_bird"', html)
+        self.assertIn('id="birdHealthGateBadge"', html)
+        # EN/ZH symmetric i18n keys (exactly one per locale section)
+        self.assertEqual(i18n_src.count("al_ev_bird:"), 2)
+        # tab-system: history label map, overview hydration + payload collection
+        self.assertIn('bird_failopen: "al_ev_bird"', tab_system)
+        self.assertIn('ev.bird_failopen !== false', tab_system)
+        self.assertIn('bird_failopen: !!($("alEvBird")', tab_system)
+        # tab-gateway: health gate badge rendering from b.health_gate
+        self.assertIn("function renderBirdHealthGate(", tab_gateway)
+        self.assertIn("renderBirdHealthGate(b.health_gate)", tab_gateway)
+
+
+class TestAuditFixBatch2(unittest.TestCase):
+    """F2 code-audit batch 2 — closing the remaining atomic-write / lock /
+    boundary gaps:
+    (A-03/B-04)  gw_profile apply: revision check + save inside ONE config
+                 lock scope;
+    (DF-04①/A-22/B-07) alerts_mgr: read-merge-write under config_lock +
+                 _RUN_STATE_LOCK-serialized /run state with unique tmp names;
+    (DF-04②)     gw_proxy.save_proxy_config: lock + flush/fsync before replace;
+    (DF-04③)     gw_bird nchnroutes rollback: tmp + fsync + os.replace;
+    (A-04/A-15/A-16/A-19/A-20) fw_nft / fw_rollback / fw_routing / wg_core /
+                 network_mgr atomic 0644/0600 writes, rollback lock-order fix,
+                 policy-routing If-Match revision, vm_mgr VFIO fail-fast;
+    (B-05)       fine-grained network revision passthrough + HTTP 409;
+    (A-06/A-07)  bounded conntrack scan + sysctl merge-persist;
+    (A-09/A-24)  boot-partition lazy-umount fallback + 420 MiB OTA headroom;
+    (A-08/A-12/A-21) image-upload socket timeout, access-log token redaction,
+                 first-boot lock;
+    (A-13/B-08/B-17) sshd directive normalization, smart-select PID-reuse
+                 guard, eBPF reconcile set-comparison;
+    (B-06/B-12/B-14/B-10/B-11) alert clear-secrets UI, esc(detail) fix, OTA
+                 downgrade re-transfer hint, release-gate blind spots."""
+
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+
+    # ---- 1. A-03/B-04: gw_profile revision check inside the lock ------------
+    def test_apply_gateway_profile_revision_check_under_lock(self):
+        import contextlib
+        depth = {"n": 0}
+        held_at_check = []
+
+        @contextlib.contextmanager
+        def _fake_lock():
+            depth["n"] += 1
+            try:
+                yield
+            finally:
+                depth["n"] -= 1
+
+        prof_p = self.root / "profile.json"
+        prof_p.write_text(json.dumps(sb_profile.default_gateway_profile("sing-box")))
+        real_revision = gw_profile._profile_revision
+
+        def spy_revision(engine=""):
+            held_at_check.append(depth["n"])
+            return real_revision(engine)
+
+        with mock.patch.object(gw_profile, "PROFILE_CONF", prof_p), \
+             mock.patch.object(gw_common, "_config_lock", side_effect=_fake_lock), \
+             mock.patch.object(gw_profile, "_profile_revision", side_effect=spy_revision), \
+             mock.patch.object(gw_proxy, "save_proxy_config", return_value={"ok": True}), \
+             mock.patch.object(metrics_logs_mgr, "read_proxy_status", return_value={"running": False}):
+            # stale revision -> conflict, and the check ran INSIDE the lock
+            with self.assertRaises(gw_profile.ProfileRevisionConflict):
+                gw_profile.apply_gateway_profile(
+                    sb_profile.default_gateway_profile("sing-box"),
+                    engine="sing-box", activate=False, expected_revision="f" * 16)
+            self.assertGreaterEqual(held_at_check[0], 1)
+            # correct revision -> applies cleanly (regression guard)
+            rev = gw_profile._profile_revision("sing-box")
+            res = gw_profile.apply_gateway_profile(
+                sb_profile.default_gateway_profile("sing-box"),
+                engine="sing-box", activate=False, expected_revision=rev)
+            self.assertTrue(res["ok"])
+
+    # ---- 2. DF-04①/A-22/B-07: alerts_mgr locking ------------------------------
+    def test_alerts_save_read_merge_write_under_config_lock(self):
+        import contextlib
+        conf = self.root / "alerts.json"
+        held = {"v": False}
+        observed = []
+
+        @contextlib.contextmanager
+        def _fake_lock():
+            held["v"] = True
+            try:
+                yield
+            finally:
+                held["v"] = False
+
+        real_read = alerts_mgr._read_conf
+        real_write = alerts_mgr._write_conf
+
+        def spy_read():
+            observed.append(held["v"])
+            return real_read()
+
+        def spy_write(cfg):
+            observed.append(held["v"])
+            return real_write(cfg)
+
+        with mock.patch.object(alerts_mgr, "ALERTS_CONF", conf), \
+             mock.patch.object(alerts_mgr, "ALERTS_STATE_FILE", self.root / "state.json"), \
+             mock.patch.object(alerts_mgr, "ALERTS_HISTORY_FILE", self.root / "hist.json"), \
+             mock.patch.object(persistence_mgr, "config_lock", side_effect=_fake_lock), \
+             mock.patch.object(alerts_mgr, "_read_conf", side_effect=spy_read), \
+             mock.patch.object(alerts_mgr, "_write_conf", side_effect=spy_write):
+            res = alerts_mgr.save_alerts_config({"enabled": True, "cooldown_sec": 120})
+        self.assertTrue(res["ok"])
+        self.assertTrue(observed, "_read_conf/_write_conf must be observed")
+        self.assertTrue(all(observed), "read+merge+write must run inside config_lock()")
+        self.assertEqual(conf.stat().st_mode & 0o777, 0o600)
+
+    def test_alerts_run_state_serialized_and_unique_tmp(self):
+        import threading
+        state_f = self.root / "state.json"
+        hist_f = self.root / "hist.json"
+        with mock.patch.object(alerts_mgr, "ALERTS_STATE_FILE", state_f), \
+             mock.patch.object(alerts_mgr, "ALERTS_HISTORY_FILE", hist_f):
+            threads = []
+
+            def _worker(k):
+                alerts_mgr._record_state(f"ev{k}", float(k))
+                alerts_mgr._append_history(
+                    {"timestamp": f"ts{k}", "event": f"ev{k}", "severity": "info",
+                     "title": "t", "detail": "d"},
+                    [{"channel": "webhook", "ok": True, "error": ""}], True)
+
+            for i in range(8):
+                t = threading.Thread(target=_worker, args=(i,))
+                threads.append(t)
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            hist = json.loads(hist_f.read_text(encoding="utf-8"))
+            st = json.loads(state_f.read_text(encoding="utf-8"))
+        self.assertEqual(len(hist), 8, "concurrent appends must not lose entries")
+        self.assertEqual(len(st["events"]), 8)
+        # no leftover per-thread tmp files (unique pid.tid names + os.replace)
+        leftovers = [p.name for p in self.root.iterdir() if p.name.endswith(".tmp")]
+        self.assertEqual(leftovers, [])
+
+    # ---- 3. DF-04②: gw_proxy locked + fsynced save -----------------------------
+    def test_save_proxy_config_locked_and_fsynced(self):
+        import contextlib
+        conf = self.root / "config.json"
+        events = []
+
+        @contextlib.contextmanager
+        def _fake_lock():
+            events.append("lock")
+            try:
+                yield
+            finally:
+                events.append("unlock")
+
+        real_replace = os.replace
+
+        def spy_replace(src, dst):
+            events.append("replace")
+            return real_replace(src, dst)
+
+        with mock.patch.object(gw_proxy, "_engine_paths", return_value=(self.root / "sing-box", conf)), \
+             mock.patch.object(gw_common, "_config_lock", side_effect=_fake_lock), \
+             mock.patch.object(os, "replace", side_effect=spy_replace):
+            res = gw_proxy.save_proxy_config("sing-box", '{"inbounds": []}')
+        self.assertTrue(res["ok"])
+        self.assertEqual(conf.read_text(encoding="utf-8"), '{"inbounds": []}\n')
+        self.assertEqual(conf.stat().st_mode & 0o777, 0o640)
+        self.assertIn("replace", events)
+        self.assertLess(events.index("lock"), events.index("replace"))
+        self.assertGreater(events.index("unlock"), events.index("replace"))
+
+    # ---- 4. DF-04③: nchnroutes rollback write is atomic -----------------------
+    def test_update_nchnroutes_validation_rollback_atomic(self):
+        nchn = self.root / "nchnroutes.conf"
+        nchn.write_text("# old\nroute 1.1.1.0/24 via 172.16.0.148;\n", encoding="utf-8")
+        bird_conf = self.root / "bird.conf"
+        bird_conf.write_text("# bird conf\n", encoding="utf-8")
+
+        def fake_run(cmd, timeout=30):
+            if "-p" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "syntax error near line 3")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+
+        with mock.patch.object(gw_bird, "NCHNROUTES_CONF", nchn), \
+             mock.patch.object(gw_bird, "BIRD_CONF", bird_conf), \
+             mock.patch.object(gw_bird.shutil, "which", return_value=None), \
+             mock.patch.object(gw_common, "_run", side_effect=fake_run):
+            with self.assertRaises(ValueError):
+                gw_bird.update_nchnroutes("# new\nroute 2.2.2.0/24 via 172.16.0.148;\n")
+        # old content restored byte-identically, no tmp leftovers
+        self.assertEqual(
+            nchn.read_text(encoding="utf-8"),
+            "# old\nroute 1.1.1.0/24 via 172.16.0.148;\n")
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.endswith(".tmp")], [])
+
+    # ---- 5. A-04: fw_nft live-mutation atomic writes (0644, no 0755) ----------
+    def test_delete_live_table_and_set_mutation_atomic_0644(self):
+        # delete_live_nft_table(inet appliance_fw) -> atomic 0644 writes
+        fw_json = self.root / "firewall.json"
+        fw_json.write_text('{"input_policy": "drop"}\n', encoding="utf-8")
+        nft_conf = self.root / "nftables.conf"
+        with mock.patch.object(fw_nft, "FW_JSON", fw_json), \
+             mock.patch.object(fw_nft, "NFT_CONF", nft_conf), \
+             mock.patch.object(wg_common, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            res = fw_nft.delete_live_nft_table("inet", "appliance_fw")
+        self.assertTrue(res["ok"])
+        stored = json.loads(fw_json.read_text(encoding="utf-8"))
+        self.assertFalse(stored["enabled"])
+        self.assertEqual(fw_json.stat().st_mode & 0o777, 0o644)
+        self.assertTrue(nft_conf.is_file())
+        self.assertEqual(nft_conf.stat().st_mode & 0o777, 0o644, "NFT_CONF must not stay 0755")
+
+        # mutate_live_set_element -> element persisted atomically
+        fw_json2 = self.root / "firewall2.json"
+        nft_conf2 = self.root / "nftables2.conf"
+        base = fw_rules.default_fw_config()
+        base["sets"] = [{"name": "blocked_hosts", "type": "ipv4_addr", "elements": ["10.9.0.0/24"]}]
+        with mock.patch.object(fw_nft, "FW_JSON", fw_json2), \
+             mock.patch.object(fw_nft, "NFT_CONF", nft_conf2), \
+             mock.patch.object(fw_rules, "load_fw_config", return_value=base), \
+             mock.patch.object(wg_common, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")):
+            res2 = fw_nft.mutate_live_set_element("blocked_hosts", "10.9.0.5", action="add")
+        self.assertTrue(res2["ok"])
+        stored2 = json.loads(fw_json2.read_text(encoding="utf-8"))
+        self.assertIn("10.9.0.5", stored2["sets"][0]["elements"])
+        self.assertEqual(fw_json2.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(nft_conf2.stat().st_mode & 0o777, 0o644)
+
+    # ---- 6. A-15/A-16: fw_rollback lock order + nft -f rc warning -------------
+    def test_fw_rollback_keeps_state_on_config_lock_timeout(self):
+        state_file = self.root / "rollback-fw.json"
+        state_file.write_text(json.dumps({"pending": True}), encoding="utf-8")
+        saved = dict(fw_rollback._FW_ROLLBACK_STATE)
+
+        def _boom():
+            raise TimeoutError("config lock busy")
+
+        try:
+            with mock.patch.object(fw_rollback, "FW_ROLLBACK_STATE_FILE", state_file), \
+                 mock.patch.object(wg_common, "_config_lock", side_effect=_boom):
+                fw_rollback._FW_ROLLBACK_STATE["pending"] = True
+                fw_rollback._FW_ROLLBACK_STATE["prev_nft"] = None
+                fw_rollback._FW_ROLLBACK_STATE["prev_json"] = None
+                with self.assertRaises(TimeoutError):
+                    fw_rollback._perform_fw_rollback()
+            # A-16: a lock timeout must NOT lose the rollback state
+            self.assertTrue(state_file.is_file())
+            self.assertTrue(fw_rollback._FW_ROLLBACK_STATE["pending"])
+        finally:
+            fw_rollback._FW_ROLLBACK_STATE.clear()
+            fw_rollback._FW_ROLLBACK_STATE.update(saved)
+
+    def test_fw_rollback_success_unlinks_and_warns_on_nft_failure(self):
+        import contextlib
+        state_file = self.root / "rollback-fw.json"
+        fw_json = self.root / "firewall.json"
+        fw_json.write_text('{"input_policy": "drop"}\n', encoding="utf-8")
+        nft_conf = self.root / "nftables.conf"
+        saved = dict(fw_rollback._FW_ROLLBACK_STATE)
+        try:
+            with mock.patch.object(fw_rollback, "FW_ROLLBACK_STATE_FILE", state_file), \
+                 mock.patch.object(fw_rollback, "SYSCTL_FWD", self.root / "99-fwd.conf"), \
+                 mock.patch.object(fw_nft, "FW_JSON", fw_json), \
+                 mock.patch.object(fw_nft, "NFT_CONF", nft_conf), \
+                 mock.patch.object(wg_common, "_config_lock", side_effect=lambda: contextlib.nullcontext()), \
+                 mock.patch.object(wg_common, "_run", return_value=subprocess.CompletedProcess([], 1, "", "nft: load failed")), \
+                 mock.patch.object(fw_rollback.log, "warning") as m_warn:
+                fw_rollback._FW_ROLLBACK_STATE.update({
+                    "pending": True,
+                    "prev_nft": "table inet x {}\n",
+                    "prev_json": '{"input_policy": "accept"}\n',
+                })
+                fw_rollback._perform_fw_rollback()
+            self.assertTrue(m_warn.called, "failed 'nft -f' during rollback must log.warning")
+            self.assertIn("nft -f", m_warn.call_args[0][0])
+            self.assertFalse(state_file.is_file())
+            self.assertFalse(fw_rollback._FW_ROLLBACK_STATE["pending"])
+            self.assertEqual(json.loads(fw_json.read_text(encoding="utf-8"))["input_policy"], "accept")
+            self.assertEqual(nft_conf.read_text(encoding="utf-8"), "table inet x {}\n")
+            self.assertEqual(nft_conf.stat().st_mode & 0o777, 0o644)
+        finally:
+            fw_rollback._FW_ROLLBACK_STATE.clear()
+            fw_rollback._FW_ROLLBACK_STATE.update(saved)
+
+    # ---- 7. A-16: network rollback lock order ---------------------------------
+    def test_network_rollback_keeps_state_on_config_lock_timeout(self):
+        state_file = self.root / "rollback-net.json"
+        state_file.write_text("{}", encoding="utf-8")
+        saved = dict(network_mgr._ROLLBACK_STATE)
+
+        def _boom():
+            raise TimeoutError("config lock busy")
+
+        try:
+            with mock.patch.object(network_mgr, "NET_ROLLBACK_STATE_FILE", state_file), \
+                 mock.patch.object(network_mgr, "_config_lock", side_effect=_boom):
+                network_mgr._ROLLBACK_STATE["pending"] = True
+                with self.assertRaises(TimeoutError):
+                    network_mgr._perform_rollback(["br-x"])
+            self.assertTrue(state_file.is_file())
+            self.assertTrue(network_mgr._ROLLBACK_STATE["pending"])
+        finally:
+            network_mgr._ROLLBACK_STATE.clear()
+            network_mgr._ROLLBACK_STATE.update(saved)
+
+    # ---- 8. A-19: policy routing If-Match revision ----------------------------
+    def test_policy_routing_revision_lock(self):
+        fw_json = self.root / "firewall.json"
+        fw_json.write_text('{"input_policy": "drop"}\n', encoding="utf-8")
+        rev = persistence_mgr.config_file_revision(fw_json)
+        before = fw_json.read_bytes()
+        with mock.patch.object(fw_nft, "FW_JSON", fw_json), \
+             mock.patch.object(fw_routing, "get_policy_routing_state", return_value={"ok": True}), \
+             mock.patch.object(wg_common, "_run", return_value=subprocess.CompletedProcess([], 1, "", "")):
+            with self.assertRaises(persistence_mgr.ConfigRevisionConflict) as ctx:
+                fw_routing.apply_policy_routing_config({"revision": "a" * 16})
+            self.assertEqual(ctx.exception.resource, "firewall")
+            self.assertEqual(fw_json.read_bytes(), before, "stale apply must not touch firewall.json")
+            res = fw_routing.apply_policy_routing_config({"revision": rev})
+        self.assertTrue(res["ok"])
+        stored = json.loads(fw_json.read_text(encoding="utf-8"))
+        self.assertNotIn("revision", stored, "revision is transport-only")
+        self.assertIn("policy_routing", stored)
+        self.assertEqual(fw_json.stat().st_mode & 0o777, 0o644)
+
+    # ---- 9. A-20: networkd files + NET_JSON atomic 0644 ------------------------
+    def test_write_networkd_files_atomic_0644(self):
+        net_dir = self.root / "net"
+        run_net = self.root / "run-net"
+        net_json = self.root / "network.json"
+        norm = {
+            "bridges": [{"name": "br-lan", "mode": "dhcp", "address": "", "gateway": "", "dns": "",
+                         "internal": False, "vlan_filtering": False, "stp": False, "mtu": ""}],
+            "vlans": [],
+            "nics": [{"iface": "eth0", "role": "host-direct", "bridge": "", "mode": "dhcp",
+                      "address": "", "gateway": "", "dns": "", "bdf": "", "mac": ""}],
+            "extra_vfio_bdfs": [],
+            "_bridge_ports": {"br-lan": []},
+            "_vlan_by_parent": {},
+            "_phys_by_name": {},
+        }
+        with mock.patch.object(network_mgr, "NET_DIR", net_dir), \
+             mock.patch.object(network_mgr, "RUN_NET_DIR", run_net), \
+             mock.patch.object(network_mgr, "NET_JSON", net_json):
+            clean = network_mgr._write_networkd_files(norm)
+        self.assertTrue(clean["bridges"])
+        written = list(net_dir.iterdir())
+        self.assertTrue(written)
+        for f in written:
+            self.assertEqual(f.stat().st_mode & 0o777, 0o644, f.name)
+            self.assertFalse(f.name.endswith(".tmp"))
+        self.assertEqual(net_json.stat().st_mode & 0o777, 0o644)
+
+    # ---- 10. A-19: wg_core save_wg_json atomic 0600 ----------------------------
+    def test_save_wg_json_atomic_0600(self):
+        wg_json = self.root / "wireguard.json"
+        app_dir = self.root / "etc-appliance"
+        with mock.patch.object(wg_core, "WG_JSON", wg_json), \
+             mock.patch.object(wg_common, "APP_CONF_DIR", app_dir):
+            wg_core.save_wg_json({"interfaces": [{"name": "wg0"}]})
+        self.assertEqual(wg_json.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(wg_json.read_text(encoding="utf-8"))["interfaces"][0]["name"], "wg0")
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.endswith(".tmp")], [])
+
+    # ---- 11. B-05: fine-grained network revision passthrough -------------------
+    def test_network_fine_grained_revision_conflict(self):
+        net_json = self.root / "network.json"
+        net_json.write_text(json.dumps({
+            "schema_version": 2,
+            "nics": [],
+            "bridges": [{"name": "br-lan", "mode": "dhcp", "address": "", "gateway": "", "dns": "",
+                         "internal": False, "vlan_filtering": False, "stp": False, "mtu": ""}],
+            "vlans": [{"name": "vlan10", "parent": "eth0", "id": 10, "bridge": "", "mode": "dhcp",
+                       "address": "", "gateway": "", "dns": ""}],
+            "extra_vfio_bdfs": [],
+        }), encoding="utf-8")
+        rev = persistence_mgr.config_file_revision(net_json)
+        clean_cfg = {"schema_version": 2, "nics": [], "bridges": [], "vlans": [], "extra_vfio_bdfs": []}
+        empty_norm = {
+            "schema_version": 2, "nics": [], "bridges": [], "vlans": [],
+            "extra_vfio_bdfs": [], "_bridge_ports": {}, "_vlan_by_parent": {},
+            "_phys_by_name": {}, "_vfio_bdfs": [],
+        }
+
+        def fake_write(_norm):
+            return clean_cfg
+
+        with mock.patch.object(network_mgr, "NET_JSON", net_json), \
+             mock.patch.object(network_mgr, "list_interfaces", return_value=[]), \
+             mock.patch.object(network_mgr, "validate_and_normalize", return_value=empty_norm), \
+             mock.patch.object(network_mgr, "_write_networkd_files", side_effect=fake_write), \
+             mock.patch.object(network_mgr, "_backup_for_rollback"), \
+             mock.patch.object(network_mgr, "_stop_rollback_unit"), \
+             mock.patch.object(network_mgr, "_apply_networkd_now"), \
+             mock.patch.object(network_mgr, "_write_rollback_state_file"), \
+             mock.patch.object(network_mgr, "_arm_systemd_rollback", return_value=False):
+            # stale revision -> conflict on every fine-grained writer
+            with self.assertRaises(persistence_mgr.ConfigRevisionConflict):
+                network_mgr.add_bridge_simple({"name": "br-lan", "ports": [], "safe_mode": False},
+                                              expected_revision="f" * 16)
+            with self.assertRaises(persistence_mgr.ConfigRevisionConflict):
+                network_mgr.delete_bridge_simple("br-lan", expected_revision="f" * 16)
+            with self.assertRaises(persistence_mgr.ConfigRevisionConflict):
+                network_mgr.update_physical_nic_simple({"iface": "eth0"}, expected_revision="f" * 16)
+            with self.assertRaises(persistence_mgr.ConfigRevisionConflict):
+                network_mgr.upsert_vlan_simple({"parent": "eth0", "id": 20}, expected_revision="f" * 16)
+            with self.assertRaises(persistence_mgr.ConfigRevisionConflict):
+                network_mgr.delete_vlan_simple("vlan10", expected_revision="f" * 16)
+            # correct revision -> ok, and the response carries the fresh token
+            res = network_mgr.add_bridge_simple({"name": "br-lan", "ports": [], "safe_mode": False},
+                                                expected_revision=rev)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["revision"], persistence_mgr.config_file_revision(net_json))
+
+    def test_network_routes_revision_conflict_409(self):
+        mod = _load_appliance_web()
+        handler_cls = mod.make_handler(8080)
+        init_m = self.root / "initialized"
+        init_m.write_text("initialized_at=now\n", encoding="utf-8")
+        net_json = self.root / "network.json"
+        net_json.write_text(json.dumps({
+            "schema_version": 2, "nics": [], "bridges": [],
+            "vlans": [{"name": "vlan10", "parent": "eth0", "id": 10}],
+            "extra_vfio_bdfs": [],
+        }), encoding="utf-8")
+        fw_json = self.root / "firewall.json"
+        fw_json.write_text('{"input_policy": "drop"}\n', encoding="utf-8")
+
+        tok = web_auth.create_session()
+        try:
+            with mock.patch.object(mod, "INIT_MARKER", init_m), \
+                 mock.patch.object(web_auth, "SESSION_STORE", self.root / "sessions.json"), \
+                 mock.patch.object(network_mgr, "NET_JSON", net_json), \
+                 mock.patch.object(network_mgr, "list_interfaces", return_value=[]), \
+                 mock.patch.object(fw_nft, "FW_JSON", fw_json), \
+                 mock.patch.object(wg_common, "_run", return_value=mock.Mock(returncode=0, stdout="", stderr="")):
+
+                def _post(path, body):
+                    inst = handler_cls.__new__(handler_cls)
+                    inst.path = path
+                    inst.headers = {"Cookie": f"appliance_sid={tok}", "Content-Length": str(len(body))}
+                    inst.rfile = io.BytesIO(body)
+                    inst.wfile = io.BytesIO()
+                    inst.request_version = "HTTP/1.1"
+                    inst.requestline = f"POST {path} HTTP/1.1"
+                    inst.client_address = ("127.0.0.1", 1234)
+                    inst.connection = mock.Mock(getsockname=lambda: ("127.0.0.1", 0))
+                    inst.close_connection = True
+                    codes = []
+                    inst.send_response = lambda c: codes.append(c)
+                    inst.send_header = lambda k, v: None
+                    inst.end_headers = lambda: None
+                    inst.do_POST()
+                    return codes[-1], json.loads(inst.wfile.getvalue().decode("utf-8"))
+
+                for path, body, resource in (
+                    ("/api/network/bridge-add", {"name": "br-lan", "ports": [], "revision": "9" * 16}, "network"),
+                    ("/api/network/vlan-delete", {"name": "vlan10", "revision": "9" * 16}, "network"),
+                    ("/api/firewall/routing/apply", {"revision": "9" * 16}, "firewall"),
+                ):
+                    st, resp = _post(path, json.dumps(body).encode("utf-8"))
+                    self.assertEqual(st, 409, path)
+                    self.assertEqual(resp.get("code"), "REVISION_CONFLICT", path)
+                    self.assertEqual(resp.get("resource"), resource, path)
+                    self.assertRegex(resp.get("revision", ""), r"^[0-9a-f]{16}$", path)
+        finally:
+            web_auth.SESSIONS.pop(tok, None)
+
+    # ---- 12. A-20: vm_mgr VFIO validation fails fast ---------------------------
+    def test_configure_vfio_binding_rejects_invalid_config(self):
+        net_json = self.root / "network.json"
+        net_json.write_text('{"schema_version": 2, "nics": []}\n', encoding="utf-8")
+        before = net_json.read_bytes()
+        fake_iommu = {"iommu_enabled": True, "configured_vfio_bdfs": [], "groups": []}
+        with mock.patch.object(network_mgr, "NET_JSON", net_json), \
+             mock.patch.object(vm_mgr, "list_iommu_groups", return_value=fake_iommu), \
+             mock.patch.object(vm_mgr, "get_configured_vfio_bdfs", return_value=[]), \
+             mock.patch.object(network_mgr, "validate_and_normalize", side_effect=ValueError("bad nic role")), \
+             mock.patch.object(network_mgr, "_write_networkd_files") as m_wnf:
+            with self.assertRaises(ValueError):
+                vm_mgr.configure_vfio_binding(["0000:00:15.1"])
+        self.assertEqual(net_json.read_bytes(), before, "no fallback write of un-normalized network.json")
+        m_wnf.assert_not_called()
+
+    # ---- 13. A-06: bounded conntrack scan --------------------------------------
+    def test_conntrack_scan_bounded_and_truncated(self):
+        ct_line = ("ipv4     2 tcp      6 431999 ESTABLISHED src=172.16.0.10 dst=172.16.0.148 "
+                   "sport=52341 dport=8080 packets=12 bytes=1420 src=172.16.0.148 dst=172.16.0.10 "
+                   "sport=8080 dport=52341 packets=10 bytes=8920 [ASSURED] mark=255 zone=0 use=2\n")
+        proc_ct = self.root / "nf_conntrack"
+        proc_ct.write_text(ct_line * 20, encoding="utf-8")
+        with mock.patch.object(net_diag_mgr, "PROC_CONNTRACK", proc_ct), \
+             mock.patch.object(net_diag_mgr, "read_sysctl_value", side_effect=lambda k: "20" if "count" in k else "1000"), \
+             mock.patch.object(net_diag_mgr, "CONNTRACK_SCAN_MAX_LINES", 5):
+            res = net_diag_mgr.get_conntrack_state()
+        self.assertEqual(res["source"], "/proc/net/nf_conntrack")
+        self.assertTrue(res["truncated"], "scan cap must flag truncation")
+        with mock.patch.object(net_diag_mgr, "PROC_CONNTRACK", proc_ct), \
+             mock.patch.object(net_diag_mgr, "read_sysctl_value", side_effect=lambda k: "20" if "count" in k else "1000"):
+            res2 = net_diag_mgr.get_conntrack_state()
+        self.assertFalse(res2["truncated"])
+        self.assertEqual(res2["total_matched"], 20)
+
+    # ---- 14. A-07: sysctl merge-persist under config_lock ----------------------
+    def test_apply_sysctl_config_merges_persisted_keys(self):
+        import contextlib
+        conf = self.root / "99-appliance-net.conf"
+        conf.write_text("net.core.default_qdisc = fq_codel\n", encoding="utf-8")
+        with mock.patch.object(net_diag_mgr, "SYSCTL_CONF", conf), \
+             mock.patch.object(net_diag_mgr, "_run", return_value=subprocess.CompletedProcess([], 0, "", "")), \
+             mock.patch.object(persistence_mgr, "config_lock", side_effect=lambda: contextlib.nullcontext()):
+            res = net_diag_mgr.apply_sysctl_config({"net.core.rmem_max": 8388608})
+        self.assertTrue(res["ok"])
+        text = conf.read_text(encoding="utf-8")
+        # A-07: the single-key update kept the other persisted tuning AND landed atomically
+        self.assertIn("net.core.default_qdisc = fq_codel", text)
+        self.assertIn("net.core.rmem_max = 8388608", text)
+        self.assertEqual(conf.stat().st_mode & 0o777, 0o644)
+
+    # ---- 15. A-09/A-24: boot mount lazy umount + 420 MiB gate ------------------
+    def test_mount_boot_partition_lazy_umount_fallback(self):
+        calls = []
+
+        def fake_run(cmd, timeout=15):
+            calls.append([str(c) for c in cmd])
+            if str(cmd[0]) == "mount":
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, 1, "", "target is busy")
+
+        mnt = self.root / "boot-mnt"
+        with mock.patch.object(ota_mgr, "find_boot_device", return_value="/dev/fakeboot"), \
+             mock.patch.object(ota_mgr, "BOOT_MOUNT_DIR", mnt), \
+             mock.patch.object(ota_mgr, "_run", side_effect=fake_run), \
+             mock.patch.object(ota_mgr.log, "warning") as m_warn:
+            with ota_mgr.mount_boot_partition("ro"):
+                pass
+        umount_calls = [c for c in calls if c[0] == "umount"]
+        # 5 plain retries + 1 lazy fallback
+        self.assertEqual(len(umount_calls), 6)
+        self.assertEqual(umount_calls[-1], ["umount", "-l", str(mnt)], "lazy umount fallback after 5 busy retries")
+        self.assertTrue(all(c == ["umount", str(mnt)] for c in umount_calls[:-1]))
+        self.assertTrue(m_warn.called)
+
+    def test_ota_staging_threshold_raised_to_420(self):
+        src = (LIB_DIR / "ota_mgr.py").read_text(encoding="utf-8")
+        self.assertIn("if free_mb < 420:", src)
+        self.assertIn("need >= 420 MiB for atomic staging", src)
+        self.assertNotIn("380 MiB", src)
+
+    # ---- 16. A-08/A-12/A-21: appliance-web hardening ---------------------------
+    def test_image_upload_sets_socket_timeout(self):
+        src = (SBIN_DIR / "appliance-web").read_text(encoding="utf-8")
+        idx = src.index("def _handle_image_upload")
+        seg = src[idx:idx + 2200]
+        self.assertIn("self.connection.settimeout(300.0)", seg)
+
+    def test_log_message_redacts_token_query(self):
+        import contextlib
+        mod = _load_appliance_web()
+        handler_cls = mod.make_handler(8080)
+        h = handler_cls.__new__(handler_cls)
+        h.client_address = ("10.0.0.5", 5555)
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            h.log_message("GET %s HTTP/1.1", "/api/images/export?token=SEKRET123&name=x")
+        out = buf.getvalue()
+        self.assertIn("token=***", out)
+        self.assertNotIn("SEKRET123", out)
+
+    def test_first_boot_lock_serializes_and_409s(self):
+        import threading
+        mod = _load_appliance_web()
+        self.assertIsInstance(mod._FIRST_BOOT_LOCK, type(threading.Lock()))
+        handler_cls = mod.make_handler(8080)
+        inst = handler_cls.__new__(handler_cls)
+        body = json.dumps({"hostname": "test"}).encode("utf-8")
+        inst.path = "/api/first-boot"
+        inst.headers = {"Content-Length": str(len(body))}
+        inst.rfile = io.BytesIO(body)
+        inst.wfile = io.BytesIO()
+        inst.request_version = "HTTP/1.1"
+        inst.requestline = "POST /api/first-boot HTTP/1.1"
+        inst.client_address = ("127.0.0.1", 1234)
+        inst.connection = mock.Mock()
+        inst.close_connection = True
+        codes = []
+        inst.send_response = lambda c: codes.append(c)
+        inst.send_header = lambda k, v: None
+        inst.end_headers = lambda: None
+        mod._FIRST_BOOT_LOCK.acquire()
+        try:
+            inst.do_POST()
+        finally:
+            mod._FIRST_BOOT_LOCK.release()
+        self.assertEqual(codes[-1], 409)
+        self.assertIn("already in progress", json.loads(inst.wfile.getvalue().decode("utf-8")).get("error", ""))
+
+    # ---- 17. A-13: sshd directive normalization --------------------------------
+    def test_ssh_status_strips_comments_and_lowercases(self):
+        sshd = self.root / "sshd_config"
+        sshd.write_text(
+            "PermitRootLogin prohibit-password\n"
+            "PasswordAuthentication no   # disabled after key setup\n",
+            encoding="utf-8")
+        with mock.patch.object(web_common, "SSHD_CONF", sshd):
+            st = web_sshkeys.get_ssh_status()
+        self.assertEqual(st["permit_root_login"], "prohibit-password")
+        self.assertEqual(st["password_authentication"], "no", "trailing comment must be stripped")
+        sshd.write_text("PasswordAuthentication  NO # reason\n", encoding="utf-8")
+        with mock.patch.object(web_common, "SSHD_CONF", sshd):
+            st2 = web_sshkeys.get_ssh_status()
+        self.assertEqual(st2["password_authentication"], "no", "uppercase NO must normalize to no")
+
+    def test_delete_last_key_refused_when_pw_auth_no(self):
+        auth_keys = self.root / "authorized_keys"
+        auth_keys.write_text("ssh-ed25519 AAAA not-a-real-key\n", encoding="utf-8")
+        sshd = self.root / "sshd_config"
+        sshd.write_text("PasswordAuthentication NO # comment\n", encoding="utf-8")
+        with mock.patch.object(web_common, "SSH_AUTH_KEYS", auth_keys), \
+             mock.patch.object(web_common, "SSHD_CONF", sshd), \
+             mock.patch.object(web_sshkeys, "parse_ssh_pubkey_line", return_value={"fingerprint": "FP1"}):
+            with self.assertRaises(ValueError) as vctx:
+                web_sshkeys.delete_ssh_key("FP1")
+        self.assertIn("last SSH public key", str(vctx.exception))
+
+    # ---- 18. B-08: smart-select PID-reuse guard --------------------------------
+    def test_notify_daemon_checks_pid_cmdline(self):
+        pid_p = self.root / "smart.pid"
+        proc = self.root / "proc"
+        # (a) PID file points at a process that is NOT the daemon -> skip signal
+        pid_p.write_text("4321\n", encoding="utf-8")
+        with mock.patch.object(gw_smartselect, "PID_FILE", pid_p), \
+             mock.patch.object(gw_smartselect, "SMART_SELECT_PROC_ROOT", proc), \
+             mock.patch.object(os, "kill") as m_kill, \
+             mock.patch.object(gw_smartselect.log, "warning") as m_warn:
+            self.assertFalse(gw_smartselect.notify_daemon("HUP"))
+            m_kill.assert_not_called()
+            self.assertTrue(m_warn.called)
+        # (b) cmdline matches the daemon -> signal delivered
+        (proc / "4321").mkdir(parents=True)
+        (proc / "4321" / "cmdline").write_bytes(b"/usr/local/sbin/appliance-smart-select\x00")
+        with mock.patch.object(gw_smartselect, "PID_FILE", pid_p), \
+             mock.patch.object(gw_smartselect, "SMART_SELECT_PROC_ROOT", proc), \
+             mock.patch.object(os, "kill") as m_kill:
+            self.assertTrue(gw_smartselect.notify_daemon("HUP"))
+            m_kill.assert_called_once_with(4321, signal.SIGHUP)
+
+    # ---- 19. B-17: eBPF reconcile set-comparison --------------------------------
+    def test_sb_ebpf_reconcile_order_only_change_reloads(self):
+        loader = importlib.machinery.SourceFileLoader("appliance_sb_ebpf_b2", str(SBIN_DIR / "appliance-sb-ebpf"))
+        spec = importlib.util.spec_from_loader("appliance_sb_ebpf_b2", loader)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        pin = self.root / "bpf"
+        pin.mkdir()
+        (pin / "tc_tproxy_ingress").write_text("x", encoding="utf-8")
+        state = self.root / "state.json"
+        state.write_text(json.dumps({"active": True, "ifaces": ["br-a", "br-b"]}), encoding="utf-8")
+        up_calls, reload_calls = [], []
+        mod.PIN_DIR = pin
+        mod.STATE_FILE = state
+        mod.read_runtime_settings = lambda: {"lan_iface": "auto"}
+        # same iface SET, different ORDER -> must only refresh LPM maps
+        mod.resolve_attach_ifaces = lambda _spec: ["br-b", "br-a"]
+        mod.do_up = lambda: (up_calls.append(1), {"ifaces": ["br-b", "br-a"]})[1]
+        mod.do_reload_maps = lambda: (reload_calls.append(1), {"lpm_entries": 3})[1]
+        out = mod.do_reconcile()
+        self.assertTrue(out["ok"])
+        self.assertFalse(out["changed"])
+        self.assertEqual(len(up_calls), 0)
+        self.assertEqual(len(reload_calls), 1)
+        # genuine set change still triggers full re-attach
+        state.write_text(json.dumps({"active": True, "ifaces": ["br-a"]}), encoding="utf-8")
+        mod.resolve_attach_ifaces = lambda _spec: ["br-c"]
+        up_calls.clear()
+        reload_calls.clear()
+        out2 = mod.do_reconcile()
+        self.assertTrue(out2["changed"])
+        self.assertEqual(len(up_calls), 1)
+
+    # ---- 20. B-06/B-12/B-14: frontend wiring -----------------------------------
+    def test_alerts_clear_secrets_and_esc_fix(self):
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        i18n_src = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
+        tab_system = (self.WEB_SHARE / "js" / "tab-system.js").read_text(encoding="utf-8")
+        # B-06: clear-secrets checkbox + i18n parity + payload + one-shot uncheck
+        self.assertIn('id="alClearSecrets"', html)
+        self.assertIn('data-i18n="al_clear_secrets"', html)
+        self.assertEqual(i18n_src.count("al_clear_secrets:"), 2)
+        self.assertIn('clear_secrets: Boolean($("alClearSecrets")?.checked)', tab_system)
+        self.assertIn('if ($("alClearSecrets")) $("alClearSecrets").checked = false;', tab_system)
+        # B-12: history badge title uses the HTML escaper (esc), not escJsStr
+        self.assertIn('title="${esc(detail)}"', tab_system)
+        self.assertNotIn('title="${escJsStr(detail)}"', tab_system)
+        # B-14: downgrade confirmations warn about the full re-transfer
+        self.assertIn("确认后将重新传输完整固件", tab_system)
+        self.assertIn("Confirming will re-transfer the firmware", tab_system)
+
+    def test_network_revision_frontend_wiring(self):
+        js = read_frontend_js()
+        # B-05: the five fine-grained writers (plus quick-transit) carry netRevision
+        self.assertGreaterEqual(js.count("revision: netRevision"), 6)
+        self.assertGreaterEqual(js.count("if (res && res.revision) netRevision = res.revision;"), 6)
+        # 409 REVISION_CONFLICT -> notify + auto reloadNetwork()
+        self.assertIn("网络配置已在其他会话中被修改", js)
+        self.assertGreaterEqual(js.count('e.data.code === "REVISION_CONFLICT"'), 7)
+
+    # ---- 21. B-10/B-11: release-gate blind spots --------------------------------
+    def test_release_gate_layout_version_and_lf_coverage(self):
+        bdi = (REPO_ROOT / "tools/build-disk-image.sh").read_text(encoding="utf-8")
+        ota_src = (LIB_DIR / "ota_mgr.py").read_text(encoding="utf-8")
+        vsrc = (REPO_ROOT / "tools/verify-release.sh").read_text(encoding="utf-8")
+        # single canonical LAYOUT_VERSION in the builder, aligned with ota_mgr
+        m_bdi = re.search(r'^LAYOUT_VERSION="\$\{LAYOUT_VERSION:-([0-9]+)\}"', bdi, re.M)
+        m_ota = re.search(r'^CURRENT_LAYOUT_VERSION = ([0-9]+)', ota_src, re.M)
+        self.assertTrue(m_bdi, "build-disk-image.sh must define a canonical LAYOUT_VERSION")
+        self.assertTrue(m_ota, "ota_mgr.py must define CURRENT_LAYOUT_VERSION")
+        self.assertEqual(m_bdi.group(1), m_ota.group(1), "layout_version contract must agree")
+        self.assertIn("layout_version mismatch", vsrc, "verify-release.sh must gate the contract")
+        self.assertIn("CURRENT_LAYOUT_VERSION", vsrc)
+        # B-11: python3 is a hard build dependency; metadata backfill no longer swallows errors
+        self.assertIn("losetup gzip sha256sum python3; do", bdi)
+        self.assertIn('python3 - "${SLOT_A}/build-info.json" <<PYEOF\n', bdi)
+        self.assertNotIn('<<PYEOF || true', bdi)
+        # B-10: gate 3 now scans the whole text tree (incl. tests/docs)
+        self.assertIn("find auto config/hooks config/includes.chroot tools tests docs -type f", vsrc)
+        self.assertIn("*.woff2", vsrc)  # binary-extension skip list present
 
 
 if __name__ == "__main__":

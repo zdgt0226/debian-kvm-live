@@ -25,6 +25,7 @@ import datetime
 import hashlib
 import hmac
 import http.client
+import io
 import json
 import os
 import re
@@ -32,6 +33,7 @@ import shutil
 import socket
 import ssl
 import subprocess
+import tarfile
 import tempfile
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -1234,16 +1236,34 @@ def push_remote_backup(trigger: str = "manual") -> dict:
         return res
     except Exception as exc:
         _write_last_run({"ok": False, "provider": cfg.get("provider"), "ran_at": now_iso, "trigger": trigger, "error": str(exc)})
+        # M2: best-effort proactive alert push (cooldown-guarded); wrapped so
+        # alert failures can never affect the original exception propagation.
+        try:
+            import alerts_mgr
+            alerts_mgr.emit_alert_best_effort(
+                "backup_failed",
+                f"Remote backup push failed ({cfg.get('provider', '?')})",
+                str(exc)[:300],
+                severity="error",
+            )
+        except Exception:
+            pass
         raise
 
 
-def restore_remote_backup(filename: str = "") -> dict:
-    """Download a remote `state.tar.gz` backup, validate it in RAM, and atomically stage to USB."""
-    cfg = load_remote_backup_config()
-    _validate_provider_fields(cfg)
+def _download_remote_backup_bytes(cfg: dict, filename: str) -> tuple:
+    """Download the remote backup object's bytes WITHOUT touching local state.
+
+    Shared by restore_remote_backup() (which stages the result to USB) and
+    dry_run_remote_backup() (RAM-only verification) — single implementation.
+    Returns (raw_bytes, source) where `source` is the backup filename or the
+    resolved URL/target actually used. Raises ValueError for bad input and
+    RuntimeError for transport failures.
+    """
     prov = cfg["provider"]
     verify = cfg["tls_verify"]
     target_name = str(filename or "").strip()
+    url = ""
 
     if prov == "webdav":
         if not target_name or not SAFE_FILENAME_RE.match(target_name):
@@ -1309,8 +1329,17 @@ def restore_remote_backup(filename: str = "") -> dict:
         if not (200 <= st < 300):
             raise RuntimeError(f"HTTP GET failed (HTTP {st}).")
 
-    # Audit E-08: auto-detect the openssl envelope and decrypt with the
-    # configured passphrase before validating/staging.
+    return raw, (target_name or url)
+
+
+def restore_remote_backup(filename: str = "") -> dict:
+    """Download a remote `state.tar.gz` backup, validate it in RAM, and atomically stage to USB."""
+    cfg = load_remote_backup_config()
+    _validate_provider_fields(cfg)
+    raw, source = _download_remote_backup_bytes(cfg, filename)
+
+    # Audit E-08 / M1: auto-detect the openssl envelope (APPLNC1 legacy or
+    # APPLNC2 Encrypt-then-MAC) and decrypt before validating/staging.
     if backup_crypto.is_encrypted(raw):
         pw = str(cfg.get("encryption_passphrase") or "")
         if not pw:
@@ -1318,6 +1347,86 @@ def restore_remote_backup(filename: str = "") -> dict:
         raw = backup_crypto.decrypt_bytes(raw, pw)
 
     imp = pm_backup_stream.import_state_bytes(raw)
-    imp["source"] = target_name or url
+    imp["source"] = source
     imp["message"] = f"Downloaded & staged remote backup ({imp['file_count']} files) to {imp['device']}. Reboot to activate."
     return imp
+
+
+def dry_run_remote_backup(filename: str = "", passphrase: str = "") -> dict:
+    """M1: lossless 'verify (dry-run)' of a remote backup — download, decrypt
+    (with EtM verification for APPLNC2) and validate the archive entirely in RAM.
+
+    Never mounts USB, never takes appliance_lock(), never calls
+    import_state_bytes() and never modifies local state. The explicit
+    `passphrase` wins over the configured one; APPLNC1 legacy envelopes carry
+    no MAC and are flagged in `warnings`. Decryption/archive-validation
+    failures raise ValueError (route maps them to HTTP 400); transport
+    failures raise RuntimeError (HTTP 500).
+    """
+    cfg = load_remote_backup_config()
+    _validate_provider_fields(cfg)
+    prov = cfg["provider"]
+
+    raw, source = _download_remote_backup_bytes(cfg, filename)
+    download_bytes = len(raw)
+    sha_hex = hashlib.sha256(raw).hexdigest()
+
+    env = backup_crypto.inspect_envelope(raw)
+    encrypted = bool(env["encrypted"])
+    envelope_version = int(env["version"])
+    mac_verified = False
+    warnings = []
+    if encrypted:
+        pw = str(passphrase or "").strip() or str(cfg.get("encryption_passphrase") or "")
+        if not pw:
+            raise ValueError(
+                "Remote backup is encrypted (openssl AES-256) but no passphrase was provided "
+                "(enter one, or configure encryption_passphrase in the backup settings)."
+            )
+        try:
+            raw = backup_crypto.decrypt_bytes(raw, pw)
+        except ValueError:
+            raise
+        except Exception as exc:
+            raise ValueError(f"Decryption failed: {exc}") from exc
+        if envelope_version == 2:
+            # decrypt_bytes verified the EtM tag before decrypting.
+            mac_verified = True
+        else:
+            warnings.append(
+                "Legacy APPLNC1 envelope carries no MAC — ciphertext integrity is not authenticated."
+            )
+
+    info = persistence_mgr.validate_tar_bytes(raw)
+
+    # Enumerate archive members (already bounds-validated above) for the report.
+    entries = []
+    total_uncompressed = 0
+    with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+        for member in tf:
+            if member.size < 0:
+                raise ValueError(f"Invalid negative member size in archive: {member.name}")
+            total_uncompressed += member.size
+            if member.isfile():
+                entries.append({"name": member.name, "size": member.size})
+
+    return {
+        "ok": True,
+        "provider": prov,
+        "source": source,
+        "download_bytes": download_bytes,
+        "sha256": sha_hex,
+        "encrypted": encrypted,
+        "envelope_version": envelope_version,
+        "mac_verified": mac_verified,
+        "file_count": info["file_count"],
+        "uncompressed_bytes": total_uncompressed,
+        "sample_files": entries[:20],
+        "warnings": warnings,
+        "message": (
+            f"Dry-run verified '{source}': {info['file_count']} allowlisted file(s), "
+            f"{total_uncompressed} bytes uncompressed"
+            + (", APPLNC2 Encrypt-then-MAC verified" if mac_verified else "")
+            + " — no local changes were made."
+        ),
+    }

@@ -1,0 +1,10 @@
+[Unit]
+Description=Appliance BIRD Dataplane Health Check Timer
+
+[Timer]
+OnBootSec=45s
+OnUnitActiveSec=30s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

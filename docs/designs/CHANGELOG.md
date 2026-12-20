@@ -10,6 +10,122 @@
 
 ---
 
+## 2026-12-20 (代码审计修复第二批 F2：配置原子写与锁内乐观锁收口、网络细粒度 revision、内存/介质/安全边界加固与发布门禁补盲)
+
+- **原因**：第二批交叉审计发现若干残留缺口：`gw_profile.apply_gateway_profile()` 的 revision 校验与落盘分属两个锁域，check-then-write 非原子（A-03/B-04）；`alerts_mgr` 读-合并-写与 `/run` 状态并发读写无锁保护（DF-04①/A-22/B-07）；`gw_proxy.save_proxy_config()` 无锁且缺 fsync（DF-04②）；`gw_bird` nchnroutes 校验失败回滚用非原子 `write_text`（DF-04③）；`fw_nft`/`fw_rollback`/`fw_routing`/`wg_core`/`network_mgr` 仍存在裸 `write_text` 与 `NFT_CONF` 0755 残留（A-04/A-15/A-16/A-19）；`fw_rollback`/`network_mgr` 回滚先清 pending 再拿配置锁，锁超时即丢失回滚状态（A-16）；网络 UI 5 个细粒度写接口缺 revision 贯通（B-05）；`vm_mgr` VFIO 校验失败时静默落盘未规范化 `network.json`（A-20）；conntrack 全量读入 `/proc` 文件与 sysctl 单键更新抹掉其他持久化调优（A-06/A-07）；OTA 启动分区卸载无 lazy 兜底、staging 空间门限偏低（A-09/A-24）；镜像上传无 socket 超时、访问日志泄漏 `token=`、first-boot 无串行锁（A-08/A-12/A-21）；sshd 指令尾注释/大小写可骗过 `== "no"` 守卫（A-13）；smart-select PID 文件复用可误杀无关进程（B-08）；eBPF reconcile 有序比较导致纯顺序变化触发完整重挂（B-17）；告警卡片缺清除密钥入口、历史徽章 title 误用 `escJsStr`、OTA 降级弹窗未提示重新传输（B-06/B-12/B-14）；发布门禁纯 LF 校验只覆盖可执行脚本、`layout_version` 两侧无一致性门禁（B-10/B-11）。
+- **变更**：
+  - **原子写与锁内乐观锁收口**：`gw_profile.apply_gateway_profile()` 的 `expected_revision` 校验与 `save_gateway_profile()` 合并进同一个 `gw_common._config_lock()` 锁域（依赖 `config_lock()` 同线程重入）；`alerts_mgr.save_alerts_config()` 的 `_read_conf()+_merge_into()+_write_conf()` 全部纳入 `persistence_mgr.config_lock()`，新增模块级 `_RUN_STATE_LOCK` 串行化 `_last_event_epoch`/`_record_state`/`_append_history` 的读改写，`_write_run_json` 改用 `{name}.{pid}.{tid}.tmp` 防并发撞名；`gw_proxy.save_proxy_config()` 整体入锁并 `flush()+fsync()` 后再 `os.replace`；`gw_bird.update_nchnroutes()` 校验失败回滚改为 tmp+fsync+`os.replace`；`fw_nft.mutate_live_set_element`/`delete_live_nft_table`、`fw_rollback._perform_fw_rollback`、`fw_routing.apply_policy_routing_config` 统一改用 `fw_nft._atomic_write_text(..., mode=0o644)`（彻底消除 `write_text` 与 0755 残留），`_perform_fw_rollback` 检查 `nft -f` 返回码并 `log.warning`；`wg_core.save_wg_json()` 改 tmp+fsync+chmod 0600+`os.replace`；`network_mgr` 新增 `_atomic_write_text` helper，`_write_networkd_files` 的全部 `.netdev`/`.network`/`NET_JSON` 统一原子 0644 落盘；**回滚锁序修复**：`fw_rollback._perform_fw_rollback` 与 `network_mgr._perform_rollback` 先取配置锁、持锁后再清 pending 并 unlink 状态文件（锁超时不丢状态）；`fw_routing` 支持锁内可选 `expected_revision`（`check_expected_revision(FW_JSON, ..., "firewall")`，`revision` 仅传输不落盘），`vm_mgr.configure_vfio_binding` 校验失败直接抛 `ValueError`、移除非原子 fallback 写盘。
+  - **网络细粒度 revision 贯通（B-05）**：`network_mgr` 的 `add_bridge_simple`/`delete_bridge_simple`/`update_physical_nic_simple`/`upsert_vlan_simple`/`delete_vlan_simple` 接受 `expected_revision` 并透传 `cfg["revision"]` 给 `apply_network_config_async`，响应与幂等 no-op 路径均附最新 `revision`；`appliance-web` 对应 5 个 `/api/network/*` 路由透传 `data.get("revision")` 并捕获 `ConfigRevisionConflict` 返回 409 `REVISION_CONFLICT`（`/api/firewall/routing/apply` 同步补齐）；`js/tab-network.js` 5 项操作（含 quick-transit）提交 `netRevision`、成功后更新、409 时提示并自动 `loadNetwork()`。
+  - **内存/介质/安全/体验边界**：`net_diag_mgr.get_conntrack_state` 改逐行流式扫描并设 50,000 行 / 16 MiB 上限（超限标记 `truncated: True`）；`apply_sysctl_config` 在 `config_lock()` 下合并已有 `parse_sysctl_conf(SYSCTL_CONF)` 后原子写盘；`ota_mgr.mount_boot_partition` 5 次 umount 仍忙时 `log.warning` + `umount -l` 兜底（与 `mount_persistence` 对齐），OTA staging 空间门限 380→420 MiB（同步更新两处设计文档）；`appliance-web._handle_image_upload` 设 `settimeout(300.0)`、`log_message` 将 `token=<val>` 脱敏为 `token=***`、新增 `_FIRST_BOOT_LOCK` 串行化 first-boot 检查到写标记全流程（并发请求 409）；`web_sshkeys` 解析 `PasswordAuthentication`/`PermitRootLogin` 先剥 `#` 尾注释、取首 token 并转小写；`gw_smartselect.notify_daemon` 发信号前校验 `/proc/<pid>/cmdline` 含 `appliance-smart-select`（防 PID 复用）；`appliance-sb-ebpf.do_reconcile` 改集合比较，纯顺序变化只走 `do_reload_maps()`；前端 `#alertsCard` 新增 `#alClearSecrets` 复选框（`i18n.js` 补对称键 `al_clear_secrets`，保存后自动取消勾选），`js/tab-system.js` 历史徽章 `title` 改 `esc(detail)`，OTA 降级确认弹窗（URL 拉取与文件上传两处）补充「确认后将重新传输完整固件」提示。
+  - **发布门禁补盲**：`tools/verify-release.sh` 门禁 3 扩展为 `auto`/`config/hooks`/`config/includes.chroot`/`tools`/`tests`/`docs` 全部非二进制文本文件的纯 LF 校验（按扩展名跳过 `.o`/`.png`/`.ico`/`.woff2`/`.gz`/`.jpg`/`.svg` 等）；新增门禁 5e 交叉校验 `tools/build-disk-image.sh` 的 `LAYOUT_VERSION` 与 `ota_mgr.CURRENT_LAYOUT_VERSION` 数值一致（pre-build 与 full 双模式均拦截）；`tools/build-disk-image.sh` 将 `python3` 加入前置依赖检查、`build-info.json` 元数据回填块移除 `|| true`，并引入单一 `LAYOUT_VERSION` 变量供两处 JSON 生成复用。
+  - **测试同步**：新增 `TestAuditFixBatch2` 29 项；同步更新 2 项既有单测——镜像上传 409/200 测试的伪 handler 补 `connection`（A-08 新增 `settimeout` 需要，真实 socketserver handler 恒有该属性）、smart-select 守护进程模式测试补假 `/proc/<pid>/cmdline` 目录（B-08 PID 复用守卫需要）；全仓无断言 OTA 380 MiB 或 `vm_mgr` 旧 fallback 行为的旧单测。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{gw_profile.py,alerts_mgr.py,gw_proxy.py,gw_bird.py,fw_nft.py,fw_rollback.py,fw_routing.py,wg_core.py,network_mgr.py,vm_mgr.py,net_diag_mgr.py,ota_mgr.py,web_sshkeys.py,gw_smartselect.py}`、`config/includes.chroot/usr/local/sbin/{appliance-web,appliance-sb-ebpf}`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,i18n.js,js/tab-network.js,js/tab-system.js}`、`tools/{verify-release.sh,build-disk-image.sh}`、`tests/test_v4_appliance.py`、`docs/{COLLABORATION_DESIGN.md,designs/v4-slim-manifest-gateway.md,designs/CHANGELOG.md}`。
+- **验证**：新增 `TestAuditFixBatch2` 29 项单测全绿（锁内 revision、原子写与 0644/0600 权限、回滚锁序、网络细粒度 409 路由、conntrack 有界扫描、sysctl 合并持久化、lazy umount 兜底、`token=` 脱敏、first-boot 锁、sshd 尾注释/大小写、PID cmdline 校验、eBPF 无序集合比较、告警清除密钥与 `esc(detail)`、`layout_version` 对齐门禁），全量 355 项回归零失败，`pyflakes` 零告警，`node --check` 全部模块零错误，`bash tools/verify-release.sh --pre-build` 全量门禁通过（含新增 LF 全覆盖与 layout_version 对齐门禁，且已验证不一致时正确 fail）。
+
+---
+
+## 2026-12-20 (代码审计修复第一批 F1：/run/vm 同步隔离、降权探测、恢复硬上限、安装超时清理与 BIRD 健康门闭环)
+
+- **原因**：双模型交叉审计证实 5 组 P1/高危 P2 缺陷：备份恢复阶段数百 MiB `/run/vm` shmem 会记入 `appliance-web.service`（MemoryMax=192M）cgroup 触发限流/OOM（A-01）；引擎二进制定制探测与 `check` 以 root 执行违反降权原则，且 `mirage-rs` 配置 0600 使降权到 `proxy` 后不可读（A-18/DF-01）；缓冲恢复路径对 image 成员与 `.sha256`/`.prev` sidecar 成员无硬上限，解密后的解压炸弹可耗尽面板内存（A-02/DF-02）；引擎在线安装超时后孤儿瞬态单元 `appliance-bin-*` 残留，且前端 25 s 默认超时会在国内慢网下提前中止健康安装（A-17/B-03）；BIRD 数据面健康门存在多处未闭环：TPROXY 端口只读 profile 而非活动 `config.json`（A-10）、`sing-box-ebpf` TC 脱落不判不健康（B-02）、`birdc` 失败仍改写 `tripped`（B-01）、`update_nchnroutes` 会在门已熔断时重新 `enable ros_chr` 把流量引回黑洞（B-09），且 `bird_failopen` 告警事件未纳入前端配置与历史展示。
+- **变更**：
+  - `pm_backup_stream.py` 抽取共享 helper `_copy_image_to_ram_tmp(src, ram_tmp, unit_prefix="appliance-vm-sync", timeout=120)`：`_should_isolate_vm_sync()` 为真时经 `systemd-run --quiet --wait --collect --unit={unit_prefix}-{ms}` 执行 `cp --sparse=always -p`，否则直跑 `cp`；`_sync_image_to_ram_best_effort()`（备份恢复）与 `stream_image_upload()`（镜像上传）统一复用，彻底消除恢复阶段 shmem 计入面板 cgroup 的隐患。新增 `MAX_BUFFERED_IMAGE_BYTES = 16 MiB` 与 `MAX_SIDECAR_MEMBER_BYTES = 64 KiB`：`_import_backup_buffered()` 对 image 成员校验单成员与累计上限（读取用 `fobj.read(size + 1)` 防伪造 tar size），对 sidecar 成员先行校验；`import_backup_stream()` 流式分支对 sidecar 成员同样校验声明大小并在 drain 循环累计超限时立即抛 `ValueError`，失败路径不提交任何状态。
+  - `gw_binaries.get_binary_info()` 的 `version`/`--version` 探测改由 `_run_dropped(...)` 执行（root 下以 `proxy`/`nobody` 账户运行）；`gw_proxy.check_proxy_config()` 的 `check -c` 同样改走 `gw_binaries._run_dropped(...)`；`save_proxy_config()` 对 `mirage-rs` 配置统一为 `0640 root:proxy`（与 `sing-box` 一致，降权后可读）。
+  - `gw_binaries._run_isolated_cli()` 捕获 `subprocess.TimeoutExpired` 后 best-effort 执行 `systemctl stop appliance-bin-{mode}-{ms}` 清理孤儿瞬态单元，再抛 `RuntimeError("Engine installation timed out after {timeout}s.")`；前端 `js/tab-gateway.js` 调用 `/api/proxy/install` 显式传入 `timeoutMs: 185000`（后端隔离安装 180 s 超时之上留 5 s 余量）。
+  - `gw_bird.py`：`_active_tproxy_port()` 优先解析活动引擎实际运行配置 `/etc/appliance/proxy/<engine>/config.json` 中 `tproxy`/`transparent` inbound 的端口，缺失/不可解析时回退 `gw_profile.load_gateway_profile()` 与默认值 7893/12345；新增 `_probe_ebpf_tc_attached()` helper 校验 `/sys/fs/bpf/appliance_sb_ebpf/tc_tproxy_ingress` pin 存在且 `/run/appliance-sb-ebpf.json` 记录的网卡在 `tc filter show dev <iface> ingress` 中仍挂有 bpf 过滤器（fail-closed），`_probe_proxy_dataplane()` 在活动引擎为 `sing-box-ebpf` 时叠加该校验，脱落即返回 `healthy=False` 并附 `reason`；`run_bird_dataplane_health_check()` 检查 `birdc disable/enable ros_chr` 返回码，仅 `returncode == 0` 时更新 `tripped`，否则保持原状态、记录 `action = "birdc failed (rc=N)"` 并 `log.warning`；`update_nchnroutes()` 自动 `birdc enable ros_chr` 前先查 `get_bird_health_gate_status()["tripped"]`，已熔断则跳过（保持 fail-open）。
+  - `alerts_mgr.ALERT_EVENTS` 加入 `bird_failopen`（自动纳入 `default_alerts_config()["events"]` 与配置读写）；前端 `index.html` BIRD 卡片头新增 `#birdHealthGateBadge` 紧凑健康门徽章（healthy / tripped·fail-open / skipped + 时间戳与失败计数 tooltip），`#alertsCard` 事件行新增 `#alEvBird`；`js/tab-gateway.js` 新增 `renderBirdHealthGate()` 渲染 `b.health_gate`；`js/tab-system.js` 的 `evKeys`、`renderAlertsOverview` 水合与 `collectAlertsPayload` 补齐 `bird_failopen`；`i18n.js` 新增对称 EN/ZH 键 `al_ev_bird`。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{pm_backup_stream.py,gw_binaries.py,gw_proxy.py,gw_bird.py,alerts_mgr.py}`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,i18n.js,js/tab-gateway.js,js/tab-system.js}`、`tests/test_v4_appliance.py`。
+- **验证**：新增 `TestAuditFixBatch1` 19 项单测全绿（隔离 helper 双模式、降权探测与 mirage 配置权限、缓冲/流式恢复上限与 sidecar 炸弹拒绝、超时清理孤儿单元与前端 185 s 超时、健康门五组闭环与 `bird_failopen` 全链路接线），全量 326 项回归零失败，`pyflakes` 零告警，`node --check` 通过，`bash tools/verify-release.sh --pre-build` 全量门禁通过。
+
+---
+
+## 2026-12-20 (中期演进 M5b：单体 app.js 拆分为 js/*.js 多文件经典脚本模块)
+
+- **原因**：15,083 行的单体 `app.js` 使多 Agent/多开发者并行修改不同 Tab 时必然同文件冲突，且 M5a 的统一事件委托骨架需要按功能域分文件落地；拆分必须保持零前端打包工具链与 CSP `script-src 'self'` 不变量。
+- **变更**：
+  - 单体 `app.js` 按原样（逐行 verbatim，零代码改写）拆分为 `js/` 下 9 个经典脚本模块并删除原文件：`core.js`（共享状态、`api()`、i18n/esc 工具、统一 `data-action`/`data-change` 事件委托、Toast/Alert、`Pollers`、Rollback 横幅、通用模态/抽屉辅助、`SearchSelect`）、`tab-overview.js`、`tab-network.js`（含 `WG-CONFPARSER` 标记）、`tab-firewall.js`、`tab-gateway.js`、`tab-vms.js`、`tab-diag.js`、`tab-system.js`、`bootstrap.js`（启动入口 `bootCheck()`）；`index.html` 移除 `/static/app.js` 引用，按 core → overview → network → firewall → gateway → vms → diag → system → bootstrap 依赖顺序加载（`theme-init.js` 保留在 `<head>`）。
+  - 作用域约束：不再使用外层 IIFE，跨文件共享的顶层名字全部在 `core.js` 先行声明（511 个顶层声明唯一性经脚本校验，且无危险 window 全局遮蔽）；加载期即时语句只引用同文件已提升的函数或惰性箭头函数，跨文件调用一律运行期解析，无 TDZ/ReferenceError 风险。
+  - `tools/verify-release.sh` 门禁 5 改为逐文件 `node --check` `i18n.js` 与全部 `js/*.js`（`js/*.js` 为空即 fail；`node --check` 多参数只检首文件，故必须逐个进程）；门禁 5b 版本硬编码检查去掉已删除的 `app.js` 引用。
+  - `tests/test_v4_appliance.py` 新增共享辅助 `read_frontend_js()`（按 `index.html` `<script src="/static/js/...">` 声明顺序拼接读取），30 处原 `(share / "app.js").read_text(...)` 静态回归断言统一改用它（TDZ 扫描、i18n 接线、data-action 覆盖等断言语义不变）；新增 `TestM5bModularFrontend` 4 项：单体已删/模块齐全纯 LF/逐文件 `node --check`、index.html 依赖顺序引用且零内联 `<script>`/`on*=`、Node `vm` 沙箱按真实顺序执行整条脚本链（模拟最小 DOM/window，断言零 SyntaxError/ReferenceError/TypeError 且 `window.__applianceRegisterAction` 与事件委托分发可用）。
+  - `docs/COLLABORATION_DESIGN.md` 6.3 节第 1 项标注已完成并同步实际拆分文件列表与约定。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/{app.js(删除),index.html,js/*.js}`、`tools/verify-release.sh`、`tests/test_v4_appliance.py`、`docs/COLLABORATION_DESIGN.md`。
+- **验证**：`read_frontend_js()` 拼接内容与原 IIFE 体逐行一致（拆分校验脚本含覆盖连续性/重叠/重组校验）；新增 `TestM5bModularFrontend` 4 项单测全绿，全量 307 项回归零失败，`node --check` 全部模块零错误，`bash tools/verify-release.sh --pre-build` 全量门禁通过。
+
+---
+
+## 2026-12-20 (中期演进 M5a：消除内联 <script> 与 on* 事件句柄，CSP script-src 收紧为 'self')
+
+- **原因**：Web UI 仍依赖 CSP `script-src 'self' 'unsafe-inline'` 放行内联主题初始化脚本与 168 处内联 `onclick=`/`onchange=` 句柄，XSS 攻击面偏大；M5b 计划按功能拆分 app.js，需要先建立统一的声明式事件分发骨架。
+- **变更**：
+  - `index.html` 顶部内联主题初始化 `<script>` 外置为新文件 `js/theme-init.js`（`<script src="/static/js/theme-init.js">`，`/static/*` 路由的 `Path.is_relative_to` 已原生支持子目录）；全部 63 处 `onclick=` 迁移为 `data-action="closeAllModals|closeNetDrawers"`。
+  - `app.js` 新建统一全局事件委托分发器：`document` 级 `click`/`change` 监听按最近的 `[data-action]`/`[data-change]` 分发至内部 `ACTION_HANDLERS` 映射（数值参数显式 `Number()` 转换、`el.checked` 经 change 处理器读取），对外暴露 `window.__applianceRegisterAction(name, fn)` 供 M5b 模块注册；模板字符串中 98 处 `onclick=` 与 7 处 `onchange=` 全部迁移（`renderRuleRowActs` 改为 `ruleActAttr(name, ...args)` 属性构造、`editFn`/`isMrEngine()` 三元改为静态动作名烘焙、原 `event.stopPropagation()` 场景改用 `data-stop="1"`、复合跳转注册为 `jumpToNftChain`）；动态 `data-*` 值统一 `esc()` HTML 属性转义（不再嵌套 `escJsStr()`）。
+  - `appliance-web` 的 `Content-Security-Policy` 中 `script-src` 由 `'self' 'unsafe-inline'` 收紧为 `'self'`（`style-src` 保留 `'unsafe-inline'`，动态进度条等仍用内联 `style=`）。
+  - `tools/verify-release.sh` 门禁 5 增加 `js/*.js` 的 `node --check`，门禁 5b 版本硬编码检查同步覆盖 `js/*.js`。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.js,js/theme-init.js}`、`config/includes.chroot/usr/local/sbin/appliance-web`、`tools/verify-release.sh`、`tests/test_v4_appliance.py`。
+- **验证**：新增 `TestM5aCspAndEventDelegation` 4 项单测全绿（index.html 零内联 `<script>`/零 `on*` 属性、`js/theme-init.js` 存在且过 `node --check`、HTML/JS 引用的全部 `data-action`/`data-change` 均在 `ACTION_HANDLERS` 有处理键、实机 HTTP 断言 CSP `script-src 'self'` 不含 `'unsafe-inline'` 且 `GET /static/js/theme-init.js` 返回 200），`node --check` 三文件零错误，全量单测与 `tools/verify-release.sh --pre-build` 通过。
+
+---
+
+## 2026-12-18 (中期演进 M4：网络 / 防火墙 / WireGuard 写接口 revision 乐观锁（If-Match）)
+
+- **原因**：多会话（或外部脚本）同时修改 `network.json` / `firewall.json` / `wireguard.json` 时，后提交者会静默覆盖先提交者的变更（lost update）；代理 profile 已有 `gw_profile.ProfileRevisionConflict` If-Match 机制，但网络 / 防火墙 / WireGuard 三条写路径缺失同类保护。
+- **变更**：
+  - `persistence_mgr.py` 新增共享 revision 助手（零新依赖）：`ConfigRevisionConflict`（携带 `revision` / `resource`）、`config_file_revision(path)`（sha256 前 16 位，文件缺失返回固定 `"absent"`）与 `check_expected_revision(path, expected, resource)`（expected 为空/None 直接放行，保证旧调用方兼容）。
+  - 三个写入口在各自 `config_lock()` 内、写盘之前校验：`network_mgr.apply_network_config_async()` 针对 `NET_JSON`、`fw_nft.apply_firewall_config()` 针对 `FW_JSON`（并显式从落盘配置中剔除 `revision` 键）、`wg_core.upsert_wg_interface()` 针对 `WG_JSON`，保证 check-then-write 原子；`get_firewall_overview()` / `get_wg_overview()` 与 `GET /api/network/state`（新增 `revision` + `wireguard_revision` 字段）向前端暴露 revision 令牌。
+  - `appliance-web` 的 `/api/network/apply`、`/api/firewall/apply`、`/api/wg/upsert` 捕获 `ConfigRevisionConflict` 返回 HTTP 409 `{"error", "code": "REVISION_CONFLICT", "resource", "revision"}`（先于通用 400 捕获），成功响应附带最新 `revision`。
+  - 前端 `app.js` 新增加载时保存 `netRevision` / `fwRevision` / `wgRevision`，防火墙 apply 与 WireGuard upsert 提交携带 `revision` 并在成功后采纳服务器返回的新 revision；收到 409 `REVISION_CONFLICT` 时经现有 toast 提示「配置已在其他会话中被修改，已重新加载，请核对后重试」并自动重载对应配置（内联 `L(zh, en)`，`i18n.js` EN/ZH 保持 100% 对称、零新增键）。注：`/api/network/apply` 为整快照提交接口，当前仅后端/外部脚本调用，UI 网络变更走细粒度端点（服务端锁内重读，无 lost-update 窗口），故前端仅跟踪 `netRevision` 不做提交携带。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{persistence_mgr.py,network_mgr.py,fw_nft.py,wg_core.py}`、`config/includes.chroot/usr/local/sbin/appliance-web`、`config/includes.chroot/usr/local/share/appliance-web/app.js`、`tests/test_v4_appliance.py`。
+- **验证**：新增 `TestM4RevisionLocks` 6 项单测全绿（助手函数四态、三入口过期 revision 抛冲突且配置文件字节未变/无 revision 兼容/正确 revision 成功且 `revision` 键不落盘、HTTP 三路由 409 `REVISION_CONFLICT`、前端 revision 接线静态断言），全量 299 项回归零失败，`pyflakes` 零告警，`node --check` 通过。
+
+---
+
+## 2026-12-18 (中期演进 M3：BIRD 数据面周期健康门、/run/vm 与 P3 空间/S.M.A.R.T. 观测、OTA 版本防降级确认门槛)
+
+- **原因**：透明代理引擎崩溃/挂死时 BIRD 仍会持续向外宣告非中国路由，造成“有路由无数据面”的黑洞；`/run/vm` tmpfs 与 P3 持久分区缺乏水位预警与磁盘健康观测；OTA 误上传旧版本固件会直接降级现网系统且无确认环节。
+- **变更**：
+  - **BIRD 数据面健康门**：`gw_bird.py` 新增 `_probe_proxy_dataplane()`（活动引擎 systemd `is-active` + 从 profile 读 TPROXY 端口做 2s 本地 TCP 探测）与 `run_bird_dataplane_health_check()`：连续 3 次探测失败自动执行 `birdc disable ros_chr` 撤回外网 BGP 路由（数据面 fail-open）并经 `alerts_mgr.emit_alert_best_effort("bird_failopen", ...)` 推送告警，恢复后自动 `birdc enable ros_chr` 复位；状态原子写入 `/run/appliance-bird-health.json`（易失，绝不挂载 U 盘），`get_bird_overview()` 附带 `health_gate` 字段。新增 `appliance-bird-health` CLI、`appliance-bird-health.service`（oneshot）与 `appliance-bird-health.timer`（`Persistent=false`，`OnBootSec=45s` / `OnUnitActiveSec=30s`）。
+  - **存储观测**：`persistence_mgr.mount_persistence()` 挂载成功窗口内顺便 `statvfs` 刷新 `/run/appliance-p3-usage.json` P3 用量缓存（绝不新增挂载）；`metrics_logs_mgr.read_storage_stats()` 为 overlay/ram_vm/persistence 增加 `warn_level`（≥90% crit、≥80% warn）与 `cached` 标记并合并 P3 缓存，新增 `read_disk_smart_health()`（解析 LABEL=persistence 父块设备 model/vendor，有 `smartctl` 时 `-H -A -j` 4s 超时解析 SMART 通过/温度/通电小时/损耗，无 smartctl 或设备不支持时优雅降级，600s 内存缓存）；`appliance-web` 新增鉴权接口 `GET /api/system/storage-health`（`?refresh=1` 强刷 SMART 缓存）；总览页 `/run/vm` 水位高亮徽标 + P3/SMART 单行摘要。
+  - **OTA 防降级门槛**：`ota_mgr.py` 新增 `DowngradeRequiredError` 与 `compare_versions()`；`extract_slot_a_from_unified_stream` / `install_ota_from_stream` / `install_ota_from_url_async` 新增 `allow_downgrade` 参数：目标 `build-info.json` 版本低于 `appinfo.get_raw_version()` 时在替换槽位与写 `grubenv` 之前 Fail-Closed 抛错（结果附带 `is_downgrade`）；URL 异步拉取失败时额外写入 `error_code=DOWNGRADE_CONFIRM_REQUIRED`。`PUT /api/ota/upload` 解析 `allow_downgrade=1` 并对该错误返回 HTTP 409 结构化 JSON；前端上传收到 409 或 URL 拉取出现该错误码时经 `confirmAction` 明确展示当前/目标版本，确认后分别以 `allow_downgrade=1` / `allow_downgrade: true` 自动重试一次。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{gw_bird.py,metrics_logs_mgr.py,persistence_mgr.py,ota_mgr.py}`、`config/includes.chroot/usr/local/sbin/{appliance-bird-health,appliance-web}`、`config/includes.chroot/etc/systemd/system/appliance-bird-health.{service,timer}`（含 `timers.target.wants` 符号链接）、`config/includes.chroot/usr/local/share/appliance-web/{app.js,index.html}`、`tests/test_v4_appliance.py`。
+- **验证**：新增 `TestM3ObservabilityAndOtaDowngrade` 6 项单测全绿（健康门 fail-open/恢复/跳过、P3 缓存合并零挂载、SMART 解析与降级、防降级 409 与端到端流式安装放行），`pyflakes` 零告警，`node --check` 通过。
+
+---
+
+## 2026-12-18 (中期演进 M2：纯标准库主动告警推送 Webhook / Telegram)
+
+- **原因**：系统采用全内存易失性日志（`Storage=volatile`），无主动告警出口时，硬件看门狗重启、OTA 自动回滚、定时远端备份失败或全代理节点离线均难以第一时间察觉。
+- **变更**：
+  - 新增 `alerts_mgr.py`（纯 Python 3 标准库 `urllib.request`，配置持久化于 `/etc/appliance/alerts.json` 权限 `0600` 并同步注册至 `persist.manifest` 与 `persistence_mgr.DEFAULT_MANIFEST`；冷却状态与最近 50 条投递历史仅存 `/run` 内存），支持 Webhook（可选 `X-Appliance-Signature-256` HMAC-SHA256 签名、自定义 Header、TLS 校验开关）与 Telegram Bot 推送、按事件开关、冷却防刷屏与脱敏配置读写。
+  - 接入 4 类关键事件触发点：`remote_backup_mgr.push_remote_backup()` 失败触发 `backup_failed`；`gw_smartselect.py` 全节点不可达触发 `all_nodes_offline`；`ota_mgr.confirm_current_slot()` 识别回滚态并由 `appliance-ota-confirm` 末尾 best-effort 调用 `alerts_mgr.check_boot_anomalies()` 检测看门狗重启（`WDIOF_CARDRESET` `0x20`）与 OTA 回滚。
+  - `appliance-web` 新增鉴权接口 `GET /api/alerts/overview`、`POST /api/alerts/config`、`POST /api/alerts/test`；前端系统维护页（`#sub-sys-maint`）新增简洁「主动告警推送」配置卡片与历史表，`i18n.js` EN/ZH 键保持 100% 对称。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{alerts_mgr.py,ota_mgr.py,remote_backup_mgr.py,gw_smartselect.py,persistence_mgr.py}`、`config/includes.chroot/etc/appliance/persist.manifest`、`config/includes.chroot/usr/local/sbin/{appliance-ota-confirm,appliance-web}`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,app.js,i18n.js}`、`tests/test_v4_appliance.py`。
+- **验证**：新增 `TestAlertsMgrAndHooks` 9 项单测全绿，`bash tools/verify-release.sh --pre-build` 全量门禁通过。
+
+---
+
+## 2026-12-18 (中期演进 M1：备份加密升级 Encrypt-then-MAC + 远端备份无损 Dry-Run 试恢复)
+
+- **原因**：旧版 `APPLNC1` 仅使用无认证 AES-256-CBC（仅靠 gzip/tar 解包间接检错，存在约 1/256 CBC 填充误判与静默篡改风险）；同时远端备份缺乏“不改现网、不挂 U 盘”的无损恢复演练手段。
+- **变更**：
+  - `backup_crypto.py`：引入 `APPLNC2\n` Encrypt-then-MAC 信封格式（与 `openssl` AES-256-CBC 密钥域分离的 `PBKDF2-HMAC-SHA256` 派生 MAC 密钥 + 尾部 32B `HMAC-SHA256` 认证标签，覆及魔数与全部密文），解密前强制 `hmac.compare_digest` 验签并 100% 向后兼容旧版 `APPLNC1\n`；`encrypt_stream_headed` 同步支持 O(1) 内存流式计算并追加 EtM 标签。
+  - `pm_backup_stream.py`：流式恢复路径同步识别 `APPLNC1` / `APPLNC2`，在提交任何暂存文件至 U 盘前强制校验流式 EtM 标签，篡改或错口令零提交。
+  - `remote_backup_mgr.py` & `appliance-web` & `app.js`：抽取 `_download_remote_backup_bytes()` 共享下载逻辑，新增 `dry_run_remote_backup()` 与 `POST /api/backup/remote/dry-run`（全内存完成下载、解密/EtM 验签、tar/manifest 白名单安全校验，绝不加 `appliance_lock` 或写入本地状态）；前端远端备份列表新增「试恢复校验 / Verify (Dry-Run)」操作，且本地上传魔数检测同时识别 `APPLNC1\n` / `APPLNC2\n`。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{backup_crypto.py,pm_backup_stream.py,remote_backup_mgr.py}`、`config/includes.chroot/usr/local/sbin/appliance-web`、`config/includes.chroot/usr/local/share/appliance-web/app.js`、`tests/test_v4_appliance.py`。
+- **验证**：新增 `TestEncryptThenMacAndRemoteDryRun` 8 项单测全绿，`bash tools/verify-release.sh --pre-build` 全量门禁通过。
+
+---
+
+## 2026-12-17 (根治 toram tmpfs 写入撞穿 appliance-web.service cgroup 内存限流导致的安装失败与负载飙升)
+
+- **原因**：`toram` 下 `/`（OverlayFS upper）、`/tmp`（`PrivateTmp=yes`）与 `/run/vm` 全在无 Swap 的 tmpfs 上，cgroup v2 将进程写入 tmpfs 的 shmem 页永久计入其所在 cgroup。安装 sing-box 1.14.4（解压后 ~70 MiB）时旧流程先在 `/tmp` 解压 ELF（+70M），再 `shutil.copy2` 跨挂载点复制到 `/usr/local/bin/sing-box.new`（再 +70M），叠加 Python 常驻 ~35M 达 ~187M，撞穿 `MemoryHigh=128M` 后触发上万次 `mem_cgroup_handle_over_high` 限流睡眠：拷贝卡死、`systemctl`/`nft`/`birdc` 等子进程堆积 `D` 状态、系统负载飙升至 5.89+；`stream_image_upload` 将 VM 镜像同步到 `/run/vm` 的大块 `cp` 同样在面板 cgroup 内分配 shmem。
+- **变更**：
+  - `gw_binaries.py`：`_install_validated_binary_file` 当暂存文件与目标同目录时改为零拷贝 `os.chmod` + `os.replace`（消除 70M 双重拷贝），异目录分支异常时 `finally` 清理 `.new` 僵尸文件；新增 `_should_isolate_cgroup()` 与 `_run_isolated_cli()`：仅当运行于 `appliance-web.service` cgroup、`systemd-run` 可用且未处于 `APPLIANCE_BIN_ISOLATED=1` 子进程时，`install_engine_from_github` / `install_engine_binary_file` 改经 `systemd-run --quiet --wait --collect --pipe --unit=appliance-bin-{mode}-*` 在独立瞬态 cgroup 中完成下载/校验/解压/安装，上传文件以 stdin 管道流入瞬态单元的宿主 `/tmp`（跨过 `PrivateTmp` 挂载命名空间隔离），子进程 stdout JSON 按 `error_type` 还原抛出 `ValueError`/`RuntimeError`；新增 `--isolated-op github|stream-file` 子进程入口 `main_isolated`（单行 JSON 输出、失败退出码 1）。ELF 暂存文件优先创建于目标目录（前缀 `.{engine}-elf-`，校验通过后可直接零拷贝 `os.replace`），目标目录不可写时回退 `/tmp`。
+  - `pm_backup_stream.py`：新增 `_should_isolate_vm_sync()`；为真时将 `/run/vm` 同步的 `cp --sparse=always -p` 包装为 `systemd-run --quiet --wait --collect --unit=appliance-vm-sync-*`，数百 MiB 的 tmpfs 页不再计入面板 cgroup；为假时保持直接 `cp`（单元测试路径不变）。
+  - `appliance-web.service`：`MemoryHigh=128M` → `160M`，为瞬态峰值留出余量（`MemoryMax=192M` 与 `PrivateTmp=yes` 保持不变）。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{gw_binaries.py,pm_backup_stream.py}`、`config/includes.chroot/etc/systemd/system/appliance-web.service`、`tests/test_v4_appliance.py`。
+- **验证**：`tests/test_v4_appliance.py` 新增 `TestCgroupTmpfsIsolationFixes` 10 项回归测试（同目录零拷贝不产生 `.new`、异目录失败清理僵尸文件、`_should_isolate_cgroup` 四态门控、两个安装入口的 `systemd-run` 命令构造与 JSON/异常还原、`--isolated-op` 子进程 stdin 流式与清理、`/run/vm` 同步隔离包装与直接 cp 双路径、服务内存配额断言）；`bash tools/verify-release.sh --pre-build` 全量门禁通过。
+
+---
+
 ## 2026-12-17 (eBPF 与透明网关接入接口解耦固定网桥命名，按主力路由角色 auto 自动识别)
 
 - **原因**：eBPF TC ingress 挂载、mirage-rs inbound 与主 LAN IP 探测均硬编码 `br-lan`，用户将主力网桥改名为 `br0`/`vmbr0`/`lan-sw` 或直接使用物理口时开箱即黑洞；旧配置升级后亦无法平滑迁移。

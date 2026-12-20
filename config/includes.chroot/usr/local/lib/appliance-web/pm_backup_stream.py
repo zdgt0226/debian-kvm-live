@@ -5,10 +5,12 @@ Backup bundle export/import and VM image streaming: bounded readers, clean-state
 import contextlib
 import gzip
 import hashlib
+import hmac
 import io
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
 import tarfile
@@ -26,6 +28,13 @@ import backup_crypto
 # shot; larger bundles stream through tarfile/openssl. Unit tests patch this
 # constant to exercise the streaming branch without allocating 17 MiB.
 STREAM_RESTORE_THRESHOLD = 16 * 1024 * 1024
+
+# Audit A-02 / DF-02: hard caps for the RAM-buffered restore path (a <=16 MiB
+# compressed bundle can still decrypt/expand into a decompression bomb) and for
+# .sha256/.prev sidecar members in both buffered and streaming restores.
+# Unit tests may lower these to exercise the rejection branches cheaply.
+MAX_BUFFERED_IMAGE_BYTES = 16 * 1024 * 1024  # 16 MiB per image member (and cumulative)
+MAX_SIDECAR_MEMBER_BYTES = 64 * 1024         # 64 KiB per .sha256/.prev sidecar
 
 class _BoundedReader:
     """File-like wrapper capping reads to exact Content-Length bytes (non-seeking streaming)."""
@@ -70,6 +79,20 @@ class _PrefixedReader:
             return chunk
         return self._reader.read(size)
 
+def _copy_image_to_ram_tmp(src_path: Path, ram_tmp: Path, unit_prefix: str = "appliance-vm-sync", timeout: int = 120) -> subprocess.CompletedProcess:
+    """Copy a VM image into the /run/vm staging path (shared by restore + upload).
+
+    cgroup v2 charges tmpfs (shmem) writes to the writing process's cgroup, so
+    inside appliance-web.service (MemoryMax=192M) a hundreds-of-MiB copy must
+    not be charged to the panel: A-01 re-spawns it in a transient systemd unit
+    whenever _should_isolate_vm_sync() is true; elsewhere it is a plain `cp`.
+    """
+    cp_cmd = ["cp", "--sparse=always", "-p", str(src_path), str(ram_tmp)]
+    if _should_isolate_vm_sync():
+        cp_cmd = ["systemd-run", "--quiet", "--wait", "--collect",
+                  f"--unit={unit_prefix}-{int(time.time() * 1000)}", *cp_cmd]
+    return persistence_mgr._run(cp_cmd, timeout=timeout)
+
 def _sync_image_to_ram_best_effort(src_path: Path, clean_name: str) -> str:
     """Copy a persisted VM image into /run/vm/<clean_name> atomically if RAM & tmpfs headroom allow."""
     persistence_mgr.RAM_VM_DIR.mkdir(parents=True, exist_ok=True)
@@ -85,7 +108,7 @@ def _sync_image_to_ram_best_effort(src_path: Path, clean_name: str) -> str:
             return f"low RAM ({avail_ram // (1024 * 1024)} MiB); reboot to load"
         if avail_tmpfs < alloc_bytes + (16 * 1024 * 1024):
             return f"low /run/vm tmpfs ({avail_tmpfs // (1024 * 1024)} MiB); reboot to load"
-        cp_r = persistence_mgr._run(["cp", "--sparse=always", "-p", str(src_path), str(ram_tmp)], timeout=120)
+        cp_r = _copy_image_to_ram_tmp(src_path, ram_tmp)
         if cp_r.returncode == 0 and ram_tmp.is_file():
             os.replace(ram_tmp, ram_dst)
             return ""
@@ -326,6 +349,7 @@ def _import_backup_buffered(raw_buf: bytes, allowed_roots, excludes) -> dict:
     tier1_entries = []
     ram_images = []  # (clean_name, data, sha_hex)
     tier1_uncompressed = 0
+    images_uncompressed = 0
     total_members = 0
     orig_meta = {}
     with tarfile.open(fileobj=io.BytesIO(raw_buf), mode="r|gz") as tf:
@@ -353,12 +377,41 @@ def _import_backup_buffered(raw_buf: bytes, allowed_roots, excludes) -> dict:
                 continue
             img_kind, img_name = _parse_bundle_image_member(name)
             if img_kind == "sidecar":
+                # DF-02: reject oversized sidecars up front instead of letting
+                # tarfile skip them unbounded.
+                if member.size > MAX_SIDECAR_MEMBER_BYTES:
+                    raise ValueError(
+                        f"Sidecar member '{name}' exceeds the "
+                        f"{MAX_SIDECAR_MEMBER_BYTES // 1024} KiB limit for .sha256/.prev entries."
+                    )
                 continue
             if img_kind == "image":
+                # A-02: the buffered path is for small bundles only — cap every
+                # image member and their cumulative size so a decrypted
+                # decompression bomb can never exhaust appliance-web's RAM.
+                if member.size > MAX_BUFFERED_IMAGE_BYTES:
+                    raise ValueError(
+                        f"VM image '{img_name}' exceeds the "
+                        f"{MAX_BUFFERED_IMAGE_BYTES // (1024 * 1024)} MiB buffered-restore limit; "
+                        "use streaming upload for large image backups."
+                    )
+                images_uncompressed += member.size
+                if images_uncompressed > MAX_BUFFERED_IMAGE_BYTES:
+                    raise ValueError(
+                        f"Buffered VM images exceed the cumulative "
+                        f"{MAX_BUFFERED_IMAGE_BYTES // (1024 * 1024)} MiB limit; "
+                        "use streaming upload for large image backups."
+                    )
                 fobj = tf.extractfile(member)
                 if fobj is None:
                     raise ValueError(f"Unable to read image member: {name}")
-                data = fobj.read()
+                # Read one byte beyond the declared size: a forged tar header
+                # would otherwise slip extra data past the cap check.
+                data = fobj.read(member.size + 1)
+                if len(data) > member.size:
+                    raise ValueError(
+                        f"Image member '{name}' carries more data than its declared tar size (forged header?)."
+                    )
                 ram_images.append((img_name, data, hashlib.sha256(data).hexdigest()))
                 continue
             if not persistence_mgr._is_allowed_path(name, allowed_roots, excludes):
@@ -427,39 +480,96 @@ def _import_backup_buffered(raw_buf: bytes, allowed_roots, excludes) -> dict:
         "message": f"Validated & staged /v2/state.tar.gz ({info['file_count']} files){img_note} on {dev}. Reboot to activate.",
     }
 
-def _stream_decrypt_bounded(bounded, remaining: int, passphrase: str):
+def _stream_decrypt_bounded(bounded, remaining: int, passphrase: str, envelope_version: int = 1):
     """Feed `remaining` bytes from a BoundedReader through openssl -d; return the Popen.
 
     Caller reads decrypted plaintext from proc.stdout and MUST proc.wait()
     afterwards: rc != 0 means wrong passphrase / corrupt ciphertext.
+
+    M1 (envelope_version == 2, APPLNC2): `remaining` covers the ciphertext plus
+    the trailing 32-byte HMAC tag. The pump feeds ONLY the ciphertext bytes to
+    openssl while O(1) memory captures the first 16 bytes (validates
+    'Salted__', extracts the salt) and incrementally recomputes the HMAC over
+    (MAGIC_V2 || ciphertext); it then reads the trailing tag and compares it
+    with hmac.compare_digest, recording the outcome in proc._mac_verified /
+    proc._mac_error and the pump thread in proc._pump_thread (callers MUST join
+    it before trusting the flag and MUST refuse to commit unless
+    proc._mac_verified is True).
     """
     import threading
+    if envelope_version == 2 and remaining < 16 + backup_crypto.MAC_LEN:
+        raise ValueError("Decryption failed — truncated APPLNC2 envelope.")
     r_fd, w_fd = os.pipe()
+    env = {**os.environ, backup_crypto._PASS_ENV: passphrase}
+    try:
+        proc = backup_crypto.subprocess.Popen(
+            backup_crypto._OSSL_BASE + ["-d", "-in", "-", "-out", "-"],
+            stdin=r_fd,
+            stdout=backup_crypto.subprocess.PIPE,
+            stderr=backup_crypto.subprocess.DEVNULL,
+            env=env,
+        )
+    except Exception:
+        os.close(r_fd)
+        os.close(w_fd)
+        raise
+    os.close(r_fd)
+    proc._mac_verified = False
+    proc._mac_error = ""
 
     def _pump():
-        left = remaining
-        with os.fdopen(w_fd, "wb") as wbin:
-            try:
-                while left > 0:
-                    chunk = bounded.read(min(65536, left))
-                    if not chunk:
+        try:
+            left = remaining - backup_crypto.MAC_LEN if envelope_version == 2 else remaining
+            mac = None
+            header = b""
+            with os.fdopen(w_fd, "wb") as wbin:
+                try:
+                    if envelope_version == 2:
+                        while len(header) < 16:
+                            ck = bounded.read(min(65536, 16 - len(header), left))
+                            if not ck:
+                                break
+                            left -= len(ck)
+                            header += ck
+                        if len(header) < 16 or header[:8] != b"Salted__":
+                            proc._mac_error = "APPLNC2 ciphertext too short or malformed"
+                            return
+                        mac = hmac.new(
+                            backup_crypto.derive_mac_key(passphrase, header[8:16]),
+                            backup_crypto.MAGIC_V2, hashlib.sha256,
+                        )
+                        mac.update(header)
+                        wbin.write(header)
+                    while left > 0:
+                        chunk = bounded.read(min(65536, left))
+                        if not chunk:
+                            break
+                        left -= len(chunk)
+                        if mac is not None:
+                            mac.update(chunk)
+                        wbin.write(chunk)
+                except Exception as exc:
+                    proc._mac_error = str(exc)
+                    return
+            if envelope_version == 2:
+                if mac is None:
+                    return
+                tag = b""
+                while len(tag) < backup_crypto.MAC_LEN:
+                    ck = bounded.read(backup_crypto.MAC_LEN - len(tag))
+                    if not ck:
                         break
-                    left -= len(chunk)
-                    wbin.write(chunk)
-            except Exception:
-                pass
+                    tag += ck
+                if len(tag) < backup_crypto.MAC_LEN:
+                    proc._mac_error = "APPLNC2 envelope truncated before MAC tag"
+                    return
+                proc._mac_verified = hmac.compare_digest(mac.digest(), tag)
+        except Exception as exc:
+            proc._mac_error = str(exc)
 
     th = threading.Thread(target=_pump, daemon=True)
+    proc._pump_thread = th
     th.start()
-    env = {**os.environ, backup_crypto._PASS_ENV: passphrase}
-    proc = backup_crypto.subprocess.Popen(
-        backup_crypto._OSSL_BASE + ["-d", "-in", "-", "-out", "-"],
-        stdin=r_fd,
-        stdout=backup_crypto.subprocess.PIPE,
-        stderr=backup_crypto.subprocess.DEVNULL,
-        env=env,
-    )
-    os.close(r_fd)
     return proc
 
 def _finish_decrypt_proc(proc, abort: bool = False) -> int:
@@ -533,9 +643,11 @@ def import_backup_stream(rfile, content_length: int, passphrase: str = "") -> di
 
     bounded = _BoundedReader(rfile, content_length)
 
-    # Audit E-08: detect the encryption envelope from the first bytes.
-    head = bounded.read(len(backup_crypto.MAGIC))
-    encrypted = head == backup_crypto.MAGIC
+    # Audit E-08 / M1: detect the encryption envelope from the first bytes —
+    # APPLNC1 (legacy) or APPLNC2 (Encrypt-then-MAC); both magics are 8 bytes.
+    head = bounded.read(len(backup_crypto.MAGIC_V2))
+    envelope_version = backup_crypto.inspect_envelope(head)["version"]
+    encrypted = backup_crypto.is_encrypted(head)
     if encrypted:
         if not passphrase:
             raise ValueError("This backup is encrypted (openssl AES-256). Provide the passphrase to restore it.")
@@ -558,7 +670,7 @@ def import_backup_stream(rfile, content_length: int, passphrase: str = "") -> di
     tar_source = bounded
     if encrypted:
         remaining = content_length - len(head)
-        decrypt_proc = _stream_decrypt_bounded(bounded, remaining, passphrase)
+        decrypt_proc = _stream_decrypt_bounded(bounded, remaining, passphrase, envelope_version=envelope_version)
         tar_source = decrypt_proc.stdout
     else:
         # P3 fix: `head` was already consumed for envelope detection — re-prefix it
@@ -600,11 +712,27 @@ def import_backup_stream(rfile, content_length: int, passphrase: str = "") -> di
 
                                 img_kind, img_name = _parse_bundle_image_member(name)
                                 if img_kind == "sidecar":
+                                    # DF-02: cap sidecars in the streaming path too —
+                                    # both the declared size and the actual drain.
+                                    if member.size > MAX_SIDECAR_MEMBER_BYTES:
+                                        raise ValueError(
+                                            f"Sidecar member '{name}' exceeds the "
+                                            f"{MAX_SIDECAR_MEMBER_BYTES // 1024} KiB limit for .sha256/.prev entries."
+                                        )
                                     # Drain sidecar safely; we compute authoritative SHA-256 on stream
                                     fobj = tf.extractfile(member)
                                     if fobj:
-                                        while fobj.read(65536):
-                                            pass
+                                        sidecar_seen = 0
+                                        while True:
+                                            ck = fobj.read(65536)
+                                            if not ck:
+                                                break
+                                            sidecar_seen += len(ck)
+                                            if sidecar_seen > MAX_SIDECAR_MEMBER_BYTES:
+                                                raise ValueError(
+                                                    f"Sidecar member '{name}' exceeded the "
+                                                    f"{MAX_SIDECAR_MEMBER_BYTES // 1024} KiB limit while streaming."
+                                                )
                                     continue
                                 if img_kind == "image":
                                     st_fs = os.statvfs(str(mnt))
@@ -646,16 +774,16 @@ def import_backup_stream(rfile, content_length: int, passphrase: str = "") -> di
                                 fobj = tf.extractfile(member)
                                 data = fobj.read() if fobj else b""
                                 tier1_entries.append((name, (member.mode & 0o777) or 0o644, member.mtime or int(time.time()), data))
-                    except (tarfile.TarError, EOFError, OSError, zlib.error):
-                        # P3-1: a wrong passphrase or corrupted ciphertext yields garbage
-                        # plaintext; gzip/tar parsing fails (often with zero members read).
-                        # Reap openssl first so a misleading 'not a gzip file' error is never
-                        # reported, and nothing tampered is staged before verification.
+                    except (tarfile.TarError, EOFError, OSError, zlib.error, json.JSONDecodeError, UnicodeDecodeError):
+                        # P3-1 / M1: a wrong passphrase or corrupted ciphertext yields garbage
+                        # plaintext; gzip/tar/manifest parsing fails (often mid-stream).
+                        # Reap openssl first so a misleading parse error is never reported,
+                        # and nothing tampered is staged before verification.
                         rc = 0
                         if decrypt_proc is not None:
                             rc = _finish_decrypt_proc(decrypt_proc, abort=True)
                             decrypt_proc = None
-                        if total_members == 0 or rc != 0:
+                        if encrypted or total_members == 0 or rc != 0:
                             raise ValueError("Decryption failed — wrong passphrase or corrupted backup.") from None
                         raise
 
@@ -704,9 +832,25 @@ def import_backup_stream(rfile, content_length: int, passphrase: str = "") -> di
                     # a tampered/truncated plaintext behind.
                     if decrypt_proc is not None:
                         rc = _finish_decrypt_proc(decrypt_proc, abort=False)
+                        _dp = decrypt_proc
                         decrypt_proc = None
                         if rc != 0:
                             raise ValueError("Decryption failed — wrong passphrase or corrupted backup.")
+                        if envelope_version == 2:
+                            # M1 fail-closed gate: openssl may already have exited
+                            # while the pump is still reading the trailing tag —
+                            # join the pump before trusting _mac_verified. Nothing
+                            # staged is committed unless the EtM tag matched.
+                            _pth = getattr(_dp, "_pump_thread", None)
+                            if _pth is not None:
+                                _pth.join(timeout=30)
+                            if not getattr(_dp, "_mac_verified", False):
+                                _mac_err = getattr(_dp, "_mac_error", "")
+                                raise ValueError(
+                                    "Decryption failed — authentication tag mismatch "
+                                    "(wrong passphrase or corrupted/tampered backup)."
+                                    + (f" [{_mac_err}]" if _mac_err else "")
+                                )
 
                     # Atomic commit of Tier 1 state + all staged Tier 3 VM disk images
                     if (v2_dir / "state.tar.gz").is_file():
@@ -760,6 +904,29 @@ def _validate_image_name(name: str) -> str:
     if Path(clean).suffix.lower() not in persistence_mgr.ALLOWED_IMAGE_EXTS:
         raise ValueError(f"Unsupported image extension (allowed: {', '.join(sorted(persistence_mgr.ALLOWED_IMAGE_EXTS))})")
     return clean
+
+# cgroup v2 charges tmpfs (shmem) pages written by a process to that process's
+# cgroup. Syncing a multi-hundred-MiB VM image into /run/vm inside
+# appliance-web.service (MemoryMax=192M) would blow its memory limit, so the
+# copy is re-spawned in a transient systemd unit when running under the panel.
+# Module-level paths keep unit tests able to point them at fakes.
+_SELF_CGROUP_PATH = Path("/proc/self/cgroup")
+_SYSTEMD_SYSTEM_DIR = Path("/run/systemd/system")
+
+def _should_isolate_vm_sync() -> bool:
+    """True only when running inside appliance-web.service with systemd-run available.
+
+    False in unit tests / other cgroups, keeping the direct `cp` path untouched.
+    """
+    if not _SYSTEMD_SYSTEM_DIR.is_dir():
+        return False
+    if shutil.which("systemd-run") is None:
+        return False
+    try:
+        cg = _SELF_CGROUP_PATH.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "appliance-web.service" in cg
 
 def stream_image_upload(name: str, rfile, content_length: int, overwrite: bool = False) -> dict:
     """Stream large Tier 3 VM disk directly from HTTP socket to USB /v2/images/<name> (zero /run tmpfs buffer).
@@ -824,7 +991,9 @@ def stream_image_upload(name: str, rfile, content_length: int, overwrite: bool =
                 elif avail_tmpfs < alloc_bytes + (16 * 1024 * 1024):
                     ram_warn = f" (Note: /run/vm/ sync skipped: low tmpfs {avail_tmpfs // (1024*1024)} MiB; reboot to load)"
                 else:
-                    cp_r = persistence_mgr._run(["cp", "--sparse=always", "-p", str(dst), str(ram_tmp)], timeout=120)
+                    # A-01: shared helper keeps the /run/vm tmpfs shmem out of
+                    # appliance-web.service's cgroup via a transient unit.
+                    cp_r = _copy_image_to_ram_tmp(dst, ram_tmp)
                     if cp_r.returncode == 0 and ram_tmp.is_file():
                         os.replace(ram_tmp, ram_dst)
                     else:

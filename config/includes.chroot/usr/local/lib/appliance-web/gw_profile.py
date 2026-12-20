@@ -257,15 +257,21 @@ def apply_gateway_profile(profile: dict, engine: str = "", activate: bool = Fals
     norm["engine"] = eng
     # Phase 2 P4 (honk If-Match): optimistic concurrency. Only enforced when
     # the client supplies a revision; legacy callers stay compatible.
+    # Audit A-03/B-04: the revision check and the save must live in ONE
+    # config-lock scope so check-then-write is truly atomic (a concurrent
+    # save between check and write would otherwise slip through). The
+    # lock is re-entrant for the same thread, so the nested acquisition
+    # inside save_gateway_profile() is safe.
     expected_revision = str(expected_revision or "").strip()
-    if expected_revision:
-        current = _profile_revision(eng)
-        if expected_revision != current:
-            raise ProfileRevisionConflict(current)
-    # Phase 2 P5 (honk invalid-group-final-target): reject unknown group
-    # final targets before anything is written.
-    _validate_group_finals(norm)
-    save_gateway_profile(norm, engine=eng)
+    with gw_common._config_lock():
+        if expected_revision:
+            current = _profile_revision(eng)
+            if expected_revision != current:
+                raise ProfileRevisionConflict(current)
+        # Phase 2 P5 (honk invalid-group-final-target): reject unknown group
+        # final targets before anything is written.
+        _validate_group_finals(norm)
+        save_gateway_profile(norm, engine=eng)
 
     comp = compile_gateway_profile(norm, engine=eng)
     check_msgs = []

@@ -30,4 +30,14 @@ PYTHONPATH=/usr/local/lib/appliance-web python3 - <<'PYEOF'
 import ota_mgr
 res = ota_mgr.confirm_current_slot()
 print(f"[appliance-ota-confirm] {res['message']}")
+# M2 (mid-term evolution batch 2): best-effort proactive alert push — detects
+# hardware watchdog card resets and OTA auto-rollback for the webhook/Telegram
+# channels. The try/except is the `|| true` equivalent for the alert step
+# only: an alert failure can NEVER flip this service's exit code, while
+# confirm_current_slot() keeps its original fail-fast semantics.
+try:
+    import alerts_mgr
+    alerts_mgr.check_boot_anomalies(res)
+except Exception as exc:
+    print(f"[appliance-ota-confirm] alert push skipped: {exc}")
 PYEOF

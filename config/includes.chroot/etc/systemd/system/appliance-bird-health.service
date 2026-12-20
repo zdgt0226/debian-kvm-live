@@ -1,0 +1,9 @@
+[Unit]
+Description=Appliance BIRD Dataplane Health Gate (Fail-Open Guard)
+After=bird.service
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/local/sbin/appliance-bird-health

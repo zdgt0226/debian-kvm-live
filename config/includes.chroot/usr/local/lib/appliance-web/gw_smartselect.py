@@ -770,6 +770,18 @@ class SmartSelectController:
                     return self._snapshot(now, eng, running, smart_cfg, pool_info)
                 log.warning("Smart Select node '%s' unreachable and no healthy standby found", self.current_node)
                 self._log("warn", f"Node '{self.current_node}' unreachable and no healthy standby found", now)
+                # M2: best-effort proactive alert push; the per-event cooldown
+                # in alerts_mgr prevents repeat spam while the outage persists.
+                try:
+                    import alerts_mgr
+                    alerts_mgr.emit_alert_best_effort(
+                        "all_nodes_offline",
+                        "All Smart Select nodes unreachable",
+                        f"No healthy standby node found for active node '{self.current_node}'.",
+                        severity="error",
+                    )
+                except Exception:
+                    pass
             else:
                 log.warning(
                     "Smart Select active node '%s' probe failed (%d/%d)",
@@ -1238,6 +1250,19 @@ def get_smart_select_status(engine: str = "") -> dict:
     }
 
 
+SMART_SELECT_PROC_ROOT = Path("/proc")
+
+def _pid_is_smart_select(pid: int) -> bool:
+    """Audit B-08: PID-reuse guard — only signal the PID when
+    /proc/<pid>/cmdline still belongs to the smart-select daemon (a stale pid
+    file after a crash/restart must never HUP/USR1 an unrelated process)."""
+    try:
+        cmdline = (SMART_SELECT_PROC_ROOT / str(int(pid)) / "cmdline").read_bytes()
+    except (OSError, ValueError):
+        return False
+    return b"appliance-smart-select" in cmdline
+
+
 def notify_daemon(signal_name: str = "HUP", ensure_started: bool = False) -> bool:
     """Signal the running smart-select daemon; never raise.
 
@@ -1251,11 +1276,17 @@ def notify_daemon(signal_name: str = "HUP", ensure_started: bool = False) -> boo
     except (OSError, ValueError):
         pid = 0
     if pid > 0:
-        try:
-            os.kill(pid, sig)
-            return True
-        except OSError:
-            pass
+        if _pid_is_smart_select(pid):
+            try:
+                os.kill(pid, sig)
+                return True
+            except OSError:
+                pass
+        else:
+            log.warning(
+                "PID %d from %s is no longer appliance-smart-select; skipping signal (stale pid file / PID reuse)",
+                pid, PID_FILE,
+            )
     if ensure_started:
         try:
             rc = gw_common._run(

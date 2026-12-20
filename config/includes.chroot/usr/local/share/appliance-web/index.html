@@ -10,7 +10,7 @@
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2032%2032'%3E%3Crect%20width='32'%20height='32'%20rx='7'%20fill='%23232136'/%3E%3Crect%20x='6.5'%20y='7.5'%20width='19'%20height='7'%20rx='2'%20fill='none'%20stroke='%239ccfd8'%20stroke-width='1.8'/%3E%3Crect%20x='6.5'%20y='17.5'%20width='19'%20height='7'%20rx='2'%20fill='none'%20stroke='%233e8fb0'%20stroke-width='1.8'/%3E%3Ccircle%20cx='10.5'%20cy='11'%20r='1.4'%20fill='%239ccfd8'/%3E%3Ccircle%20cx='10.5'%20cy='21'%20r='1.4'%20fill='%233e8fb0'/%3E%3C/svg%3E">
 <link rel="stylesheet" href="/static/app.css">
 <link rel="stylesheet" href="/static/xterm/xterm.css">
-<script>(function(){var t=localStorage.getItem("appliance_theme");if(t==="light"||t==="dark"){document.documentElement.dataset.theme=t;var m=document.getElementById("metaThemeColor");if(m)m.content=t==="light"?"#faf4ed":"#232136";}})();</script>
+<script src="/static/js/theme-init.js"></script>
 </head>
 <body>
 
@@ -226,6 +226,7 @@
               <span class="muted mono" id="stPersist">-</span>
               <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshOverview" data-i18n="btn_refresh">Refresh</button>
             </div>
+            <div class="muted mono" id="stStorageHealth" style="margin-top:6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">-</div>
           </div>
 
           <div class="bento-card">
@@ -242,7 +243,7 @@
                 <div class="meter-sub"><span id="mMemUsed">-</span><span id="mMemAvail">-</span></div>
               </div>
               <div class="meter-row">
-                <div class="meter-head"><span>/run/vm (tmpfs)</span><span class="mono" id="mRunVmPct">0%</span></div>
+                <div class="meter-head"><span>/run/vm (tmpfs)</span><span class="badge hidden" id="mRunVmFlag"></span><span class="mono" id="mRunVmPct">0%</span></div>
                 <div class="meter-bar"><div class="meter-fill" id="mRunVmFill" style="width:0%;"></div></div>
                 <div class="meter-sub"><span id="mRunVmUsed">-</span><span id="mRunVmAvail">-</span></div>
               </div>
@@ -360,7 +361,7 @@
             <div class="modal-dialog">
               <div class="card-head">
                 <h2 id="drawerBridgeTitle" data-i18n="drawer_bridge_title">Add / Edit Bridge (Zero-Downtime Migration)</h2>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeNetDrawers()">Close</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeNetDrawers">Close</button>
               </div>
               <div class="grid-3">
                 <div class="field"><label class="lbl">Bridge Name</label><input type="text" id="ebName" value="br-lan" placeholder="br-lan"></div>
@@ -388,7 +389,7 @@
               </div>
               <div class="row">
                 <button type="button" class="btn btn-primary btn-full-xs" id="btnSaveBridge">Save &amp; Apply Bridge</button>
-                <button type="button" class="btn btn-secondary btn-full-xs" onclick="window._closeNetDrawers()">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-full-xs" data-action="closeNetDrawers">Cancel</button>
               </div>
             </div>
           </div>
@@ -398,7 +399,7 @@
             <div class="modal-dialog">
               <div class="card-head">
                 <h2 data-i18n="drawer_vlan_title">Add / Edit 802.1Q VLAN</h2>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeNetDrawers()">Close</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeNetDrawers">Close</button>
               </div>
               <div class="grid-3">
                 <div class="field"><label class="lbl" data-i18n="vlan_name_label">VLAN Interface Name (Optional)</label><input type="text" id="evName" placeholder="Auto: enp1s0.10 (or e.g. vlan10)"></div>
@@ -418,7 +419,7 @@
               </div>
               <div class="row">
                 <button type="button" class="btn btn-primary btn-full-xs" id="btnSaveVlan">Save &amp; Apply VLAN</button>
-                <button type="button" class="btn btn-secondary btn-full-xs" onclick="window._closeNetDrawers()">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-full-xs" data-action="closeNetDrawers">Cancel</button>
               </div>
             </div>
           </div>
@@ -428,7 +429,7 @@
             <div class="modal-dialog">
               <div class="card-head">
                 <h2><span data-i18n="drawer_phys_title">Configure Physical NIC</span> — <span class="mono" id="epIfaceTitle"></span></h2>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeNetDrawers()">Close</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeNetDrawers">Close</button>
               </div>
               <div class="grid-3">
                 <div class="field"><label class="lbl">Exclusive Role</label>
@@ -454,7 +455,7 @@
               </div>
               <div class="row">
                 <button type="button" class="btn btn-primary btn-full-xs" id="btnSavePhys">Save &amp; Apply NIC</button>
-                <button type="button" class="btn btn-secondary btn-full-xs" onclick="window._closeNetDrawers()">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-full-xs" data-action="closeNetDrawers">Cancel</button>
               </div>
             </div>
           </div>
@@ -467,7 +468,7 @@
                 <div class="row">
                   <button type="button" class="btn btn-secondary btn-sm" id="btnWgImportConf" data-i18n="wg_import_conf">Import wg-quick Config</button>
                   <button type="button" class="btn btn-secondary btn-sm" id="btnWgGenKey" data-i18n="wg_genkey">Generate Keypair</button>
-                  <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeNetDrawers()">Close</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="closeNetDrawers">Close</button>
                 </div>
                 <input type="file" id="wgConfFile" accept=".conf,.txt" class="hidden" aria-hidden="true">
               </div>
@@ -495,7 +496,7 @@
               <div id="wgPeerList"></div>
               <div class="row">
                 <button type="button" class="btn btn-primary btn-full-xs" id="btnSaveWg" data-i18n="wg_save">Save WireGuard VPN</button>
-                <button type="button" class="btn btn-secondary btn-full-xs" onclick="window._closeNetDrawers()">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-full-xs" data-action="closeNetDrawers">Cancel</button>
               </div>
               <div id="wgSaveMsg" class="alert"></div>
             </div>
@@ -509,7 +510,7 @@
                 <div class="row" style="gap:6px;">
                   <button type="button" class="btn btn-secondary btn-sm" id="btnEtRefresh" data-i18n="btn_refresh">Refresh</button>
                   <button type="button" class="btn btn-primary btn-sm" id="btnEtApply" data-i18n="et_apply">Apply &amp; Save</button>
-                  <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+                  <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
                 </div>
               </div>
               <div id="etMsg" class="alert" style="margin-bottom:10px;"></div>
@@ -790,7 +791,7 @@
                   <span class="sb-preview-cnt mono" id="sbBlockCount">0</span>
                 </div>
                 <div class="row" style="gap:8px; flex-shrink:0;">
-                  <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
                   <button type="button" class="btn btn-primary btn-sm" id="btnSaveFwRule" data-i18n="fw_btn_save_draft">Save to Draft</button>
                 </div>
               </div>
@@ -802,7 +803,7 @@
             <div class="modal-dialog">
               <div class="card-head">
                 <h2>Add / Edit Named Set (@set)</h2>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()">Close</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals">Close</button>
               </div>
               <div class="grid-3">
                 <div class="field"><label class="lbl">Set Name</label><input type="text" id="fsName" placeholder="trusted_lan"></div>
@@ -826,7 +827,7 @@
               <div class="field"><label class="lbl">Comment</label><input type="text" id="fsComment" placeholder="Trusted management subnets"></div>
               <div class="row">
                 <button type="button" class="btn btn-primary btn-full-xs" id="btnSaveFwSet">Save Set to Draft</button>
-                <button type="button" class="btn btn-secondary btn-full-xs" onclick="window._closeAllModals()">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-full-xs" data-action="closeAllModals">Cancel</button>
               </div>
             </div>
           </div>
@@ -836,7 +837,7 @@
             <div class="modal-dialog">
               <div class="card-head">
                 <h2>Create Custom nftables Table</h2>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()">Close</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals">Close</button>
               </div>
               <p class="muted" style="margin:0 0 12px;">Isolated namespace for custom policies, <span class="mono">bridge</span> L2 filtering, or <span class="mono">netdev</span> ingress rules; <span class="mono">appliance_fw</span> / <span class="mono">appliance_proxy</span> remain untouched.</p>
               <div class="grid-2">
@@ -885,7 +886,7 @@
               </div>
               <div class="row">
                 <button type="button" class="btn btn-primary btn-full-xs" id="btnSaveFwTable">Create Table in Draft</button>
-                <button type="button" class="btn btn-secondary btn-full-xs" onclick="window._closeAllModals()">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-full-xs" data-action="closeAllModals">Cancel</button>
               </div>
             </div>
           </div>
@@ -895,7 +896,7 @@
             <div class="modal-dialog">
               <div class="card-head">
                 <h2>Create Chain — <span class="mono" id="fscTargetTableLabel">inet appliance_fw</span></h2>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()">Close</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals">Close</button>
               </div>
               <div class="grid-2">
                 <div class="field"><label class="lbl">Chain Kind</label>
@@ -938,7 +939,7 @@
               <div class="field"><label class="lbl">Description (Optional)</label><input type="text" id="fscComment" placeholder="Chain purpose"></div>
               <div class="row">
                 <button type="button" class="btn btn-primary btn-full-xs" id="btnSaveFwSubchain">Create Chain in Draft</button>
-                <button type="button" class="btn btn-secondary btn-full-xs" onclick="window._closeAllModals()">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-full-xs" data-action="closeAllModals">Cancel</button>
               </div>
             </div>
           </div>
@@ -948,7 +949,7 @@
             <div class="modal-dialog">
               <div class="card-head">
                 <h2>Add / Edit Verdict Map (vmap)</h2>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()">Close</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals">Close</button>
               </div>
               <div class="grid-3">
                 <div class="field"><label class="lbl">Map Name</label><input type="text" id="fvmName" placeholder="zone_dispatch"></div>
@@ -969,7 +970,7 @@
               </div>
               <div class="row">
                 <button type="button" class="btn btn-primary btn-full-xs" id="btnSaveFwVmap">Save vmap to Draft</button>
-                <button type="button" class="btn btn-secondary btn-full-xs" onclick="window._closeAllModals()">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-full-xs" data-action="closeAllModals">Cancel</button>
               </div>
             </div>
           </div>
@@ -979,13 +980,13 @@
             <div class="modal-dialog modal-lg">
               <div class="card-head">
                 <h2>Dry-Run Validation (<span class="mono">nft -c -f</span>) &amp; Unified Diff</h2>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()">Close</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals">Close</button>
               </div>
               <div id="fwDiffStatus" class="alert show ok" style="margin:0 0 12px;"></div>
               <div id="fwDiffPre" class="diff-box"></div>
               <div class="row" style="margin-top:14px;">
                 <button type="button" class="btn btn-primary btn-full-xs" id="btnConfirmApplyFromDiff">Apply Changes (with 60s Safe Rollback)</button>
-                <button type="button" class="btn btn-secondary btn-full-xs" onclick="window._closeAllModals()">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-full-xs" data-action="closeAllModals">Cancel</button>
               </div>
             </div>
           </div>
@@ -998,7 +999,7 @@
                   <h2>Transparent Gateway Recipes (One-Click Editable Templates)</h2>
                   <div class="muted">Each recipe injects inspectable Sets, Chains &amp; Scratch blocks into the draft; review via Diff before applying.</div>
                 </div>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()">Close</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals">Close</button>
               </div>
               <div class="grid-2" id="nftRecipesGrid"></div>
             </div>
@@ -1009,7 +1010,7 @@
             <div class="modal-dialog modal-lg">
               <div class="card-head">
                 <h2>Live Packet Tracer (<span class="mono">nft monitor trace</span>)</h2>
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()">Close</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals">Close</button>
               </div>
               <div class="sub-card">
                 <div class="grid-4">
@@ -1054,7 +1055,7 @@
                 <div class="row" style="gap:6px;">
                   <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshRouting" data-i18n="btn_refresh">Refresh</button>
                   <button type="button" class="btn btn-primary btn-sm" id="btnApplyPolicyRouting" data-i18n="fw_pr_apply">Apply Policy Routing</button>
-                  <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+                  <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
                 </div>
               </div>
               <div id="prMsg" class="alert" style="margin-bottom:10px;"></div>
@@ -1068,7 +1069,7 @@
             <div class="modal-dialog">
               <div class="sb-modal-head">
                 <h2 style="margin:0; font-size:15px; color:var(--err-text);" data-i18n="fw_del_tbl_title">Delete Built-in / System Table</h2>
-                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
               </div>
               <div id="fwDelTblBody"></div>
               <label class="check-row" style="margin:12px 0;">
@@ -1076,7 +1077,7 @@
                 <span data-i18n="fw_del_tbl_ack">I understand the impact above and know how to recover</span>
               </label>
               <div class="row" style="justify-content:flex-end; gap:8px;">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
                 <button type="button" class="btn btn-secondary btn-sm hidden" id="btnConfirmDelTblDraft" disabled data-i18n="fw_del_tbl_draft">Remove in Draft</button>
                 <button type="button" class="btn btn-danger btn-sm" id="btnConfirmDelTblNow" disabled data-i18n="fw_del_tbl_now">Delete from Kernel Now</button>
               </div>
@@ -1954,6 +1955,7 @@
               <h2 data-i18n="gw_bird_title">BIRD 2 eBGP &amp; Overseas Routes (dndx/nchnroutes)</h2>
               <div class="row">
                 <span class="badge ok" id="gwBirdBadge">stopped</span>
+                <span class="badge warn" id="birdHealthGateBadge">-</span>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnOpenRosScript" data-i18n="bird_ros_btn">RouterOS v7 Script (.rsc)</button>
                 <button type="button" class="btn btn-secondary btn-sm" id="btnSyncCacheNow">Sync Tier 2 Cache to USB</button>
               </div>
@@ -2073,7 +2075,7 @@
             <div class="modal-dialog modal-lg">
               <div class="modal-head">
                 <h2 data-i18n="bird_ros_title">RouterOS v7 eBGP Companion Script (.rsc)</h2>
-                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
               </div>
               <div class="modal-body">
                 <div class="grid-3" style="margin-bottom:10px;">
@@ -2349,7 +2351,7 @@
               </div>
               <div class="row" style="gap:6px;">
                 <button type="button" class="btn btn-secondary btn-sm" id="btnGwCopyJson" data-i18n="gw_copy_json">Copy</button>
-                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
               </div>
             </div>
             <div id="gwPreviewWarn" class="alert warn" style="margin:8px 0;"></div>
@@ -2368,7 +2370,7 @@
                   <option value="mirage-rs">mirage-rs</option>
                 </select>
               </div>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div id="binModalMsg" class="alert" style="margin:8px 0;"></div>
             <div class="kv-grid" style="margin:10px 0 14px;" id="binCurrentInfo"></div>
@@ -2405,7 +2407,7 @@
 
             <div class="row-between">
               <button type="button" class="btn btn-danger btn-sm" id="btnUninstallBin" data-i18n="gw_bin_uninstall">Uninstall Binary</button>
-              <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Close</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Close</button>
             </div>
           </div>
         </div>
@@ -2415,7 +2417,7 @@
           <div class="modal-dialog">
             <div class="sb-modal-head">
               <h2 id="gwSubModalTitle" style="margin:0; font-size:15px;" data-i18n="gw_add_sub">+ Subscription</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div id="gwSubModalMsg" class="alert" style="margin:8px 0;"></div>
             <div class="field" style="margin-top:10px;">
@@ -2436,7 +2438,7 @@
               </select>
             </div>
             <div class="row" style="justify-content:flex-end; gap:8px;">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
               <button type="button" class="btn btn-primary btn-sm" id="btnSaveGwSub" data-i18n="gw_sub_save_fetch">Save &amp; Update</button>
             </div>
           </div>
@@ -2447,7 +2449,7 @@
           <div class="modal-dialog modal-lg">
             <div class="sb-modal-head">
               <h2 id="gwGrpModalTitle" style="margin:0; font-size:15px;" data-i18n="gw_add_ut_group">+ URLTest Group</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div class="grid-3" style="margin-top:10px;">
               <div class="field"><label class="lbl" data-i18n="gw_grp_tag">Group Tag</label><input type="text" id="gwGrpTag" class="mono" placeholder="auto-hk"></div>
@@ -2504,7 +2506,7 @@
               <div class="field"><label class="lbl" data-i18n="gw_grp_final">Empty-group fallback (final)</label><input type="text" id="gwGrpFinal" class="mono" placeholder="direct / block / node tag" maxlength="64"></div>
             </div>
             <div class="row" style="justify-content:flex-end; gap:8px;">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
               <button type="button" class="btn btn-primary btn-sm" id="btnSaveGwGroup" data-i18n="vm_nic_confirm">Confirm</button>
             </div>
           </div>
@@ -2515,7 +2517,7 @@
           <div class="modal-dialog modal-lg">
             <div class="sb-modal-head">
               <h2 id="sbOutModalTitle" style="margin:0; font-size:15px;" data-i18n="gw_add_node">+ Manual Node</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div class="grid-3" style="margin-top:10px;">
               <div class="field"><label class="lbl" data-i18n="sb_col_type">Protocol</label>
@@ -2588,7 +2590,7 @@
               <textarea id="sbOutExtra" class="xml-editor" style="min-height:68px;" placeholder='{}'></textarea>
             </div>
             <div class="row" style="justify-content:flex-end; gap:8px;">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
               <button type="button" class="btn btn-primary btn-sm" id="btnSaveSbOut" data-i18n="vm_nic_confirm">Confirm</button>
             </div>
           </div>
@@ -2599,7 +2601,7 @@
           <div class="modal-dialog modal-lg">
             <div class="sb-modal-head">
               <h2 style="margin:0; font-size:15px;" data-i18n="sb_import_title">Import Share Links or Subscription</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div id="sbImportMsg" class="alert" style="margin:8px 0;"></div>
             <div class="field" style="margin-top:8px;">
@@ -2614,7 +2616,7 @@
               <textarea id="sbImportText" class="xml-editor" style="min-height:150px;" placeholder="anytls://...&#10;shadowtls://...&#10;mirage://...&#10;vless://...&#10;hy2://..."></textarea>
             </div>
             <div class="row" style="justify-content:flex-end; gap:8px;">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
               <button type="button" class="btn btn-primary btn-sm" id="btnSbImportRun" data-i18n="sb_import_btn">Parse &amp; Import</button>
             </div>
           </div>
@@ -2625,12 +2627,12 @@
           <div class="modal-dialog">
             <div class="sb-modal-head">
               <h2 style="margin:0; font-size:15px; color:var(--err-text);" data-i18n="gw_batch_del_title">Confirm Batch Delete Nodes</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div id="gwBatchDelSummary" style="margin:10px 0 8px; font-size:13px;"></div>
             <div class="sub-card" id="gwBatchDelList" style="max-height:180px; overflow:auto; margin-bottom:12px; display:flex; flex-wrap:wrap; gap:6px; padding:8px;"></div>
             <div class="row" style="justify-content:flex-end; gap:8px;">
-              <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
               <button type="button" class="btn btn-danger btn-sm" id="btnConfirmGwBatchDel" data-i18n="gw_batch_del_confirm">Confirm Delete</button>
             </div>
           </div>
@@ -2641,7 +2643,7 @@
           <div class="modal-dialog route-modal-dialog">
             <div class="route-modal-head">
               <h2 id="sbRuleModalTitle" style="margin:0; font-size:15px;" data-i18n="sb_add_rule">+ Add Rule</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
 
             <div class="route-modal-actionbar">
@@ -2780,7 +2782,7 @@
             <div class="route-modal-foot">
               <div class="route-summary-chips" id="sbRuleSumChips"></div>
               <div class="row route-foot-btns" style="gap:8px; flex-shrink:0;">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btnSaveSbRule" data-i18n="vm_nic_confirm">Confirm</button>
               </div>
             </div>
@@ -2793,7 +2795,7 @@
           <div class="modal-dialog modal-lg">
             <div class="sb-modal-head">
               <h2 style="margin:0; font-size:15px;" id="mrNodeModalTitle" data-i18n="mr_node_modal">Mirage-rs Node</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div class="grid-3">
               <div class="field"><label class="lbl">Tag</label><input type="text" id="mrNodeTag" class="mono" placeholder="mirage-hk-01"></div>
@@ -2841,7 +2843,7 @@
             </div>
             <div id="mrNodeModalErr" class="alert err" style="margin-top:8px;"></div>
             <div class="sb-modal-foot">
-              <button type="button" class="btn btn-secondary" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+              <button type="button" class="btn btn-secondary" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
               <button type="button" class="btn btn-primary" id="btnSaveMrNode" data-i18n="gw_btn_save">Save</button>
             </div>
           </div>
@@ -2852,7 +2854,7 @@
           <div class="modal-dialog route-modal-dialog">
             <div class="route-modal-head">
               <h2 style="margin:0; font-size:15px;" id="mrRuleModalTitle" data-i18n="mr_route_modal">Mirage-rs Routing Rule</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div class="route-modal-actionbar">
               <div class="field">
@@ -2949,7 +2951,7 @@
             <div class="route-modal-foot">
               <div class="route-summary-chips" id="mrRuleSumChips"></div>
               <div class="route-foot-actions">
-                <button type="button" class="btn btn-secondary" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-secondary" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
                 <button type="button" class="btn btn-primary" id="btnSaveMrRule" data-i18n="gw_btn_save">Save</button>
               </div>
             </div>
@@ -2966,7 +2968,7 @@
                   <button type="button" class="nft-seg-btn" id="btnRsModeManual" data-i18n="rs_mode_manual">Manual URL</button>
                 </div>
               </div>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
 
             <!-- Pane 1: GitHub Repository Browser & Keyword Search -->
@@ -3015,7 +3017,7 @@
                   <select id="sbRsAutoRuleOut" class="ctrl-sm" style="width:auto; min-width:155px;"></select>
                 </div>
                 <div class="row" style="gap:8px;">
-                  <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+                  <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
                   <button type="button" class="btn btn-primary btn-sm" id="btnRsAddSelected" data-i18n="rs_add_selected">Add Selected (0)</button>
                 </div>
               </div>
@@ -3036,7 +3038,7 @@
                 <div class="field"><label class="lbl">Update Interval</label><input type="text" id="sbRsInterval" value="1d" placeholder="1d"></div>
               </div>
               <div class="row" style="justify-content:flex-end; gap:8px; margin-top:10px;">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btnSaveSbRs" data-i18n="vm_nic_confirm">Confirm</button>
               </div>
             </div>
@@ -3047,7 +3049,7 @@
           <div class="modal-dialog modal-lg" style="max-width:780px;">
             <div class="sb-modal-head">
               <h2 style="margin:0; font-size:15px;" id="srModalTitle" data-i18n="sr_modal_title">Edit Routing Rule</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div class="modal-body">
               <div class="grid-2" style="margin-bottom:10px;">
@@ -3087,7 +3089,7 @@
                 </div>
               </div>
               <div class="row" style="justify-content:flex-end; gap:8px;">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btnSrSaveModal" data-i18n="sr_modal_save">Save Rule</button>
               </div>
             </div>
@@ -3099,7 +3101,7 @@
           <div class="modal-dialog" style="max-width:460px;">
             <div class="sb-modal-head">
               <h2 style="margin:0; font-size:15px;" data-i18n="gw_dev_alias_title">Device Alias</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div class="modal-body">
               <div class="field" style="margin:0 0 10px;">
@@ -3116,7 +3118,7 @@
               </div>
               <p class="muted" style="margin:0 0 12px; font-size:12px;" data-i18n="gw_dev_alias_del_hint">Empty alias removes it on save.</p>
               <div class="row" style="gap:6px; justify-content:flex-end;">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="btn_cancel">Cancel</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btnSaveDevAlias" data-i18n="gw_dev_alias_save">Save Alias</button>
               </div>
             </div>
@@ -3128,7 +3130,7 @@
           <div class="modal-dialog" style="max-width:560px;">
             <div class="sb-modal-head">
               <h2 style="margin:0; font-size:15px;" data-i18n="sr_dev_modal_title">Device Routing Override</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div class="modal-body">
               <div class="field" style="margin:0 0 10px;">
@@ -3164,7 +3166,7 @@
               </div>
               <label class="check-row" style="margin:0 0 12px;"><input type="checkbox" id="srDevEnabled" checked><span data-i18n="sr_col_on">Enabled</span></label>
               <div class="row" style="gap:6px; justify-content:flex-end;">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="btn_cancel">Cancel</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btnSaveSrDevice" data-i18n="sr_dev_save">Save Override</button>
               </div>
             </div>
@@ -3178,7 +3180,7 @@
               <h2 style="margin:0; font-size:15px;" id="ssLogsModalTitle" data-i18n="ss_logs_title">Smart Select Decision Logs</h2>
               <div class="row" style="gap:6px;">
                 <button type="button" class="btn btn-secondary btn-sm" id="btnSsLogsRefresh" data-i18n="btn_refresh">Refresh</button>
-                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
               </div>
             </div>
             <div class="modal-body">
@@ -3331,7 +3333,7 @@
             <div class="modal-dialog">
               <div class="sb-modal-head">
                 <h2 id="modalVmNicTitle" style="margin:0; font-size:15px;" data-i18n="vm_modal_nic_title">Add Virtual NIC</h2>
-                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
               </div>
               <div class="grid-2" style="margin-top:10px;">
                 <div class="field">
@@ -3367,7 +3369,7 @@
                 </div>
               </div>
               <div class="row" style="justify-content:flex-end; gap:8px; margin-top:12px;">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btnConfirmVmNic" data-i18n="vm_nic_confirm">Confirm</button>
               </div>
             </div>
@@ -3380,13 +3382,13 @@
                 <h2 style="margin:0; font-size:15px;" data-i18n="vm_modal_pci_title">Select Passthrough-Eligible Hardware</h2>
                 <div class="row" style="gap:6px;">
                   <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshPciPicker" data-i18n="btn_refresh">Refresh</button>
-                  <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+                  <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
                 </div>
               </div>
               <div id="vmPciPickerMsg" class="alert" style="margin:8px 0;"></div>
               <div id="vmPciPickerList" style="max-height:380px; overflow:auto; margin-top:8px;"></div>
               <div class="row" style="justify-content:flex-end; gap:8px; margin-top:12px;">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="fw_btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="fw_btn_cancel">Cancel</button>
                 <button type="button" class="btn btn-primary btn-sm" id="btnConfirmVmPci" data-i18n="vm_pci_confirm">Apply Selection</button>
               </div>
             </div>
@@ -3613,7 +3615,7 @@
             <div class="modal-dialog" style="max-width:520px;">
               <div class="sb-modal-head">
                 <h2 style="margin:0; font-size:15px;" data-i18n="export_modal_title">Export Backup Package</h2>
-                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+                <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
               </div>
               <p class="muted" style="margin:10px 0;" data-i18n="export_modal_desc"></p>
               <p class="muted" style="margin:0 0 10px; color:var(--warn-text);" data-i18n="export_sensitive_warn"></p>
@@ -3852,6 +3854,98 @@
           </div>
         </section>
 
+        <!-- M2: Proactive alert push (webhook / Telegram) -->
+        <div class="card" id="alertsCard">
+          <div class="card-head">
+            <div class="row" style="gap:8px;">
+              <h2 data-i18n="al_title">Proactive Alert Push</h2>
+              <span class="badge warn" id="alStateBadge">disabled</span>
+            </div>
+            <div class="row" style="gap:6px;">
+              <button type="button" class="btn btn-secondary btn-sm" id="btnAlTest" data-i18n="al_test_btn">Send Test Alert</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btnAlSave" data-i18n="al_save_btn">Save Settings</button>
+            </div>
+          </div>
+
+          <div class="sub-card" style="margin-bottom:10px;">
+            <div class="row" style="gap:16px; flex-wrap:wrap; align-items:center;">
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="alEnabled"><span data-i18n="al_enable">Enable proactive alerts</span></label>
+              <label class="row" style="gap:6px; margin:0; align-items:center;"><span data-i18n="al_cooldown">Cooldown (sec)</span><input type="number" id="alCooldown" min="30" max="86400" value="300" style="width:110px;"></label>
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="alClearSecrets"><span data-i18n="al_clear_secrets">Clear saved secrets on save</span></label>
+            </div>
+            <div class="row" style="gap:14px; flex-wrap:wrap; margin-top:10px; align-items:center;">
+              <span class="muted" style="font-size:12px;" data-i18n="al_events">Alert events</span>
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="alEvWd" checked><span data-i18n="al_ev_wd">Watchdog reset reboot</span></label>
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="alEvOta" checked><span data-i18n="al_ev_ota">OTA auto-rollback</span></label>
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="alEvBackup" checked><span data-i18n="al_ev_backup">Remote backup failure</span></label>
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="alEvNodes" checked><span data-i18n="al_ev_nodes">All nodes offline</span></label>
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="alEvBird" checked><span data-i18n="al_ev_bird">BIRD dataplane fail-open</span></label>
+            </div>
+          </div>
+
+          <div class="sub-card" style="margin-bottom:10px;">
+            <div class="row-between" style="margin-bottom:8px;">
+              <h3 style="margin:0; font-size:14px;" data-i18n="al_wh_title">Webhook</h3>
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="alWhEnabled"><span data-i18n="al_wh_enable">Enable</span></label>
+            </div>
+            <div class="field">
+              <label class="lbl" data-i18n="al_wh_url">Webhook URL</label>
+              <input type="text" id="alWhUrl" class="mono" autocomplete="off" placeholder="https://hooks.example.com/alerts">
+            </div>
+            <div class="grid-3">
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="al_wh_secret">Signing Secret</label>
+                <input type="password" id="alWhSecret" class="mono" autocomplete="new-password">
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="al_wh_hdr_name">Custom Header Name</label>
+                <input type="text" id="alWhHdrName" class="mono" autocomplete="off">
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="al_wh_hdr_val">Custom Header Value</label>
+                <input type="password" id="alWhHdrVal" class="mono" autocomplete="new-password">
+              </div>
+            </div>
+            <label class="check-row" style="margin:10px 0 0;"><input type="checkbox" id="alWhTls" checked><span data-i18n="al_wh_tls">Verify TLS certificate</span></label>
+          </div>
+
+          <div class="sub-card" style="margin-bottom:10px;">
+            <div class="row-between" style="margin-bottom:8px;">
+              <h3 style="margin:0; font-size:14px;" data-i18n="al_tg_title">Telegram</h3>
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="alTgEnabled"><span data-i18n="al_tg_enable">Enable</span></label>
+            </div>
+            <div class="grid-2">
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="al_tg_token">Bot Token</label>
+                <input type="password" id="alTgToken" class="mono" autocomplete="new-password">
+              </div>
+              <div class="field" style="margin:0;">
+                <label class="lbl" data-i18n="al_tg_chat">Chat ID</label>
+                <input type="text" id="alTgChatId" class="mono" autocomplete="off">
+              </div>
+            </div>
+            <div class="field" style="margin-bottom:0;">
+              <label class="lbl" data-i18n="al_tg_api">API Base</label>
+              <input type="text" id="alTgApiBase" class="mono" autocomplete="off" placeholder="https://api.telegram.org">
+            </div>
+          </div>
+
+          <div id="alMsg" class="alert" role="status" aria-live="polite"></div>
+
+          <h3 style="margin:14px 0 8px; font-size:14px;" data-i18n="al_hist_title">Recent Alerts</h3>
+          <div class="table-wrap">
+            <table class="resp">
+              <thead><tr>
+                <th data-i18n="al_hist_col_time">Time (UTC)</th>
+                <th data-i18n="al_hist_col_event">Event</th>
+                <th data-i18n="al_hist_col_severity">Severity</th>
+                <th data-i18n="al_hist_col_status">Delivery</th>
+              </tr></thead>
+              <tbody id="alHistTbody"></tbody>
+            </table>
+          </div>
+        </div>
+
         <section class="card">
           <div class="card-head">
             <h2 data-i18n="sys_images_title">Tier 3 VM Disk Images (/run/vm &amp; USB /v2/images)</h2>
@@ -3969,7 +4063,7 @@
           <div class="modal-dialog" style="max-width:460px;">
             <div class="modal-head">
               <h2 data-i18n="reset_modal_title">Confirm Factory Reset (firstboot)</h2>
-              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+              <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
             </div>
             <div class="modal-body">
               <p class="muted" style="margin:0 0 12px;" data-i18n="reset_modal_warn"></p>
@@ -3982,7 +4076,7 @@
               </div>
               <div id="factoryResetModalMsg" class="alert" role="status" aria-live="polite"></div>
               <div class="row-between" style="margin-top:12px;">
-                <button type="button" class="btn btn-secondary btn-sm" onclick="window._closeAllModals()" data-i18n="btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="btn_cancel">Cancel</button>
                 <button type="button" class="btn btn-danger btn-sm" id="btnConfirmFactoryReset" data-i18n="reset_modal_confirm">Confirm Factory Reset</button>
               </div>
             </div>
@@ -4188,7 +4282,7 @@
   <div class="modal-dialog" style="max-width:460px;">
     <div class="modal-head">
       <h2 id="modalConfirmTitle">Confirm</h2>
-      <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" onclick="window._closeAllModals()">✕</button>
+      <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
     </div>
     <div class="modal-body">
       <p id="modalConfirmMsg" class="confirm-msg"></p>
@@ -4209,6 +4303,18 @@
 <script src="/static/xterm/xterm.js"></script>
 <script src="/static/xterm/xterm-addon-fit.js"></script>
 <script src="/static/i18n.js"></script>
-<script src="/static/app.js"></script>
+<!-- M5b: modular frontend (classic scripts, zero bundler, CSP script-src 'self').
+     Load order is dependency-driven: core first (shared state, helpers and the
+     unified data-action/data-change delegation), one module per tab, bootstrap
+     last (startup entry point, runs after every module's functions exist). -->
+<script src="/static/js/core.js"></script>
+<script src="/static/js/tab-overview.js"></script>
+<script src="/static/js/tab-network.js"></script>
+<script src="/static/js/tab-firewall.js"></script>
+<script src="/static/js/tab-gateway.js"></script>
+<script src="/static/js/tab-vms.js"></script>
+<script src="/static/js/tab-diag.js"></script>
+<script src="/static/js/tab-system.js"></script>
+<script src="/static/js/bootstrap.js"></script>
 </body>
 </html>

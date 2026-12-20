@@ -1224,12 +1224,11 @@ def configure_vfio_binding(bdfs, active_host_ip: str = ""):
             elif nic.get("role") == "vfio-passthrough":
                 nic["role"] = "unassigned"
         cfg["extra_vfio_bdfs"] = sorted(b for b in clean_bdfs if b not in known_nic_bdfs)
-        network_mgr.APP_CONF_DIR.mkdir(parents=True, exist_ok=True)
-        try:
-            norm = network_mgr.validate_and_normalize(cfg, active_host_ip=active_host_ip)
-            network_mgr._write_networkd_files(norm)
-        except Exception:
-            network_mgr.NET_JSON.write_text(json.dumps(cfg, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        # Audit A-20: no silent fallback — if the mutated config fails
+        # validation, raise (ValueError) instead of persisting the raw,
+        # un-normalized network.json with a non-atomic write_text().
+        norm = network_mgr.validate_and_normalize(cfg, active_host_ip=active_host_ip)
+        network_mgr._write_networkd_files(norm)
 
     # Release unchecked devices back to host driver
     for bdf in removed_bdfs:

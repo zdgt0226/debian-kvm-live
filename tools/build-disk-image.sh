@@ -16,6 +16,11 @@ CHROOT_DIR="${CHROOT_DIR:-${REPO_ROOT}/chroot}"
 OUT_DIR="${OUT_DIR:-${REPO_ROOT}}"
 P2_SIZE_MIB="${P2_SIZE_MIB:-2048}"
 P3_SIZE_MIB="${P3_SIZE_MIB:-64}"
+# Audit B-10/B-11: single canonical source of the bootloader/layout contract
+# (AGENTS.md: any GPT-layout / P2-convention / grubenv-field breaking change
+# MUST bump this together with ota_mgr.CURRENT_LAYOUT_VERSION — the release
+# gate tools/verify-release.sh cross-checks both values).
+LAYOUT_VERSION="${LAYOUT_VERSION:-1}"
 KARGS="${KARGS:-boot=live components toram rootdelay=5 intel_iommu=on amd_iommu=on iommu=pt live-config.nocomponents=hostname,openssh-server quiet}"
 
 if [ "${EUID}" -ne 0 ]; then
@@ -23,7 +28,7 @@ if [ "${EUID}" -ne 0 ]; then
     exit 1
 fi
 
-for req in sgdisk mkfs.vfat mkfs.ext4 grub-mkimage grub-editenv losetup gzip sha256sum; do
+for req in sgdisk mkfs.vfat mkfs.ext4 grub-mkimage grub-editenv losetup gzip sha256sum python3; do
     if ! command -v "${req}" >/dev/null 2>&1; then
         echo "[build-disk-image][ERROR] Missing required host tool: ${req}" >&2
         exit 1
@@ -228,7 +233,7 @@ EOF
 if [ -f "${CHROOT_DIR}/etc/appliance/build-info.json" ]; then
     cp "${CHROOT_DIR}/etc/appliance/build-info.json" "${SLOT_A}/build-info.json"
     if ! grep -q '"layout_version"' "${SLOT_A}/build-info.json"; then
-        sed -i '0,/{/s/{/{\n  "layout_version": 1,/' "${SLOT_A}/build-info.json"
+        sed -i "0,/{/s/{/{\\n  \"layout_version\": ${LAYOUT_VERSION},/" "${SLOT_A}/build-info.json"
     fi
 else
     KVER="$(ls -1 "${CHROOT_DIR}/lib/modules" 2>/dev/null | head -n1 || echo 'unknown')"
@@ -236,7 +241,7 @@ else
     cat > "${SLOT_A}/build-info.json" <<EOF
 {
   "version": "${VERSION}",
-  "layout_version": 1,
+  "layout_version": ${LAYOUT_VERSION},
   "signed": ${SIGNED_JSON0},
   "built_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
   "kernel": "${KVER}"
@@ -255,7 +260,10 @@ VLI_SHA="$(sha256sum "${VMLINUZ}" | awk '{print $1}')"
 IRD_SHA="$(sha256sum "${INITRD}" | awk '{print $1}')"
 if [ "${OTA_SIGNED}" = "1" ]; then SIGNED_JSON="true"; else SIGNED_JSON="false"; fi
 if command -v python3 >/dev/null 2>&1; then
-    python3 - "${SLOT_A}/build-info.json" <<PYEOF || true
+    # Audit B-11: no `|| true` — python3 is a hard build dependency now, so a
+    # metadata backfill failure must fail the build instead of shipping a slot
+    # whose build-info.json lacks the live-artifact checksums.
+    python3 - "${SLOT_A}/build-info.json" <<PYEOF
 import json, sys
 p = sys.argv[1]
 try:

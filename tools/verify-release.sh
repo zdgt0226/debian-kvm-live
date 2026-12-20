@@ -40,17 +40,26 @@ if [ -n "${PYC_FOUND}" ]; then
 fi
 ok "Zero .pyc / __pycache__ in config/includes.chroot/"
 
-# 3. Pure Unix LF endings on all executable scripts
+# 3. Pure Unix LF endings on ALL non-binary text files (audit B-10: extended
+#    from executable-only to every file under auto / config/hooks /
+#    config/includes.chroot / tools / tests / docs — a stray CRLF in a config
+#    include, hook, doc or test breaks shell hooks and diff hygiene just the
+#    same). Known binary payloads are skipped by extension.
 CR_FILES=()
 while IFS= read -r -d '' f; do
+    case "${f}" in
+        *.o|*.a|*.png|*.ico|*.woff|*.woff2|*.ttf|*.gz|*.tgz|*.xz|*.bz2|*.zst|*.jpg|*.jpeg|*.gif|*.webp|*.svg|*.pdf|*.zip|*.img|*.iso|*.bin|*.so|*.so.*|*.efi|*.pyc)
+            continue
+            ;;
+    esac
     if LC_ALL=C grep -q $'\r' "$f"; then
         CR_FILES+=("$f")
     fi
-done < <(find auto config/hooks config/includes.chroot/usr/local/sbin config/includes.chroot/etc/initramfs-tools tools -type f -perm /111 -print0 2>/dev/null)
+done < <(find auto config/hooks config/includes.chroot tools tests docs -type f -print0 2>/dev/null)
 if [ "${#CR_FILES[@]}" -gt 0 ]; then
-    fail "CRLF detected in executable script(s): ${CR_FILES[*]}"
+    fail "CRLF detected in text file(s): ${CR_FILES[*]}"
 fi
-ok "Pure LF line endings on executable scripts"
+ok "Pure LF line endings on all non-binary text files"
 
 # 3b. Every executable script carries a shebang (audit F-01/F-16/R-10: a lost
 # shebang silently breaks service startup AND excludes the file from every
@@ -93,8 +102,18 @@ ok "Shell syntax checks (sh -n / bash -n) passed"
 
 # 5. JS syntax check (when node is installed)
 if command -v node >/dev/null 2>&1; then
-    node --check config/includes.chroot/usr/local/share/appliance-web/app.js || fail "node --check failed on app.js"
     node --check config/includes.chroot/usr/local/share/appliance-web/i18n.js || fail "node --check failed on i18n.js"
+    # M5b: the frontend is split into js/*.js classic-script modules (the
+    # monolithic app.js is gone). `node --check` only validates its first
+    # file argument, so every module is checked individually; an empty js/
+    # directory means the split was lost and must fail the gate.
+    shopt -s nullglob
+    JS_MODULES=(config/includes.chroot/usr/local/share/appliance-web/js/*.js)
+    shopt -u nullglob
+    [ "${#JS_MODULES[@]}" -gt 0 ] || fail "no js/*.js modules found under appliance-web (M5b split missing?)"
+    for f in "${JS_MODULES[@]}"; do
+        node --check "$f" || fail "node --check failed on $f"
+    done
     ok "JavaScript syntax checks (node --check) passed"
 else
     echo "[SKIP] node not installed; skipping node --check"
@@ -103,7 +122,7 @@ fi
 # 5b. No hardcoded appliance version in web assets (single source: /etc/appliance/version)
 WEB_VER="$(tr -d '[:space:]' < config/includes.chroot/etc/appliance/version 2>/dev/null || true)"
 if [ -n "${WEB_VER}" ]; then
-    VER_HITS="$(grep -l "${WEB_VER}" config/includes.chroot/usr/local/share/appliance-web/index.html config/includes.chroot/usr/local/share/appliance-web/i18n.js config/includes.chroot/usr/local/share/appliance-web/app.js 2>/dev/null || true)"
+    VER_HITS="$(grep -l "${WEB_VER}" config/includes.chroot/usr/local/share/appliance-web/index.html config/includes.chroot/usr/local/share/appliance-web/i18n.js config/includes.chroot/usr/local/share/appliance-web/js/*.js 2>/dev/null || true)"
     if [ -n "${VER_HITS}" ]; then
         fail "Hardcoded version ${WEB_VER} found in web assets (must be injected at runtime from /api):\n${VER_HITS}"
     fi
@@ -137,6 +156,21 @@ OTA_PUBKEY="config/includes.chroot/usr/share/appliance/ota-pubkey.pem"
 [ -s "${OTA_PUBKEY}" ] || fail "OTA embedded public key is empty: ${OTA_PUBKEY}"
 openssl pkey -pubin -in "${OTA_PUBKEY}" -noout >/dev/null 2>&1 || fail "Invalid OTA embedded public key (openssl pkey -pubin rejected it): ${OTA_PUBKEY}"
 ok "OTA embedded public key present and valid"
+
+# 5e. Audit B-10 (layout_version contract): tools/build-disk-image.sh and the
+# runtime OTA guard must agree on layout_version — a layout-breaking change
+# that bumps only one side could brick machines running the older bootloader
+# layout. Both values are gated in pre-build AND full mode.
+BDI_LAYOUT_LINE="$(grep -E '^LAYOUT_VERSION=' tools/build-disk-image.sh | head -n1)"
+BDI_LAYOUT="$(printf '%s' "${BDI_LAYOUT_LINE}" | grep -oE '[0-9]+' | head -n1)"
+OTA_LAYOUT="$(sed -n 's/^CURRENT_LAYOUT_VERSION = \([0-9][0-9]*\).*/\1/p' config/includes.chroot/usr/local/lib/appliance-web/ota_mgr.py | head -n1)"
+if [ -z "${BDI_LAYOUT}" ] || [ -z "${OTA_LAYOUT}" ]; then
+    fail "Cannot parse layout_version (build-disk-image.sh='${BDI_LAYOUT}' ota_mgr.py='${OTA_LAYOUT}')"
+fi
+if [ "${BDI_LAYOUT}" != "${OTA_LAYOUT}" ]; then
+    fail "layout_version mismatch: build-disk-image.sh LAYOUT_VERSION=${BDI_LAYOUT} vs ota_mgr.py CURRENT_LAYOUT_VERSION=${OTA_LAYOUT} — bump both together (AGENTS.md bootloader-freeze contract)"
+fi
+ok "layout_version contract aligned (v${OTA_LAYOUT}: build-disk-image.sh <-> ota_mgr.py)"
 
 # Full-mode extra: if a release build-info.json exists, require signed=true
 if [ "${PRE_BUILD}" -eq 0 ] && [ -f "build-info.json" ]; then

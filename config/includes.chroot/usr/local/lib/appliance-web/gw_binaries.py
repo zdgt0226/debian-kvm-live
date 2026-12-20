@@ -10,8 +10,10 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -38,6 +40,96 @@ GITHUB_RELEASES_API = {
     "mirage-rs": "https://api.github.com/repos/zdgt0226/Mirage-rs/releases?per_page=15",
 }
 
+# cgroup v2 charges tmpfs (shmem) pages written by a process to that process's
+# cgroup. Inside appliance-web.service (MemoryMax=192M, PrivateTmp=yes) a ~70 MiB
+# engine binary would blow the memory limit, so heavy extraction/install work is
+# re-spawned in a transient systemd unit whose shmem is accounted elsewhere.
+# These module-level paths exist so unit tests can point them at fakes.
+_SELF_CGROUP_PATH = Path("/proc/self/cgroup")
+_SYSTEMD_SYSTEM_DIR = Path("/run/systemd/system")
+
+def _should_isolate_cgroup() -> bool:
+    """True only when this process runs inside appliance-web.service AND systemd-run
+    can spawn a transient cgroup for heavy binary work.
+
+    Returns False for the `APPLIANCE_BIN_ISOLATED=1` child, CLI/unit-test contexts
+    and any non-appliance-web cgroup, so in-process behaviour stays unchanged.
+    """
+    if os.environ.get("APPLIANCE_BIN_ISOLATED") == "1":
+        return False
+    if not _SYSTEMD_SYSTEM_DIR.is_dir():
+        return False
+    if shutil.which("systemd-run") is None:
+        return False
+    try:
+        cg = _SELF_CGROUP_PATH.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return "appliance-web.service" in cg
+
+def _run_isolated_cli(mode: str, payload: dict, stdin_file=None, timeout: int = 180) -> dict:
+    """Re-run this module inside a transient systemd unit (own cgroup) so large
+    tmpfs shmem writes are accounted to the unit instead of appliance-web.service.
+
+    The child prints exactly one JSON object to stdout; a non-zero exit or an
+    {"ok": false} payload is re-raised here, restoring ValueError when the child
+    reported error_type == "ValueError" (RuntimeError otherwise).
+    """
+    here = Path(__file__).resolve()
+    unit = f"appliance-bin-{mode}-{int(time.time() * 1000)}"
+    cmd = [
+        "systemd-run", "--quiet", "--wait", "--collect", "--pipe",
+        f"--unit={unit}",
+        "--setenv=APPLIANCE_BIN_ISOLATED=1",
+        f"--setenv=PYTHONPATH={here.parent}",
+        "/usr/bin/python3", "-B", str(here),
+        "--isolated-op", mode,
+        "--payload-json", json.dumps(payload, ensure_ascii=False),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            stdin=stdin_file if stdin_file is not None else subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        # A-17: systemd-run --wait was killed by our timeout, but the transient
+        # unit may still be running the download/extract — stop it explicitly so
+        # no orphan appliance-bin-* unit lingers (holding staging files / RAM).
+        try:
+            subprocess.run(["systemctl", "stop", unit], capture_output=True, text=True, timeout=10)
+        except Exception:
+            pass
+        raise RuntimeError(f"Engine installation timed out after {timeout}s.")
+    out = (proc.stdout or b"").decode("utf-8", errors="replace").strip()
+    err_out = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+    result = {}
+    if out:
+        try:
+            parsed = json.loads(out)
+            if isinstance(parsed, dict):
+                result = parsed
+        except ValueError:
+            result = {}
+    if proc.returncode == 0 and result.get("ok") is True:
+        return result
+    err_type = str(result.get("error_type") or "RuntimeError")
+    err_msg = str(result.get("error") or out or err_out or f"isolated '{mode}' install failed (exit {proc.returncode})")
+    if err_type == "ValueError":
+        raise ValueError(err_msg)
+    raise RuntimeError(err_msg)
+
+def _stage_dir_for(engine: str) -> Path:
+    """Directory for the extracted-ELF staging file: prefer the final target
+    directory (/usr/local/bin) so installation can be a zero-copy os.replace
+    (no second ~70 MiB tmpfs copy); fall back to /tmp when not writable."""
+    target = SINGBOX_LOCAL_BIN if engine == "sing-box" else MIRAGE_BIN
+    d = target.parent
+    if d.is_dir() and os.access(str(d), os.W_OK):
+        return d
+    return Path("/tmp")
+
 def resolve_engine_bin(engine: str) -> Path:
     if engine == "sing-box":
         if SINGBOX_LOCAL_BIN.is_file():
@@ -58,7 +150,9 @@ def get_binary_info(engine: str) -> dict:
         try:
             size = bin_path.stat().st_size
             cmd = [str(bin_path), "version"] if engine == "sing-box" else [str(bin_path), "--version"]
-            r = gw_common._run(cmd, timeout=5)
+            # A-18: probe through the dropped-privilege runner — never execute a
+            # (possibly user-uploaded) engine binary as root just to read $version.
+            r = _run_dropped(cmd, timeout=5)
             if r.returncode == 0 and r.stdout.strip():
                 version = r.stdout.strip().splitlines()[0].strip()
         except Exception:
@@ -340,10 +434,22 @@ def _install_validated_binary_file(engine: str, tmp_p: Path, persist_usb: bool =
     if was_active:
         gw_common._run(["systemctl", "stop", f"{engine}.service"], timeout=20)
 
-    staging = target.with_suffix(".new")
-    shutil.copy2(tmp_p, staging)
-    os.chmod(staging, 0o755)
-    os.replace(staging, target)
+    if tmp_p.parent == target.parent:
+        # Same directory/filesystem: atomic zero-copy replace — never stage a
+        # second ~70 MiB copy (shmem double-charge) of the engine ELF.
+        os.chmod(tmp_p, 0o755)
+        os.replace(tmp_p, target)
+    else:
+        staging = target.with_suffix(".new")
+        try:
+            shutil.copy2(tmp_p, staging)
+            os.chmod(staging, 0o755)
+            os.replace(staging, target)
+        except Exception:
+            # Never leave a stale .new copy behind: it would permanently occupy
+            # ~70 MiB of tmpfs shmem.
+            staging.unlink(missing_ok=True)
+            raise
 
     usb_note = ""
     if persist_usb:
@@ -431,6 +537,14 @@ def _verify_upstream_sha256(file_path: Path, asset_name: str, checksum_url: str,
 def install_engine_from_github(engine: str = "sing-box", version: str = "latest", mirror_prefix: str = "", persist_usb: bool = True, allow_unverified: bool = False) -> dict:
     if engine not in ("sing-box", "mirage-rs"):
         raise ValueError(f"Unsupported engine: {engine}")
+    if _should_isolate_cgroup():
+        return _run_isolated_cli("github", {
+            "engine": engine,
+            "version": version,
+            "mirror_prefix": mirror_prefix,
+            "persist_usb": persist_usb,
+            "allow_unverified": allow_unverified,
+        })
     arch = gw_common._host_go_arch()
     ver = str(version or "latest").strip().lstrip("v")
     dl_url = ""
@@ -468,7 +582,9 @@ def install_engine_from_github(engine: str = "sing-box", version: str = "latest"
 
     req = urllib.request.Request(dl_url, headers={"User-Agent": "Debian-KVM-Appliance-v4"})
     dl_fd, dl_tmp = tempfile.mkstemp(prefix=f"{engine}-dl-", dir="/tmp")
-    elf_fd, elf_tmp = tempfile.mkstemp(prefix=f"{engine}-elf-", dir="/tmp")
+    # Stage the extracted ELF next to the final target so _install_validated_binary_file
+    # can zero-copy os.replace it into place; /tmp fallback when the target dir is unwritable.
+    elf_fd, elf_tmp = tempfile.mkstemp(prefix=f".{engine}-elf-", dir=str(_stage_dir_for(engine)))
     os.close(elf_fd)
     dl_p, elf_p = Path(dl_tmp), Path(elf_tmp)
     try:
@@ -509,7 +625,17 @@ def install_engine_binary_file(engine: str, filename: str, src_path: Path, persi
     """Stream-extract and install an uploaded engine binary/archive directly from disk (no 120 MiB RAM buffer)."""
     if engine not in ("sing-box", "mirage-rs"):
         raise ValueError(f"Unsupported proxy engine: {engine}")
-    elf_fd, elf_tmp = tempfile.mkstemp(prefix=f"{engine}-elf-", dir="/tmp")
+    if _should_isolate_cgroup():
+        # Pipe the uploaded file through stdin into a transient unit: its /tmp is the
+        # host /tmp (crossing appliance-web's PrivateTmp mount namespace) and the final
+        # /usr/local/bin/{engine} tmpfs pages are never charged to appliance-web.service.
+        with open(src_path, "rb") as stdin_file:
+            return _run_isolated_cli("stream-file", {
+                "engine": engine,
+                "filename": filename,
+                "persist_usb": persist_usb,
+            }, stdin_file=stdin_file)
+    elf_fd, elf_tmp = tempfile.mkstemp(prefix=f".{engine}-elf-", dir=str(_stage_dir_for(engine)))
     os.close(elf_fd)
     elf_p = Path(elf_tmp)
     try:
@@ -554,3 +680,74 @@ def uninstall_engine_binary(engine: str, remove_usb: bool = True) -> dict:
         "message": f"Uninstalled {engine} from {target}.{usb_note}",
         "binary": get_binary_info(engine),
     }
+
+def _isolated_op_github(payload: dict) -> dict:
+    return install_engine_from_github(
+        engine=str(payload.get("engine") or "sing-box"),
+        version=str(payload.get("version") or "latest"),
+        mirror_prefix=str(payload.get("mirror_prefix") or ""),
+        persist_usb=bool(payload.get("persist_usb", True)),
+        allow_unverified=bool(payload.get("allow_unverified", False)),
+    )
+
+def _isolated_op_stream_file(payload: dict) -> dict:
+    engine = str(payload.get("engine") or "sing-box")
+    if engine not in ("sing-box", "mirage-rs"):
+        raise ValueError(f"Unsupported proxy engine: {engine}")
+    filename = str(payload.get("filename") or engine)
+    persist_usb = bool(payload.get("persist_usb", True))
+    # The parent (appliance-web.service, PrivateTmp=yes) pipes the uploaded file
+    # through stdin; stage it on the host /tmp visible to this transient unit,
+    # then reuse the regular extract + validated-install pipeline.
+    elf_fd, elf_tmp = tempfile.mkstemp(prefix=f".{engine}-elf-", dir="/tmp")
+    os.close(elf_fd)
+    elf_p = Path(elf_tmp)
+    try:
+        total = 0
+        with elf_p.open("wb") as out_f:
+            while True:
+                chunk = sys.stdin.buffer.read(256 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_BINARY_UPLOAD_BYTES:
+                    raise ValueError(f"Streamed binary exceeds {MAX_BINARY_UPLOAD_BYTES // (1024 * 1024)} MiB cap.")
+                out_f.write(chunk)
+        return install_engine_binary_file(engine, filename, elf_p, persist_usb=persist_usb)
+    finally:
+        elf_p.unlink(missing_ok=True)
+
+def main_isolated(argv: list) -> int:
+    """Entrypoint for the `--isolated-op` child spawned by _run_isolated_cli.
+
+    Prints exactly one JSON object to stdout; exits 0 on success, 1 with an
+    {"ok": false, "error_type": ..., "error": ...} payload on failure.
+    """
+    if len(argv) < 4 or argv[0] != "--isolated-op" or argv[2] != "--payload-json":
+        got = argv[1] if len(argv) > 1 else "?"
+        print(json.dumps({"ok": False, "error_type": "ValueError",
+                          "error": f"usage: --isolated-op <github|stream-file> --payload-json <json> (got {got!r})"}))
+        return 1
+    mode = argv[1]
+    try:
+        payload = json.loads(argv[3])
+        if not isinstance(payload, dict):
+            raise ValueError("payload must be a JSON object")
+    except ValueError as exc:
+        print(json.dumps({"ok": False, "error_type": type(exc).__name__, "error": str(exc)}))
+        return 1
+    try:
+        if mode == "github":
+            res = _isolated_op_github(payload)
+        elif mode == "stream-file":
+            res = _isolated_op_stream_file(payload)
+        else:
+            raise ValueError(f"Unsupported isolated op: {mode!r}")
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error_type": type(exc).__name__, "error": str(exc)}, ensure_ascii=False))
+        return 1
+    print(json.dumps(res, ensure_ascii=False))
+    return 0
+
+if __name__ == "__main__":
+    raise SystemExit(main_isolated(sys.argv[1:]))
