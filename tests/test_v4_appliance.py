@@ -9342,7 +9342,7 @@ class TestDiagHealthAndApiEndpoints(unittest.TestCase):
             self.assertIn("preload-warn-1", by_id)
             self.assertEqual(by_id["preload-warn-1"][0]["severity"], "warn")
             self.assertEqual(by_id["preload-warn-1"][0]["tab"], "system")
-            self.assertEqual(by_id["preload-warn-1"][0]["subtab"], "sys-maint")
+            self.assertEqual(by_id["preload-warn-1"][0]["subtab"], "sys-backup")
             self.assertEqual(by_id["boot-degraded"][0]["severity"], "err")
             self.assertEqual(by_id["boot-degraded"][0]["tab"], "system")
             bird_d = by_id["bird-not-established"][0]
@@ -15152,6 +15152,36 @@ class TestAuditFixBatch2(unittest.TestCase):
         # B-10: gate 3 now scans the whole text tree (incl. tests/docs)
         self.assertIn("find auto config/hooks config/includes.chroot tools tests docs -type f", vsrc)
         self.assertIn("*.woff2", vsrc)  # binary-extension skip list present
+
+    def test_system_backup_and_maintenance_subtabs_split(self):
+        share = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+        html = (share / "index.html").read_text(encoding="utf-8")
+        js = read_frontend_js(share)
+        i18n_src = (share / "i18n.js").read_text(encoding="utf-8")
+        # Both subtabs exist independently inside #tab-system
+        self.assertIn('data-sub="sys-backup" data-i18n="sub_sys_backup"', html)
+        self.assertIn('data-sub="sys-maint" data-i18n="sub_sys_maint"', html)
+        b_start = html.index('<div id="sub-sys-backup">')
+        m_start = html.index('<div id="sub-sys-maint" class="hidden">')
+        o_start = html.index('<div id="sub-sys-ota" class="hidden">')
+        self.assertLess(b_start, m_start)
+        self.assertLess(m_start, o_start)
+        backup_pane = html[b_start:m_start]
+        maint_pane = html[m_start:o_start]
+        # Backup pane owns Tier 1 export/restore, USB history, remote backup, and Tier 3 VM images
+        for token in ('id="unsavedDiffBox"', 'id="usbHistBody"', 'id="rbListBody"', 'id="imgTableBody"'):
+            self.assertIn(token, backup_pane)
+            self.assertNotIn(token, maint_pane)
+        # Maintenance pane owns proactive alerts, SSH/password, USB U3 PM, and reboot/factory-reset
+        for token in ('id="alertsCard"', 'id="sshKeysBody"', 'id="usbPmCard"', 'id="btnReboot"', 'id="modalFactoryReset"'):
+            self.assertIn(token, maint_pane)
+            self.assertNotIn(token, backup_pane)
+        # Independent loaders and i18n keys exist
+        self.assertIn("function loadSystemBackupTab(", js)
+        self.assertIn("function loadSystemMaintTab(", js)
+        self.assertIn('system: ["sys-backup", "sys-maint", "sys-ota", "sys-sysctl"]', js)
+        self.assertIn("sub_sys_backup:", i18n_src)
+        self.assertIn("sub_sys_maint:", i18n_src)
 
 
 if __name__ == "__main__":

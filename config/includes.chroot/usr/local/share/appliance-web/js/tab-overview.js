@@ -33,7 +33,7 @@
       gateway: ["gw-proxy", "gw-simple", "gw-smart", "gw-ss", "gw-bird", "gw-activity"],
       vms: ["vm-list", "vm-create", "vm-pci"],
       console: ["con-logs", "con-log-policy"],
-      system: ["sys-maint", "sys-ota", "sys-sysctl"]
+      system: ["sys-backup", "sys-maint", "sys-ota", "sys-sysctl"]
     };
     (map[group] || []).forEach((s) => $("sub-" + s).classList.toggle("hidden", s !== subId));
     syncUrlHash(group, subId);
@@ -46,7 +46,8 @@
     else if (subId === "gw-ss") { loadSsShare(false); startSsSharePoller(); }
     else if (subId === "gw-bird") { loadGateway(gwProfileDirty); loadBirdBypassOverview(); }
     else if (subId === "gw-activity") { gwConnPaused = false; updateGwConnPauseBtn(); loadGwActivity(); startGwActivityPoller(); }
-    else if (subId === "sys-maint") { refreshOverview(); loadSystemBackupTab(); }
+    else if (subId === "sys-backup") { refreshOverview(); loadSystemBackupTab(); }
+    else if (subId === "sys-maint") { refreshOverview(); loadSystemMaintTab(); }
     else if (subId === "sys-ota") loadOtaTab();
     else if (subId === "sys-sysctl") loadSysctlTab();
     else if (subId === "vm-list") { loadVms(); startVmStatsPoller(); }
@@ -72,7 +73,7 @@
     gateway: ["gw-proxy", "gw-simple", "gw-smart", "gw-ss", "gw-bird", "gw-activity"],
     vms: ["vm-list", "vm-create", "vm-pci"],
     console: ["con-logs", "con-log-policy"],
-    system: ["sys-maint", "sys-ota", "sys-sysctl"]
+    system: ["sys-backup", "sys-maint", "sys-ota", "sys-sysctl"]
   };
   let _suppressHashSync = false;
   function syncUrlHash(tab, sub) {
@@ -719,7 +720,7 @@
       }
       showAlert("globalMsg", "ok", res.output || "Saved /v2/state.tar.gz to USB.");
       refreshOverview();
-      if (activeTab === "system") loadSystemBackupTab();
+      if (activeTab === "system" && activeSub.system === "sys-backup") loadSystemBackupTab();
     } catch (e) { showAlert("globalMsg", "err", e.message); }
     finally { btns.forEach((b) => { b.disabled = false; b.textContent = t("btn_save_usb"); }); }
   }

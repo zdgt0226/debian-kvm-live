@@ -13,7 +13,7 @@
   let appStatus = null;
   let appVersion = "";
   let activeTab = "overview";
-  let activeSub = { netsec: "net-ifaces", gateway: "gw-proxy", vms: "vm-list", console: "con-logs", system: "sys-maint" };
+  let activeSub = { netsec: "net-ifaces", gateway: "gw-proxy", vms: "vm-list", console: "con-logs", system: "sys-backup" };
   let activeFwView = "input";
   let activeDiagTab = "conntrack";
   let diagCtState = null;

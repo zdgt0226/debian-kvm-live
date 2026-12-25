@@ -10,6 +10,17 @@
 
 ---
 
+## 2026-12-25 (拆分「备份恢复」与「系统维护」独立子页，简化系统管理信息架构)
+
+- **原因**：原 `#sub-sys-maint` 将 Tier 1 本地备份、U 盘快照、远端备份、Tier 3 虚拟机镜像、主动告警推送、SSH/密码/公钥、USB U3 休眠与系统重启/恢复出厂共 8 张大卡片堆叠于同一页面，滚动过长且每次切页并发触发 6 路接口请求。
+- **变更**：
+  - `index.html` 与 `i18n.js`：`#tab-system` 子页栏拆分为 `sys-backup`（「备份恢复 / Backup & Restore」，默认激活：Tier 1 导出/恢复、U 盘历史快照、远端配置备份、Tier 3 虚拟机镜像）与 `sys-maint`（「系统维护 / Maintenance」：主动告警推送、SSH 与 Root 密码/公钥、USB 启动盘空闲挂起 U3、重启主机与恢复出厂）四个独立子页（连同 `sys-ota`、`sys-sysctl`）。
+  - `js/core.js`、`js/tab-overview.js`、`js/tab-system.js`：将原 `loadSystemBackupTab()` 拆分为 `loadSystemBackupTab()`（备份/快照/远端/镜像）与 `loadSystemMaintTab()`（告警/SSH 公钥/USB PM），按激活子页按需加载；`web_system.py` 将持久化预加载/降级告警深链指向 `sys-backup`。
+- **关键文件**：`config/includes.chroot/usr/local/share/appliance-web/{index.html,i18n.js,js/core.js,js/tab-overview.js,js/tab-system.js}`、`config/includes.chroot/usr/local/lib/appliance-web/web_system.py`、`tests/test_v4_appliance.py`。
+- **验证**：`tests/test_v4_appliance.py` 新增 `test_system_backup_and_maintenance_subtabs_split` 并同步预加载深链断言；`bash tools/verify-release.sh --pre-build` 全量 356 项单测与所有门禁通过。
+
+---
+
 ## 2026-12-20 (代码审计修复第二批 F2：配置原子写与锁内乐观锁收口、网络细粒度 revision、内存/介质/安全边界加固与发布门禁补盲)
 
 - **原因**：第二批交叉审计发现若干残留缺口：`gw_profile.apply_gateway_profile()` 的 revision 校验与落盘分属两个锁域，check-then-write 非原子（A-03/B-04）；`alerts_mgr` 读-合并-写与 `/run` 状态并发读写无锁保护（DF-04①/A-22/B-07）；`gw_proxy.save_proxy_config()` 无锁且缺 fsync（DF-04②）；`gw_bird` nchnroutes 校验失败回滚用非原子 `write_text`（DF-04③）；`fw_nft`/`fw_rollback`/`fw_routing`/`wg_core`/`network_mgr` 仍存在裸 `write_text` 与 `NFT_CONF` 0755 残留（A-04/A-15/A-16/A-19）；`fw_rollback`/`network_mgr` 回滚先清 pending 再拿配置锁，锁超时即丢失回滚状态（A-16）；网络 UI 5 个细粒度写接口缺 revision 贯通（B-05）；`vm_mgr` VFIO 校验失败时静默落盘未规范化 `network.json`（A-20）；conntrack 全量读入 `/proc` 文件与 sysctl 单键更新抹掉其他持久化调优（A-06/A-07）；OTA 启动分区卸载无 lazy 兜底、staging 空间门限偏低（A-09/A-24）；镜像上传无 socket 超时、访问日志泄漏 `token=`、first-boot 无串行锁（A-08/A-12/A-21）；sshd 指令尾注释/大小写可骗过 `== "no"` 守卫（A-13）；smart-select PID 文件复用可误杀无关进程（B-08）；eBPF reconcile 有序比较导致纯顺序变化触发完整重挂（B-17）；告警卡片缺清除密钥入口、历史徽章 title 误用 `escJsStr`、OTA 降级弹窗未提示重新传输（B-06/B-12/B-14）；发布门禁纯 LF 校验只覆盖可执行脚本、`layout_version` 两侧无一致性门禁（B-10/B-11）。

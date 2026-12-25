@@ -561,13 +561,10 @@
       }
     } catch (e) { showAlert("backupMsg", "err", e.message || "Failed to check unsaved diff."); }
     loadUsbHistory();
-    loadSshKeys();
-    loadUsbPmStatus();
     try {
       const rb = await api("/api/backup/remote");
       renderRemoteBackupOverview(rb, false);
     } catch (e) { showAlert("rbMsg", "err", e.message || "Failed to load remote backup config."); }
-    loadAlertsOverview();
     try {
       const vd = await api("/api/vms/list");
       const imgs = vd.templates || [];
@@ -582,6 +579,11 @@
         </tr>
       `).join("") : '<tr><td colspan="4" class="muted">No VM disk images currently in /run/vm.</td></tr>';
     } catch (e) { showAlert("imgMsg", "err", e.message || "Failed to load VM disk images."); }
+  }
+  function loadSystemMaintTab() {
+    loadAlertsOverview();
+    loadSshKeys();
+    loadUsbPmStatus();
   }
   $("btnRefreshDiff").addEventListener("click", loadSystemBackupTab);
   $("btnRefreshImages").addEventListener("click", loadSystemBackupTab);

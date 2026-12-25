@@ -3580,12 +3580,13 @@
       <!-- ==================== 6. BACKUP & SYSTEM ==================== -->
       <div id="tab-system" class="hidden">
         <div class="subtabs" data-group="system">
-          <button type="button" class="subtab active" data-sub="sys-maint" data-i18n="sub_sys_maint">Backup &amp; Maintenance</button>
+          <button type="button" class="subtab active" data-sub="sys-backup" data-i18n="sub_sys_backup">Backup &amp; Restore</button>
+          <button type="button" class="subtab" data-sub="sys-maint" data-i18n="sub_sys_maint">Maintenance</button>
           <button type="button" class="subtab" data-sub="sys-ota" data-i18n="sub_sys_ota">System Upgrade (OTA)</button>
           <button type="button" class="subtab" data-sub="sys-sysctl" data-i18n="sub_sys_sysctl">Kernel Tuning (sysctl)</button>
         </div>
 
-        <div id="sub-sys-maint">
+        <div id="sub-sys-backup">
         <section class="card">
           <div class="card-head">
             <h2 data-i18n="sys_backup_title">Tier 1 Configuration Export &amp; Quick USB Restore</h2>
@@ -3854,6 +3855,37 @@
           </div>
         </section>
 
+        <section class="card">
+          <div class="card-head">
+            <h2 data-i18n="sys_images_title">Tier 3 VM Disk Images (/run/vm &amp; USB /v2/images)</h2>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshImages" data-i18n="btn_refresh">Refresh</button>
+          </div>
+          <p class="muted" style="margin:0 0 12px;">
+            Streams to USB <span class="mono">/v2/images/</span> with SHA-256 verification; loads into <span class="mono">/run/vm/</span> tmpfs.
+          </p>
+          <div class="sub-card">
+            <div class="row">
+              <input type="file" id="imgUploadInput" accept=".img,.qcow2,.raw" style="flex:1; min-width:180px;">
+              <input type="text" id="imgUploadRename" placeholder="Optional filename (e.g. chr.img)" style="width:220px;">
+              <button type="button" class="btn btn-primary btn-full-xs" id="btnImgUpload" data-i18n="sys_img_upload_btn">Upload Image to USB</button>
+            </div>
+            <div id="imgProgWrap" class="hidden">
+              <div class="muted" id="imgProgText" style="margin-top:8px;"></div>
+              <div class="progress"><div id="imgProgBar"></div></div>
+            </div>
+          </div>
+          <div id="imgMsg" class="alert"></div>
+          <div class="table-wrap">
+            <table class="resp">
+              <thead><tr><th>Image Name</th><th>Format</th><th>Size</th><th>Actions</th></tr></thead>
+              <tbody id="imgTableBody"></tbody>
+            </table>
+          </div>
+        </section>
+        </div>
+
+        <!-- Sub 6A-2: Host Maintenance, Alerts, SSH & USB PM -->
+        <div id="sub-sys-maint" class="hidden">
         <!-- M2: Proactive alert push (webhook / Telegram) -->
         <div class="card" id="alertsCard">
           <div class="card-head">
@@ -3945,34 +3977,6 @@
             </table>
           </div>
         </div>
-
-        <section class="card">
-          <div class="card-head">
-            <h2 data-i18n="sys_images_title">Tier 3 VM Disk Images (/run/vm &amp; USB /v2/images)</h2>
-            <button type="button" class="btn btn-secondary btn-sm" id="btnRefreshImages" data-i18n="btn_refresh">Refresh</button>
-          </div>
-          <p class="muted" style="margin:0 0 12px;">
-            Streams to USB <span class="mono">/v2/images/</span> with SHA-256 verification; loads into <span class="mono">/run/vm/</span> tmpfs.
-          </p>
-          <div class="sub-card">
-            <div class="row">
-              <input type="file" id="imgUploadInput" accept=".img,.qcow2,.raw" style="flex:1; min-width:180px;">
-              <input type="text" id="imgUploadRename" placeholder="Optional filename (e.g. chr.img)" style="width:220px;">
-              <button type="button" class="btn btn-primary btn-full-xs" id="btnImgUpload" data-i18n="sys_img_upload_btn">Upload Image to USB</button>
-            </div>
-            <div id="imgProgWrap" class="hidden">
-              <div class="muted" id="imgProgText" style="margin-top:8px;"></div>
-              <div class="progress"><div id="imgProgBar"></div></div>
-            </div>
-          </div>
-          <div id="imgMsg" class="alert"></div>
-          <div class="table-wrap">
-            <table class="resp">
-              <thead><tr><th>Image Name</th><th>Format</th><th>Size</th><th>Actions</th></tr></thead>
-              <tbody id="imgTableBody"></tbody>
-            </table>
-          </div>
-        </section>
 
         <section class="card">
           <h2 data-i18n="sys_ssh_title">SSH &amp; Root Password</h2>

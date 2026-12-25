@@ -256,7 +256,7 @@ def get_runtime_degradations() -> list:
         pl = pm_boot.get_preload_status() or {}
         for idx, w in enumerate(pl.get("warnings") or []):
             _add(f"preload-warn-{idx + 1}", "warn", "persistence", "Tier 2/3 preload warning",
-                 w, "system", "sys-maint",
+                 w, "system", "sys-backup",
                  title_key="ov_deg_preload_title", detail_key="ov_deg_preload_detail",
                  params={"message": str(w)})
     except Exception:
@@ -269,7 +269,7 @@ def get_runtime_degradations() -> list:
             msg = str(bs.get("message") or bs.get("status") or "").strip()
             _add("boot-degraded", "err", "persistence", "Boot Tier 1 degraded",
                  msg or "boot hydration reported degraded state",
-                 "system", "sys-maint",
+                 "system", "sys-backup",
                  title_key="ov_deg_boot_title",
                  detail_key="ov_deg_boot_detail" if msg else "ov_deg_boot_detail_generic",
                  params={"message": msg} if msg else {})
