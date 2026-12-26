@@ -33,6 +33,7 @@
       gateway: ["gw-proxy", "gw-simple", "gw-smart", "gw-ss", "gw-bird", "gw-activity"],
       vms: ["vm-list", "vm-create", "vm-pci"],
       console: ["con-logs", "con-log-policy"],
+      plugins: ["plug-installed", "plug-store"],
       system: ["sys-backup", "sys-maint", "sys-ota", "sys-sysctl"]
     };
     (map[group] || []).forEach((s) => $("sub-" + s).classList.toggle("hidden", s !== subId));
@@ -59,6 +60,8 @@
       loadLogPolicy(true);
     }
     else if (subId === "con-log-policy") loadLogPolicy(false);
+    else if (subId === "plug-installed") loadPluginsInstalledTab();
+    else if (subId === "plug-store") loadPluginsStoreTab();
   }
 
   document.querySelectorAll(".subtabs[data-group]").forEach((bar) => {
@@ -73,6 +76,7 @@
     gateway: ["gw-proxy", "gw-simple", "gw-smart", "gw-ss", "gw-bird", "gw-activity"],
     vms: ["vm-list", "vm-create", "vm-pci"],
     console: ["con-logs", "con-log-policy"],
+    plugins: ["plug-installed", "plug-store"],
     system: ["sys-backup", "sys-maint", "sys-ota", "sys-sysctl"]
   };
   let _suppressHashSync = false;
@@ -91,7 +95,7 @@
     if (parts[0] === "logs") parts = ["console", "con-logs"];
     let pendingTerm = false;
     if (parts[0] === "console" && parts[1] === "con-term") { parts = ["console", "con-logs"]; pendingTerm = true; }
-    const validTabs = ["overview", "netsec", "gateway", "vms", "console", "system"];
+    const validTabs = ["overview", "netsec", "gateway", "vms", "console", "plugins", "system"];
     const tab = validTabs.includes(parts[0]) ? parts[0] : fallbackTab;
     if (parts[1] && SUBTAB_MAP[tab] && SUBTAB_MAP[tab].includes(parts[1])) {
       activeSub[tab] = parts[1];
@@ -121,7 +125,7 @@
       if (isAct) b.setAttribute("aria-current", "page");
       else b.removeAttribute("aria-current");
     });
-    const isSecondary = ["gateway", "console", "system"].includes(tab);
+    const isSecondary = ["gateway", "console", "plugins", "system"].includes(tab);
     if ($("btnMobileMore")) {
       $("btnMobileMore").classList.toggle("active", isSecondary);
       $("btnMobileMore").setAttribute("aria-expanded", "false");
@@ -129,7 +133,7 @@
     document.querySelectorAll("[data-sheet-tab]").forEach((b) => {
       b.classList.toggle("active", b.dataset.sheetTab === tab);
     });
-    ["overview", "netsec", "gateway", "vms", "console", "system"].forEach((id) => {
+    ["overview", "netsec", "gateway", "vms", "console", "plugins", "system"].forEach((id) => {
       $("tab-" + id).classList.toggle("hidden", id !== tab);
     });
     $("mobileSheetBackdrop").classList.add("hidden");
@@ -140,6 +144,7 @@
     else if (tab === "gateway") switchSubTab("gateway", activeSub.gateway);
     else if (tab === "vms") switchSubTab("vms", activeSub.vms);
     else if (tab === "console") switchSubTab("console", activeSub.console);
+    else if (tab === "plugins") switchSubTab("plugins", activeSub.plugins);
     else if (tab === "system") switchSubTab("system", activeSub.system);
   }
 
@@ -533,6 +538,7 @@
     if (p.startsWith("etc/appliance/proxy/")) return { id: "proxy", label: () => L("透明代理引擎", "Transparent Proxy") };
     if (p.startsWith("etc/bird/")) return { id: "bird", label: () => L("BIRD 2 BGP 路由", "BIRD 2 BGP") };
     if (p.startsWith("etc/libvirt/qemu/") || p === "etc/appliance/autostart.json") return { id: "vm", label: () => L("虚拟机与自启", "VMs & Autostart") };
+    if (p === "etc/appliance/plugins.json" || p.startsWith("etc/appliance/plugins/")) return { id: "plugins", label: () => L("应用插件", "Plugins") };
     if (p === "etc/appliance/credentials.shadow" || p.startsWith("etc/ssh/") || p.startsWith("root/.ssh/") || p === "etc/hostname" || p === "etc/hosts" || p === "etc/machine-id" || p === "etc/appliance/initialized" || p.startsWith("etc/live/")) {
       return { id: "sys", label: () => L("系统、主机名与 SSH", "System, Hostname & SSH") };
     }

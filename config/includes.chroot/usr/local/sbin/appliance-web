@@ -59,6 +59,7 @@ import persistence_mgr
 import pm_backup_stream
 import pm_boot
 import pm_usb_pm
+import plugin_mgr
 import pty_ws
 import remote_backup_mgr
 import vm_mgr
@@ -709,6 +710,71 @@ def make_handler(web_port):
                 raise ValueError("JSON body must be an object.")
             return parsed
 
+        # --- v5 plugin framework: Unix Socket proxy + controlled UI assets ---
+        def _proxy_plugin_request(self, plugin_id, subpath, query, method, body):
+            """Forward to plugin_mgr.proxy_plugin_unix_request; plugin errors map to
+            504 (timeout) / 502 (unavailable) / 404 (policy), per the v5 contract."""
+            try:
+                status, resp_headers, resp_body = plugin_mgr.proxy_plugin_unix_request(
+                    plugin_id,
+                    method,
+                    subpath,
+                    query=query,
+                    headers=dict(self.headers.items()),
+                    body=body,
+                    timeout=15,
+                )
+            except TimeoutError as exc:
+                self._send_json(504, {"error": f"Plugin '{plugin_id}' timed out: {exc}"})
+                return
+            except (FileNotFoundError, OSError) as exc:
+                self._send_json(502, {"error": f"Plugin '{plugin_id}' unavailable: {exc}"})
+                return
+            except ValueError as exc:
+                self._send_json(404, {"error": str(exc)})
+                return
+            self.send_response(status)
+            for k, v in dict(resp_headers).items():
+                if k.lower() in ("transfer-encoding", "connection", "content-length"):
+                    continue
+                self.send_header(k, v)
+            self._send_security_headers()
+            self.send_header("Content-Length", str(len(resp_body)))
+            try:
+                self.end_headers()
+                if resp_body:
+                    self.wfile.write(resp_body)
+            except _CLIENT_DISCONNECT_ERRORS:
+                self.close_connection = True
+
+        def _serve_plugin_asset(self, rel_path):
+            """Serve /static/plugins/<id>/<relpath> strictly from the installed
+            plugin's PLUGINS_RUN_DIR/<id>/ui/ tree (resolve + is_relative_to guard)."""
+            parts = str(rel_path or "").strip("/").split("/")
+            if len(parts) < 2:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            pid, rest = parts[0], "/".join(parts[1:])
+            if rest.startswith("ui/"):
+                rest = rest[len("ui/"):]
+            state = plugin_mgr.load_plugins_state()
+            if not plugin_mgr.PLUGIN_ID_RE.match(pid) or pid not in state["plugins"]:
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            ui_root = (plugin_mgr.PLUGINS_RUN_DIR / pid / "ui").resolve()
+            target = (ui_root / rest).resolve()
+            if not target.is_relative_to(ui_root) or not target.is_file():
+                code = 403 if not target.is_relative_to(ui_root) else 404
+                self.send_response(code)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            self._send_file_asset(target, cache_control="no-cache")
+
         def _handle_state_restore(self, qs=None):
             if not self._require_preinit_or_auth(qs=qs):
                 return
@@ -908,6 +974,12 @@ def make_handler(web_port):
                     self.end_headers()
                     return
                 self._send_file_asset(asset, cache_control="public, max-age=86400")
+                return
+            if path.startswith("/static/plugins/"):
+                # v5 plugin UI assets: strictly PLUGINS_RUN_DIR/<id>/ui/ only.
+                if not self._require_auth():
+                    return
+                self._serve_plugin_asset(path[len("/static/plugins/"):])
                 return
             if path.startswith("/static/"):
                 self._send_static(path[len("/static/"):])
@@ -1489,6 +1561,47 @@ def make_handler(web_port):
                     self._send_json(400, {"error": str(exc)})
                 return
 
+            # --- v5 plugin framework (GET) ---
+            if path == "/api/plugins/overview":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, plugin_mgr.list_plugins_overview())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/plugins/catalog":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, plugin_mgr.fetch_plugin_catalog(
+                        catalog_url=(qs.get("url") or [""])[0],
+                        mirror_prefix=(qs.get("mirror") or [""])[0],
+                        allow_unsigned=(qs.get("allow_unsigned") or ["0"])[0].strip().lower() in ("1", "true", "yes"),
+                    ))
+                except Exception as exc:
+                    self._send_json(400, {"error": str(exc)})
+                return
+
+            if path == "/api/plugins/config":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, plugin_mgr.get_plugin_config((qs.get("id") or [""])[0]))
+                except ValueError as exc:
+                    self._send_json(404, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            m = re.match(r"^/api/plugins/([a-z0-9][a-z0-9-]{0,31})/x/(.+)$", path)
+            if m:
+                if not self._require_auth():
+                    return
+                self._proxy_plugin_request(m.group(1), m.group(2), parsed.query, "GET", b"")
+                return
+
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -1506,6 +1619,28 @@ def make_handler(web_port):
                 self._do_POST_impl()
             finally:
                 invalidate_status_cache()
+
+        def do_DELETE(self):
+            invalidate_status_cache()
+            try:
+                self._do_DELETE_impl()
+            finally:
+                invalidate_status_cache()
+
+        def _do_DELETE_impl(self):
+            if not self._check_origin():
+                return
+            parsed = urlparse(self.path)
+            path = parsed.path
+            m = re.match(r"^/api/plugins/([a-z0-9][a-z0-9-]{0,31})/x/(.+)$", path)
+            if m:
+                if not self._require_auth():
+                    return
+                self._proxy_plugin_request(m.group(1), m.group(2), parsed.query, "DELETE", b"")
+                return
+            self.send_response(404)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
 
         def _do_PUT_impl(self):
             if not self._check_origin():
@@ -1614,6 +1749,70 @@ def make_handler(web_port):
                     tmp_p.unlink(missing_ok=True)
                 return
 
+            # --- v5 plugin framework (PUT) ---
+            m = re.match(r"^/api/plugins/([a-z0-9][a-z0-9-]{0,31})/x/(.+)$", path)
+            if m:
+                if not self._require_auth():
+                    return
+                try:
+                    length = self._parse_content_length(required=False)
+                except ValueError as exc:
+                    self.close_connection = True
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if length > plugin_mgr.MAX_PROXY_REQ_BYTES:
+                    self.close_connection = True
+                    self._send_json(413, {"error": "Plugin proxy request body too large."})
+                    return
+                try:
+                    self.connection.settimeout(300.0)
+                except OSError:
+                    pass
+                body = self.rfile.read(length) if length > 0 else b""
+                if len(body) != length:
+                    self.close_connection = True
+                    self._send_json(400, {"error": "Incomplete plugin proxy request."})
+                    return
+                self._proxy_plugin_request(m.group(1), m.group(2), parsed.query, "PUT", body)
+                return
+
+            if path == "/api/plugins/upload":
+                if not self._require_auth():
+                    return
+                try:
+                    length = self._parse_content_length(required=True)
+                except LookupError as exc:
+                    self.close_connection = True
+                    self._send_json(411, {"error": str(exc)})
+                    return
+                except ValueError as exc:
+                    self.close_connection = True
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if length <= 0 or length > plugin_mgr.MAX_APKG_BYTES:
+                    self.close_connection = True
+                    self._send_json(413, {"error": f".apkg upload exceeds the {plugin_mgr.MAX_APKG_BYTES // (1024 * 1024)} MiB limit."})
+                    return
+                try:
+                    self.connection.settimeout(300.0)
+                except OSError:
+                    pass
+                raw = self.rfile.read(length)
+                if len(raw) != length:
+                    self.close_connection = True
+                    self._send_json(400, {"error": "Incomplete .apkg upload."})
+                    return
+                allow_unsigned = (qs.get("allow_unsigned") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                enable = (qs.get("enable") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+                try:
+                    self._send_json(200, plugin_mgr.install_plugin_bytes(
+                        raw, allow_unsigned=allow_unsigned, persist_usb=True, enable=enable))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
             self.send_response(404)
             self.send_header("Content-Length", "0")
             self.end_headers()
@@ -1656,6 +1855,32 @@ def make_handler(web_port):
             ):
                 if not self._require_auth():
                     return
+
+            # v5 plugin proxy (POST): raw body passthrough, read BEFORE the JSON
+            # body parse below (plugin payloads are not JSON envelopes).
+            m = re.match(r"^/api/plugins/([a-z0-9][a-z0-9-]{0,31})/x/(.+)$", path)
+            if m:
+                try:
+                    length = self._parse_content_length(required=False)
+                except ValueError as exc:
+                    self.close_connection = True
+                    self._send_json(400, {"error": str(exc)})
+                    return
+                if length > plugin_mgr.MAX_PROXY_REQ_BYTES:
+                    self.close_connection = True
+                    self._send_json(413, {"error": "Plugin proxy request body too large."})
+                    return
+                try:
+                    self.connection.settimeout(300.0)
+                except OSError:
+                    pass
+                body = self.rfile.read(length) if length > 0 else b""
+                if len(body) != length:
+                    self.close_connection = True
+                    self._send_json(400, {"error": "Incomplete plugin proxy request."})
+                    return
+                self._proxy_plugin_request(m.group(1), m.group(2), parsed.query, "POST", body)
+                return
 
             try:
                 data = self._read_json()
@@ -2955,6 +3180,74 @@ def make_handler(web_port):
                         write_sshd_policy("prohibit-password", "no", "web-policy")
                         msg = "SSH switched to pubkey-only (password auth disabled)."
                     self._send_json(200, {"ok": True, "message": msg, "status": get_system_status(web_port=web_port, force_refresh=True)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            # --- v5 plugin framework (POST) ---
+            if path == "/api/plugins/config":
+                try:
+                    self._send_json(200, plugin_mgr.save_plugin_config(str(data.get("id") or ""), data))
+                except persistence_mgr.ConfigRevisionConflict as exc:
+                    self._send_json(409, {
+                        "error": str(exc),
+                        "code": "REVISION_CONFLICT",
+                        "resource": exc.resource,
+                        "revision": exc.revision,
+                    })
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/plugins/settings":
+                try:
+                    self._send_json(200, plugin_mgr.save_plugin_settings(
+                        catalog_url=str(data.get("catalog_url") or ""),
+                        mirror_prefix=str(data.get("mirror_prefix") or ""),
+                    ))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/plugins/install-url":
+                try:
+                    try:
+                        self.connection.settimeout(300.0)
+                    except OSError:
+                        pass
+                    self._send_json(200, plugin_mgr.install_plugin_from_url(
+                        str(data.get("url") or ""),
+                        mirror_prefix=str(data.get("mirror_prefix") or ""),
+                        allow_unsigned=bool(data.get("allow_unsigned", False)),
+                        persist_usb=bool(data.get("persist_usb", True)),
+                        enable=bool(data.get("enable", False)),
+                    ))
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/plugins/action":
+                try:
+                    self._send_json(200, plugin_mgr.plugin_action(
+                        str(data.get("id") or ""), str(data.get("action") or "")))
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/plugins/uninstall":
+                try:
+                    self._send_json(200, plugin_mgr.uninstall_plugin(
+                        str(data.get("id") or ""), purge_config=bool(data.get("purge_config", False))))
+                except ValueError as exc:
+                    self._send_json(404, {"error": str(exc)})
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return

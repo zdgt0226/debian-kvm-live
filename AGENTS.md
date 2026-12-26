@@ -1,6 +1,6 @@
 # 任务指令与开发准则：Debian Live (Trixie) KVM 虚拟化宿主机工程（v4.7 基准）
 
-你作为资深 Linux 系统工程师与 `live-build` 自动化构建专家，维护 **Debian 13 (Trixie) Live KVM 虚拟化宿主机 + 透明网关旁路由（v4.7 Slim Manifest-Persistence & Unified A/B OTA Appliance）** 项目。所有开发、评审、构建与排障工作必须严格遵循以下准则（完整架构规格见 `docs/designs/v4-slim-manifest-gateway.md`，模块归属与锁协议见 `docs/COLLABORATION_DESIGN.md`）。
+你作为资深 Linux 系统工程师与 `live-build` 自动化构建专家，维护 **Debian 13 (Trixie) Live KVM 虚拟化宿主机 + 透明网关旁路由（v4.7 Slim Manifest-Persistence & Unified A/B OTA Appliance）** 项目。所有开发、评审、构建与排障工作必须严格遵循以下准则（完整架构规格见 `docs/designs/v4-slim-manifest-gateway.md` 与 `docs/designs/v5-plugin-framework.md`，模块归属与锁协议见 `docs/COLLABORATION_DESIGN.md`）。
 
 ---
 
@@ -65,7 +65,7 @@
 - **以布局自解释，避免冗余次级标签与描述**（`Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining.`）：面板与首启界面的语义优先由视觉层级、间距、分组与控件状态形态传达，而非叠加次级标签或重复说明文字；能用布局说清的，不再追加文字。
 - **视觉令牌与离线自托管**：严格遵循 Doona Rosé Pine Moon（暗）/ Dawn（亮）语义令牌与 Shell 表面层级反转，严禁在 `:root`/`:root[data-theme="light"]` 外硬编码颜色值；同步维护 `xterm.js` 主题与 `#metaThemeColor`；严禁引入外部 CDN（字体与脚本全离线自托管）。
 - **CSS 避坑规则**：覆盖 `select`/`input`/`textarea` 背景色时**必须使用 `background-color:`**（严禁使用 `background:` 简写，防止重置 `<select>` 下拉箭头或复选/单选控件的 SVG `background-image`/`no-repeat`/`position`/`size`）；保持统一控件高度令牌（`--ctrl-h*`）与花括号配平；弹窗与终端保持 `.xterm` `Escape`/`Tab` 键盘透传守卫。
-- **模块化 Vanilla JS、严格 CSP 与 i18n 强对称**：保持零前端打包工具链，前端已拆分为 `js/{theme-init,core,tab-overview,tab-network,tab-firewall,tab-gateway,tab-vms,tab-diag,tab-system,bootstrap}.js` 10 个经典顺序脚本（`i18n.js` 与每个 `js/*.js` 逐文件 `node --check` 零错误）；CSP `script-src 'self'` 严禁 `'unsafe-inline'`，HTML 与 JS 模板严禁任何内联 `<script>` 与内联 `on*=` 句柄（统一走 `data-action`/`data-change` 事件委托）；严禁在 `index.html`/`i18n.js`/`js/*.js` 中硬编码版本号；`i18n.js` 的 EN/ZH 键必须 100% 对称且与 HTML/JS 引用零缺失。
+- **模块化 Vanilla JS、严格 CSP 与 i18n 强对称**：保持零前端打包工具链，前端已拆分为 `js/{theme-init,core,tab-overview,tab-network,tab-firewall,tab-gateway,tab-vms,tab-diag,tab-system,tab-plugins,bootstrap}.js` 11 个经典顺序脚本（`i18n.js` 与每个 `js/*.js` 逐文件 `node --check` 零错误；`js/core.js` 暴露 `window.ApplianceSDK` 供同源插件脚本调用）；CSP `script-src 'self'` 严禁 `'unsafe-inline'`，HTML 与 JS 模板严禁任何内联 `<script>` 与内联 `on*=` 句柄（统一走 `data-action`/`data-change` 事件委托）；严禁在 `index.html`/`i18n.js`/`js/*.js` 中硬编码版本号；`i18n.js` 的 EN/ZH 键必须 100% 对称且与 HTML/JS 引用零缺失。
 
 ---
 

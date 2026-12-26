@@ -84,4 +84,15 @@ if Path("/etc/appliance/remote-backup.json").is_file():
         remote_backup_mgr.reconcile_remote_backup_timer()
     except Exception:
         pass
+
+# 8. Reconcile v5 plugins: render whitelisted controlled units for enabled
+#    service/socket-service plugins and start them (best-effort, || true style:
+#    plugin failures must never block boot).
+try:
+    if "/usr/local/lib/appliance-web" not in sys.path:
+        sys.path.insert(0, "/usr/local/lib/appliance-web")
+    import plugin_mgr
+    plugin_mgr.reconcile_enabled_plugins()
+except Exception:
+    pass
 PYEOF

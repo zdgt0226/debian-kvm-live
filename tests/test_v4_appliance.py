@@ -13611,10 +13611,12 @@ class TestM5aCspAndEventDelegation(unittest.TestCase):
         html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
         js = read_frontend_js(self.WEB_SHARE)
 
-        # -- registered keys: the ACTION_HANDLERS object literal --
+        # -- registered keys: the ACTION_HANDLERS object literal + ApplianceSDK.registerActions() --
         m = re.search(r"const ACTION_HANDLERS = \{(.*?)\n  \};", js, re.S)
         self.assertIsNotNone(m, "ACTION_HANDLERS registry missing in frontend js (core.js)")
         registered = set(re.findall(r"^    ([A-Za-z_][A-Za-z0-9_]*)\s*:", m.group(1), re.M))
+        for m_sdk in re.finditer(r"ApplianceSDK\.registerActions\(\{(.*?)\n  \}\);", js, re.S):
+            registered |= set(re.findall(r"^\s+([A-Za-z_][A-Za-z0-9_]*)\s*:", m_sdk.group(1), re.M))
         self.assertTrue(registered, "ACTION_HANDLERS registry parsed empty")
         self.assertIn("window.__applianceRegisterAction", js)
 
@@ -13884,7 +13886,7 @@ class TestM5bModularFrontend(unittest.TestCase):
     WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
     MODULES = ["core.js", "tab-overview.js", "tab-network.js", "tab-firewall.js",
                "tab-gateway.js", "tab-vms.js", "tab-diag.js", "tab-system.js",
-               "bootstrap.js"]
+               "tab-plugins.js", "bootstrap.js"]
 
     def test_monolith_removed_and_modules_present(self):
         self.assertFalse((self.WEB_SHARE / "app.js").exists(),
@@ -15182,6 +15184,542 @@ class TestAuditFixBatch2(unittest.TestCase):
         self.assertIn('system: ["sys-backup", "sys-maint", "sys-ota", "sys-sysctl"]', js)
         self.assertIn("sub_sys_backup:", i18n_src)
         self.assertIn("sub_sys_maint:", i18n_src)
+
+
+class TestV5PluginFrameworkBackend(unittest.TestCase):
+    """v5 P1: plugin_mgr backend, Ed25519 Fail-Closed .apkg, systemd sandbox, Unix socket proxy, FW/boot hooks."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory()
+        self.root = Path(self._td.name)
+        import plugin_mgr
+        self.pm = plugin_mgr
+
+    def tearDown(self):
+        self._td.cleanup()
+
+    @staticmethod
+    def _gen_ed25519_keypair(tmp: Path):
+        priv = tmp / "test-ota.key"
+        pub = tmp / "test-ota.pub"
+        subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv)],
+                       check=True, capture_output=True)
+        subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+                       check=True, capture_output=True)
+        return priv, pub
+
+    @staticmethod
+    def _build_apkg(meta: dict, extra_files: dict = None, priv_key: Path = None,
+                    tamper_sig: bool = False, raw_members: list = None) -> bytes:
+        import hashlib as _hl
+        import tarfile as _tf
+        files = {"plugin.json": json.dumps(meta, indent=2).encode("utf-8")}
+        for k, v in (extra_files or {}).items():
+            files[k] = v if isinstance(v, bytes) else str(v).encode("utf-8")
+        manifest_lines = []
+        for rel in sorted(files):
+            h = _hl.sha256(files[rel]).hexdigest()
+            manifest_lines.append(f"{h}  {rel}")
+        manifest_bytes = ("\n".join(manifest_lines) + "\n").encode("utf-8")
+        files["manifest.sha256"] = manifest_bytes
+
+        if priv_key is not None:
+            with tempfile.TemporaryDirectory() as td:
+                mp = Path(td) / "manifest.sha256"
+                sp = Path(td) / "manifest.sha256.sig"
+                mp.write_bytes(manifest_bytes)
+                subprocess.run(
+                    ["openssl", "pkeyutl", "-sign", "-inkey", str(priv_key),
+                     "-rawin", "-in", str(mp), "-out", str(sp)],
+                    check=True, capture_output=True,
+                )
+                sig_bytes = sp.read_bytes()
+                if tamper_sig:
+                    sig_bytes = bytes([sig_bytes[0] ^ 0xFF]) + sig_bytes[1:]
+                files["manifest.sha256.sig"] = sig_bytes
+        elif tamper_sig:
+            files["manifest.sha256.sig"] = b"forged-signature-bytes"
+
+        buf = io.BytesIO()
+        with _tf.open(fileobj=buf, mode="w:gz") as tf:
+            for rel, data in files.items():
+                ti = _tf.TarInfo(name=rel)
+                ti.size = len(data)
+                ti.mode = 0o755 if rel.startswith("bin/") else 0o644
+                tf.addfile(ti, io.BytesIO(data))
+            for ti, data in (raw_members or []):
+                tf.addfile(ti, io.BytesIO(data) if data is not None else None)
+        return buf.getvalue()
+
+    def test_tier1_manifest_sync_includes_plugins(self):
+        manifest_file = REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest"
+        file_paths = json.loads(manifest_file.read_text(encoding="utf-8"))["tier1_paths"]
+        code_paths = persistence_mgr.DEFAULT_MANIFEST["tier1_paths"]
+        self.assertEqual(file_paths, code_paths)
+        self.assertIn("etc/appliance/plugins.json", file_paths)
+        self.assertIn("etc/appliance/plugins", file_paths)
+
+    def test_manifest_validation_and_version_compat(self):
+        valid = self.pm.validate_plugin_manifest({
+            "id": "demo-ddns",
+            "name": {"en": "Demo DDNS", "zh": "演示 DDNS"},
+            "version": "1.2.3",
+            "api_version": 1,
+            "run_mode": "socket-service",
+            "entrypoint": "bin/demo-ddns",
+            "args": ["--sock=/run/appliance-plugins/demo-ddns/api.sock"],
+            "memory_max_mb": 48,
+            "run_user": "dynamic",
+            "capabilities": ["CAP_NET_BIND_SERVICE"],
+            "min_appliance_version": "v4.7.0",
+            "firewall_ports": [{"proto": "udp", "port": 5353, "scope": "lan", "comment": "mDNS"}],
+            "ui_schema": [
+                {"key": "token", "type": "password", "label": "API Token"},
+                {"key": "notes", "type": "textarea", "label": "Notes"},
+            ],
+            "ui_script": "ui/panel.js",
+        })
+        self.assertEqual(valid["id"], "demo-ddns")
+        self.assertEqual(valid["memory_max_mb"], 48)
+        # Reject shell metacharacters in args, disallowed capability, bad entrypoint, bad api_version
+        for bad in (
+            {"id": "demo-ddns", "name": "X", "version": "1.0", "api_version": 2},
+            {"id": "demo-ddns", "name": "X", "version": "1.0", "api_version": 1, "run_mode": "service",
+             "entrypoint": "bin/x", "args": ["; rm -rf /"]},
+            {"id": "demo-ddns", "name": "X", "version": "1.0", "api_version": 1, "run_mode": "service",
+             "entrypoint": "bin/x", "capabilities": ["CAP_SYS_ADMIN"]},
+            {"id": "demo-ddns", "name": "X", "version": "1.0", "api_version": 1, "run_mode": "service",
+             "entrypoint": "etc/x"},
+            {"id": "demo-ddns", "name": "X", "version": "1.0", "api_version": 1, "run_user": "root"},
+        ):
+            with self.assertRaises(ValueError):
+                self.pm.validate_plugin_manifest(bad)
+
+        # Version compatibility direction: host v4.7.7 accepts min v4.7.0 and v4.7.7, rejects v5.0.0
+        with mock.patch.object(appinfo, "get_raw_version", return_value="v4.7.7"):
+            self.pm._check_version_compatibility({"id": "demo-ddns", "min_appliance_version": "v4.7.0"})
+            self.pm._check_version_compatibility({"id": "demo-ddns", "min_appliance_version": "v4.7.7"})
+            with self.assertRaises(self.pm.PluginVersionIncompatible):
+                self.pm._check_version_compatibility({"id": "demo-ddns", "min_appliance_version": "v5.0.0"})
+
+    def test_apkg_fail_closed_ed25519_and_extraction_safety(self):
+        priv, pub = self._gen_ed25519_keypair(self.root)
+        meta = {
+            "id": "demo-svc",
+            "name": "Demo Service",
+            "version": "1.0.0",
+            "api_version": 1,
+            "run_mode": "service",
+            "entrypoint": "bin/demo",
+            "min_appliance_version": "v4.7.0",
+        }
+        with mock.patch.object(ota_mgr, "OTA_BUILTIN_PUBKEY_PATH", pub), \
+             mock.patch.object(ota_mgr, "OTA_PUBKEY_PATH", self.root / "no-override.pem"), \
+             mock.patch.object(appinfo, "get_raw_version", return_value="v4.7.7"):
+            # 1. Valid signed package succeeds
+            signed_pkg = self._build_apkg(meta, {"bin/demo": b"#!/bin/sh\nexit 0\n"}, priv_key=priv)
+            res = self.pm.extract_and_verify_apkg(signed_pkg, self.root / "ok-signed")
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["signature"]["verified"])
+            self.assertEqual((self.root / "ok-signed/bin/demo").stat().st_mode & 0o777, 0o755)
+
+            # 2. Unsigned package rejected by default, allowed with allow_unsigned=True
+            unsigned_pkg = self._build_apkg(meta, {"bin/demo": b"#!/bin/sh\nexit 0\n"}, priv_key=None)
+            with self.assertRaises(ValueError):
+                self.pm.extract_and_verify_apkg(unsigned_pkg, self.root / "fail-unsigned", allow_unsigned=False)
+            res_u = self.pm.extract_and_verify_apkg(unsigned_pkg, self.root / "ok-unsigned", allow_unsigned=True)
+            self.assertFalse(res_u["signature"]["verified"])
+
+            # 3. Corrupted/forged signature ALWAYS rejected even with allow_unsigned=True
+            forged_pkg = self._build_apkg(meta, {"bin/demo": b"#!/bin/sh\nexit 0\n"}, priv_key=priv, tamper_sig=True)
+            with self.assertRaises(ValueError):
+                self.pm.extract_and_verify_apkg(forged_pkg, self.root / "fail-forged", allow_unsigned=True)
+
+            # 4. Path traversal & symlink rejected
+            import tarfile as _tf
+            bad_ti = _tf.TarInfo(name="../escape.txt")
+            bad_ti.size = 3
+            bad_pkg = self._build_apkg(meta, {"bin/demo": b"x"}, priv_key=priv, raw_members=[(bad_ti, b"abc")])
+            with self.assertRaises(ValueError):
+                self.pm.extract_and_verify_apkg(bad_pkg, self.root / "fail-trav", allow_unsigned=True)
+
+            sym_ti = _tf.TarInfo(name="bin/link")
+            sym_ti.type = _tf.SYMTYPE
+            sym_ti.linkname = "/etc/shadow"
+            sym_pkg = self._build_apkg(meta, {"bin/demo": b"x"}, priv_key=priv, raw_members=[(sym_ti, None)])
+            with self.assertRaises(ValueError):
+                self.pm.extract_and_verify_apkg(sym_pkg, self.root / "fail-sym", allow_unsigned=True)
+
+    def test_render_whitelisted_systemd_unit(self):
+        meta = {
+            "id": "demo-sock",
+            "name": "Demo Socket",
+            "version": "1.0.0",
+            "api_version": 1,
+            "run_mode": "socket-service",
+            "entrypoint": "bin/server",
+            "args": ["--listen=/run/appliance-plugins/demo-sock/api.sock"],
+            "memory_max_mb": 96,
+            "run_user": "dynamic",
+            "capabilities": ["CAP_NET_BIND_SERVICE"],
+        }
+        unit = self.pm.render_plugin_systemd_unit(meta, Path("/run/appliance-plugins"))
+        self.assertIn("ExecStart=/run/appliance-plugins/demo-sock/bin/server --listen=/run/appliance-plugins/demo-sock/api.sock", unit)
+        self.assertIn("NoNewPrivileges=yes", unit)
+        self.assertIn("PrivateTmp=yes", unit)
+        self.assertIn("ProtectSystem=strict", unit)
+        self.assertIn("MemoryMax=96M", unit)
+        self.assertIn("LogNamespace=app-plugin-demo-sock", unit)
+        self.assertIn("DynamicUser=yes", unit)
+        self.assertIn("AmbientCapabilities=CAP_NET_BIND_SERVICE", unit)
+
+    def test_config_crud_optimistic_locking_and_isolated_stdin_bytes(self):
+        conf = self.root / "plugins.json"
+        conf_dir = self.root / "plugins"
+        run_dir = self.root / "run-plugins"
+        unit_dir = self.root / "systemd"
+        meta = {
+            "id": "cfg-only",
+            "name": "Config Only",
+            "version": "0.1.0",
+            "api_version": 1,
+            "run_mode": "config-only",
+        }
+        pkg = self._build_apkg(meta)
+        with mock.patch.object(self.pm, "PLUGINS_CONF", conf), \
+             mock.patch.object(self.pm, "PLUGINS_CONF_DIR", conf_dir), \
+             mock.patch.object(self.pm, "PLUGINS_RUN_DIR", run_dir), \
+             mock.patch.object(self.pm, "PLUGINS_UNIT_DIR", unit_dir), \
+             mock.patch.object(self.pm, "_should_isolate_plugin_install", return_value=False), \
+             mock.patch.object(self.pm, "_sync_firewall", return_value={"ok": True}):
+            ins = self.pm.install_plugin_bytes(pkg, allow_unsigned=True, persist_usb=False, enable=True)
+            self.assertTrue(ins["ok"])
+            g1 = self.pm.get_plugin_config("cfg-only")
+            self.assertEqual(g1["config"], {})
+            rev1 = g1["revision"]
+            # Save with envelope payload + expected_revision (does not leak 'id' into config.json)
+            s1 = self.pm.save_plugin_config("cfg-only", {
+                "id": "cfg-only",
+                "expected_revision": rev1,
+                "config": {"token": "abc", "interval": 60},
+            })
+            self.assertTrue(s1["ok"])
+            self.assertNotEqual(s1["revision"], rev1)
+            stored = json.loads((conf_dir / "cfg-only/config.json").read_text(encoding="utf-8"))
+            self.assertEqual(stored, {"interval": 60, "token": "abc"})
+            # Stale revision triggers ConfigRevisionConflict
+            with self.assertRaises(persistence_mgr.ConfigRevisionConflict):
+                self.pm.save_plugin_config("cfg-only", {"expected_revision": rev1, "config": {"token": "stale"}})
+
+        # Verify _run_isolated_plugin_install uses input=bytes (never io.BytesIO as stdin)
+        captured = {}
+
+        def fake_run(cmd, **kwargs):
+            captured["cmd"] = cmd
+            captured["kwargs"] = kwargs
+            return subprocess.CompletedProcess(cmd, 0, stdout=b'{"ok":true,"id":"cfg-only"}', stderr=b"")
+
+        with mock.patch.object(subprocess, "run", side_effect=fake_run):
+            out = self.pm._run_isolated_plugin_install({"enable": False}, stdin_bytes=b"pkdata")
+        self.assertTrue(out["ok"])
+        self.assertEqual(captured["kwargs"].get("input"), b"pkdata")
+        self.assertNotIn("stdin", captured["kwargs"])
+
+    def test_unix_socket_reverse_proxy_end_to_end(self):
+        import http.server
+        import socketserver
+        import threading
+
+        conf = self.root / "plugins.json"
+        run_dir = self.root / "run-plugins"
+        sock_dir = run_dir / "echo-rs"
+        sock_dir.mkdir(parents=True)
+        sock_path = sock_dir / "api.sock"
+
+        class _UnixServer(socketserver.UnixStreamServer):
+            allow_reuse_address = True
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                pass
+
+            def _reply(self, method):
+                ln = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(ln) if ln > 0 else b""
+                payload = json.dumps({
+                    "method": method,
+                    "path": self.path,
+                    "plugin_hdr": self.headers.get("X-Appliance-Plugin-Id"),
+                    "body": raw.decode("utf-8", errors="replace"),
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+            def do_GET(self):
+                self._reply("GET")
+
+            def do_POST(self):
+                self._reply("POST")
+
+            def do_DELETE(self):
+                self._reply("DELETE")
+
+        srv = _UnixServer(str(sock_path), _Handler)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            conf.write_text(json.dumps({
+                "schema_version": 1,
+                "plugins": {
+                    "echo-rs": {
+                        "id": "echo-rs",
+                        "enabled": True,
+                        "meta": {
+                            "id": "echo-rs", "name": "Echo", "version": "1.0.0", "api_version": 1,
+                            "run_mode": "socket-service", "entrypoint": "bin/echo-rs",
+                        },
+                    }
+                },
+            }), encoding="utf-8")
+            with mock.patch.object(self.pm, "PLUGINS_CONF", conf), \
+                 mock.patch.object(self.pm, "PLUGINS_RUN_DIR", run_dir):
+                st, hdrs, body = self.pm.proxy_plugin_unix_request("echo-rs", "POST", "v1/ping", query="a=1", body=b"hello")
+                self.assertEqual(st, 200)
+                parsed = json.loads(body.decode("utf-8"))
+                self.assertEqual(parsed["method"], "POST")
+                self.assertEqual(parsed["path"], "/v1/ping?a=1")
+                self.assertEqual(parsed["plugin_hdr"], "echo-rs")
+                self.assertEqual(parsed["body"], "hello")
+
+                st2, _, body2 = self.pm.proxy_plugin_unix_request("echo-rs", "DELETE", "v1/item/7")
+                self.assertEqual(st2, 200)
+                self.assertEqual(json.loads(body2.decode("utf-8"))["method"], "DELETE")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # Missing socket -> FileNotFoundError (maps to 502 in appliance-web)
+        sock_path.unlink(missing_ok=True)
+        with mock.patch.object(self.pm, "PLUGINS_CONF", conf), \
+             mock.patch.object(self.pm, "PLUGINS_RUN_DIR", run_dir):
+            with self.assertRaises(FileNotFoundError):
+                self.pm.proxy_plugin_unix_request("echo-rs", "GET", "v1/ping")
+
+    def test_firewall_linkage_and_reconcile_reload_ordering(self):
+        import fw_nft
+        import fw_rules
+
+        conf = self.root / "plugins.json"
+        run_dir = self.root / "run-plugins"
+        unit_dir = self.root / "systemd"
+        (run_dir / "web-tool/bin").mkdir(parents=True)
+        (run_dir / "web-tool/bin/srv").write_bytes(b"#!/bin/sh\n")
+        conf.write_text(json.dumps({
+            "schema_version": 1,
+            "plugins": {
+                "web-tool": {
+                    "id": "web-tool",
+                    "enabled": True,
+                    "meta": {
+                        "id": "web-tool", "name": "Web Tool", "version": "1.0.0", "api_version": 1,
+                        "run_mode": "service", "entrypoint": "bin/srv",
+                        "firewall_ports": [{"proto": "tcp", "port": 9091, "scope": "lan", "comment": "ui"}],
+                    },
+                },
+                "disabled-tool": {
+                    "id": "disabled-tool",
+                    "enabled": False,
+                    "meta": {
+                        "id": "disabled-tool", "name": "Disabled", "version": "1.0.0", "api_version": 1,
+                        "run_mode": "config-only",
+                        "firewall_ports": [{"proto": "tcp", "port": 9999, "scope": "any"}],
+                    },
+                },
+            },
+        }), encoding="utf-8")
+
+        with mock.patch.object(self.pm, "PLUGINS_CONF", conf), \
+             mock.patch.object(self.pm, "PLUGINS_RUN_DIR", run_dir), \
+             mock.patch.object(self.pm, "PLUGINS_UNIT_DIR", unit_dir):
+            linked = fw_rules.build_plugin_linked_rules(fw_rules.default_fw_config())
+            self.assertEqual(len(linked), 2)
+            self.assertIn("tcp dport 9091", linked[0]["nft"])
+            self.assertIn("plugin:web-tool:tcp:9091", linked[0]["nft"])
+            self.assertIn("ip6 saddr fe80::/10 tcp dport 9091", linked[1]["nft"])
+            rendered = fw_nft.render_nftables_conf(fw_rules.default_fw_config())
+            self.assertIn("counter plugin_fw {}", rendered)
+            self.assertIn("tcp dport 9091", rendered)
+            self.assertNotIn("9999", rendered)
+
+            # Verify reconcile_enabled_plugins runs daemon-reload BEFORE start
+            calls = []
+
+            def fake_sc(args, timeout=20):
+                calls.append(list(args))
+                if args[0] == "is-active":
+                    return subprocess.CompletedProcess(args, 3, "", "")
+                return subprocess.CompletedProcess(args, 0, "", "")
+
+            with mock.patch.object(self.pm, "_systemctl", side_effect=fake_sc), \
+                 mock.patch.object(self.pm, "_sync_firewall", return_value={"ok": True}):
+                rec = self.pm.reconcile_enabled_plugins()
+            self.assertEqual(rec["started"], ["web-tool"])
+            reload_idx = next(i for i, c in enumerate(calls) if c == ["daemon-reload"])
+            start_idx = next(i for i, c in enumerate(calls) if c[0] == "start")
+            self.assertLess(reload_idx, start_idx, "daemon-reload must happen before systemctl start")
+
+    def test_appliance_web_plugin_routes_wired(self):
+        src = (SBIN_DIR / "appliance-web").read_text(encoding="utf-8")
+        for tok in (
+            "/api/plugins/overview",
+            "/api/plugins/catalog",
+            "/api/plugins/config",
+            "/api/plugins/settings",
+            "/api/plugins/install-url",
+            "/api/plugins/upload",
+            "/api/plugins/action",
+            "/api/plugins/uninstall",
+            "/static/plugins/",
+            "def _proxy_plugin_request(",
+            "def _serve_plugin_asset(",
+            "def do_DELETE(",
+        ):
+            self.assertIn(tok, src, f"appliance-web missing {tok}")
+
+
+class TestV5PluginFrameworkFrontendAndTooling(unittest.TestCase):
+    """v5 P2: window.ApplianceSDK, tab-plugins.js UI, i18n parity, build-plugin-pkg.sh & hello-ddns end-to-end."""
+
+    WEB_SHARE = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+
+    def test_appliance_sdk_and_tab_plugins_wiring(self):
+        core = (self.WEB_SHARE / "js/core.js").read_text(encoding="utf-8")
+        tab_plug = (self.WEB_SHARE / "js/tab-plugins.js").read_text(encoding="utf-8")
+        tab_ov = (self.WEB_SHARE / "js/tab-overview.js").read_text(encoding="utf-8")
+        html = (self.WEB_SHARE / "index.html").read_text(encoding="utf-8")
+        i18n_src = (self.WEB_SHARE / "i18n.js").read_text(encoding="utf-8")
+
+        # 1. ApplianceSDK in core.js + navKeyMap + activeSub
+        for tok in ("window.ApplianceSDK = Object.freeze(", "registerActions(map)",
+                    "registerPlugin(pluginId, lifecycle)", "getPlugin(pluginId)",
+                    'plugins: "plug-installed"', 'plugins: "nav_plugins"',
+                    '"modalPluginConfig"'):
+            self.assertIn(tok, core, f"core.js missing {tok}")
+
+        # 2. tab-plugins.js zero inline on*= handlers + key components
+        self.assertIsNone(re.search(r"\bon[a-z]+\s*=", tab_plug),
+                          "tab-plugins.js must not embed inline on*= handlers")
+        for tok in ("const SchemaFormRenderer", "renderPluginSchemaForm", "collectPluginSchemaForm",
+                    "async function mountPluginCustomUi(", "loadPluginsInstalledTab",
+                    "loadPluginsStoreTab", "window.ApplianceSDK.registerActions({",
+                    "REVISION_CONFLICT"):
+            self.assertIn(tok, tab_plug, f"tab-plugins.js missing {tok}")
+
+        # 3. index.html & tab-overview.js wiring
+        for tok in ('data-tab="plugins"', 'data-sheet-tab="plugins"', 'id="tab-plugins"',
+                    'data-sub="plug-installed"', 'data-sub="plug-store"',
+                    'id="modalPluginConfig"', '<script src="/static/js/tab-plugins.js"></script>'):
+            self.assertIn(tok, html, f"index.html missing {tok}")
+        self.assertIn('plugins: ["plug-installed", "plug-store"]', tab_ov)
+        self.assertIn('else if (subId === "plug-installed") loadPluginsInstalledTab();', tab_ov)
+        self.assertIn('else if (subId === "plug-store") loadPluginsStoreTab();', tab_ov)
+        self.assertIn('p === "etc/appliance/plugins.json" || p.startsWith("etc/appliance/plugins/")', tab_ov)
+        # All plugin mutating actions refresh topbar unsaved indicator
+        self.assertGreaterEqual(tab_plug.count("refreshOverview()"), 7)
+        # Store Save Settings button lives inside .card-head (top-right, not inline with labeled inputs)
+        store_head_start = html.index('<div id="sub-plug-store" class="hidden">')
+        store_head_end = html.index('</div>', html.index('<div class="card-head">', store_head_start) + 20)
+        store_head_block = html[store_head_start:store_head_end + 300]
+        self.assertIn('id="btnPlugStoreSave"', store_head_block)
+
+        # 4. EN/ZH i18n symmetry
+        m_zh = re.search(r"\bzh\s*:\s*\{", i18n_src)
+        m_en = re.search(r"\ben\s*:\s*\{", i18n_src)
+        self.assertTrue(m_zh and m_en)
+        a, b = sorted([m_zh.start(), m_en.start()])
+        key_re = re.compile(r"^\s*[\"']?([A-Za-z0-9_]+)[\"']?\s*:", re.M)
+        k1 = set(key_re.findall(i18n_src[a:b])) - {"en", "zh"}
+        k2 = set(key_re.findall(i18n_src[b:])) - {"en", "zh"}
+        self.assertEqual(k1 ^ k2, set(), f"i18n EN/ZH mismatch: {k1 ^ k2}")
+        for k in ("nav_plugins", "sub_plug_installed", "sub_plug_store", "plug_installed_title",
+                  "plug_upload_btn", "plug_cfg_save", "plug_store_title", "plug_install_btn"):
+            self.assertIn(k, k1, f"i18n missing {k}")
+
+    def test_node_vm_exposes_appliance_sdk_and_plugin_registry(self):
+        import shutil
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node not installed")
+        smoke = _M5B_VM_SMOKE_JS.replace(
+            'console.log("SMOKE OK");',
+            '''
+if (!ctx.window.ApplianceSDK) throw new Error("window.ApplianceSDK missing");
+for (const k of ["api", "esc", "confirmAction", "promptAction", "showToast", "Pollers", "SearchSelect", "registerActions", "registerPlugin", "getPlugin", "t"]) {
+  if (!(k in ctx.window.ApplianceSDK)) throw new Error("ApplianceSDK missing " + k);
+}
+if (!ctx.window.ApplianceSDK.registerPlugin("demo-p", { mount() {}, unmount() {} })) throw new Error("registerPlugin failed");
+const reg = ctx.window.ApplianceSDK.getPlugin("demo-p");
+if (!reg || typeof reg.mount !== "function" || typeof reg.unmount !== "function") throw new Error("getPlugin failed");
+console.log("SMOKE OK");
+''',
+        )
+        proc = subprocess.run([node, "-e", smoke, str(self.WEB_SHARE)],
+                              capture_output=True, timeout=180)
+        out = (proc.stdout + proc.stderr).decode("utf-8", "replace")
+        self.assertEqual(proc.returncode, 0, f"ApplianceSDK vm smoke failed:\n{out}")
+        self.assertIn("SMOKE OK", out)
+
+    def test_build_plugin_pkg_end_to_end_with_hello_ddns(self):
+        import plugin_mgr
+        tool = REPO_ROOT / "tools/build-plugin-pkg.sh"
+        example = REPO_ROOT / "examples/plugins/hello-ddns"
+        self.assertTrue(tool.is_file())
+        self.assertTrue(os.access(tool, os.X_OK), "tools/build-plugin-pkg.sh must be +x")
+        self.assertTrue((example / "plugin.json").is_file())
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            out_dir = root / "dist"
+            # 1. Fail-Closed without OTA_SIGNING_KEY or ALLOW_UNSIGNED_PLUGIN=1
+            env_clean = {k: v for k, v in os.environ.items()
+                         if k not in ("OTA_SIGNING_KEY", "ALLOW_UNSIGNED_PLUGIN")}
+            r_fail = subprocess.run(
+                ["bash", str(tool), str(example), str(out_dir)],
+                env=env_clean, capture_output=True, text=True, timeout=60,
+            )
+            self.assertNotEqual(r_fail.returncode, 0, "packager must fail closed without key")
+
+            # 2. Signed build with fresh Ed25519 keypair -> verify directly via plugin_mgr
+            priv = root / "ed25519.key"
+            pub = root / "ed25519.pub"
+            subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", str(priv)],
+                           check=True, capture_output=True)
+            subprocess.run(["openssl", "pkey", "-in", str(priv), "-pubout", "-out", str(pub)],
+                           check=True, capture_output=True)
+
+            env_signed = dict(env_clean)
+            env_signed["OTA_SIGNING_KEY"] = str(priv)
+            r_ok = subprocess.run(
+                ["bash", str(tool), str(example), str(out_dir)],
+                env=env_signed, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(r_ok.returncode, 0, f"build-plugin-pkg.sh failed:\n{r_ok.stderr}\n{r_ok.stdout}")
+            apkg = out_dir / "hello-ddns-1.0.0-amd64.apkg"
+            sha_file = out_dir / "hello-ddns-1.0.0-amd64.apkg.sha256"
+            self.assertTrue(apkg.is_file())
+            self.assertTrue(sha_file.is_file())
+
+            with mock.patch.object(ota_mgr, "OTA_BUILTIN_PUBKEY_PATH", pub), \
+                 mock.patch.object(ota_mgr, "OTA_PUBKEY_PATH", root / "no-override.pem"), \
+                 mock.patch.object(appinfo, "get_raw_version", return_value="v4.7.7"):
+                res = plugin_mgr.extract_and_verify_apkg(apkg.read_bytes(), root / "extracted", allow_unsigned=False)
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["signature"]["verified"])
+            self.assertEqual(res["meta"]["id"], "hello-ddns")
+            self.assertEqual(len(res["meta"]["ui_schema"]), 6)
 
 
 if __name__ == "__main__":

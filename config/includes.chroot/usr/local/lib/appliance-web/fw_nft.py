@@ -57,6 +57,12 @@ def render_nftables_conf(fw_cfg: dict) -> str:
 
     wg_linked = fw_rules.build_wg_linked_rules(fw_cfg)
     ss_linked = fw_rules.build_ss_share_linked_rules()
+    try:
+        # v5 plugin linkage: fail-soft — plugin subsystem errors must never
+        # break the main firewall rendering.
+        plugin_linked = fw_rules.build_plugin_linked_rules(fw_cfg)
+    except Exception:
+        plugin_linked = []
 
     # 1. Named Sets
     set_blocks = []
@@ -146,6 +152,8 @@ def render_nftables_conf(fw_cfg: dict) -> str:
     counter_decls = ["counter mgmt_in {}", "counter bgp_in {}"]
     if ss_linked:
         counter_decls.append("counter ss_share_in {}")
+    if plugin_linked:
+        counter_decls.append("counter plugin_fw {}")
     if ft_cfg.get("enabled"):
         ft_name = fw_rules._safe_ident(ft_cfg.get("name", "fastpath") or "fastpath", "flowtable name")
         ft_devs = [fw_rules._safe_iface(d) for d in (ft_cfg.get("devices") or []) if str(d).strip()]
@@ -195,6 +203,9 @@ def render_nftables_conf(fw_cfg: dict) -> str:
         if r["chain"] == "input":
             input_rules.append(r["nft"])
     for r in ss_linked:
+        if r["chain"] == "input":
+            input_rules.append(r["nft"])
+    for r in plugin_linked:
         if r["chain"] == "input":
             input_rules.append(r["nft"])
     input_rules.extend(vmap_hooks["input"])

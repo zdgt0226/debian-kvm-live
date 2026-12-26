@@ -1,0 +1,25 @@
+{
+  "id": "hello-ddns",
+  "name": {
+    "en": "Hello DDNS",
+    "zh": "Hello DDNS 动态域名"
+  },
+  "version": "1.0.0",
+  "api_version": 1,
+  "run_mode": "config-only",
+  "description": {
+    "en": "Reference example plugin exercising every declarative ui_schema field type and the window.ApplianceSDK host contract.",
+    "zh": "参考示例插件：演示全部声明式 ui_schema 字段类型与 window.ApplianceSDK 宿主契约。"
+  },
+  "category": "network",
+  "min_appliance_version": "v4.7.7",
+  "memory_max_mb": 32,
+  "ui_schema": [
+    { "key": "domain", "type": "text", "label": "DDNS Domain", "placeholder": "host.example.com" },
+    { "key": "api_token", "type": "password", "label": "API Token" },
+    { "key": "interval_sec", "type": "number", "label": "Update Interval (seconds)", "default": 300 },
+    { "key": "verify_tls", "type": "boolean", "label": "Verify TLS Certificate", "default": true },
+    { "key": "provider", "type": "select", "label": "DNS Provider", "options": ["duckdns", "cloudflare", "aliyun"], "default": "duckdns" },
+    { "key": "notes", "type": "textarea", "label": "Notes" }
+  ]
+}

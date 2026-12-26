@@ -10,6 +10,18 @@
 
 ---
 
+## 2026-12-25 (v5 统一插件开发框架与按需插件商店 P1+P2：语言无关宿主、Fail-Closed `.apkg`、`ApplianceSDK` 与打包工具)
+
+- **原因**：用户希望在不膨胀只读 SquashFS、不重写 Python 3 标准库控制面的前提下，提供类似 iStoreOS 的按需插件商店与统一开发框架，使新插件可使用 Rust/Go 单二进制或纯声明式配置接入。
+- **变更**：
+  - **后端核心与宿主契约（P1）**：新增 `plugin_mgr.py`（纯标准库），实现 `.apkg` 有界安全解压、复用 `ota_mgr.verify_manifest_signature()` 的 Fail-Closed Ed25519 验签、`min_appliance_version` 兼容性门禁、瞬态 cgroup 安装隔离（`systemd-run` + 超时清理）、白名单硬化 systemd unit 渲染（`DynamicUser`/`NoNewPrivileges`/`ProtectSystem=strict`/`MemoryMax`/`LogNamespace=app-plugin-<id>`）、Tier 1 配置 `expected_revision` 乐观锁与纯标准库 `AF_UNIX` HTTP 反向代理（`/run/appliance-plugins/<id>/api.sock`）。
+  - **持久化、启动与防火墙联动**：`persist.manifest` 与 `persistence_mgr.DEFAULT_MANIFEST` 同步登记 `etc/appliance/plugins.json` 与 `etc/appliance/plugins`；`pm_boot.py` 在既有开机单次只读 U 盘窗口内水合 `/v2/plugins/*.apkg` 至 `/run/appliance-plugins/<id>/`（不兼容标记 `paused_incompatible`）；`appliance-reconcile-autostart.sh` best-effort 拉起已启用插件（先写 unit、单次 `daemon-reload` 再启动）；`fw_rules.py`/`fw_nft.py` Fail-Soft 联动插件声明端口与 `counter plugin_fw {}`；`appliance-web` 挂载 `/api/plugins/*`、`GET/POST/PUT/DELETE /api/plugins/<id>/x/<subpath>` 与 `/static/plugins/<id>/<relpath>`（strict `is_relative_to`）。
+  - **前端 SDK、插件商店 UI 与打包工具（P2）**：`js/core.js` 暴露冻结全局 `window.ApplianceSDK`（含 `registerActions`/`registerPlugin`/`getPlugin`）；新增 `js/tab-plugins.js` 实现已安装插件管理、本地 `.apkg` 上传（缺签名二次确认）、`SchemaFormRenderer` 声明式表单、同源 `ui_script` 动态加载/卸载与远程商店浏览安装；`index.html`/`js/tab-overview.js`/`i18n.js` 完成导航、模态与 EN/ZH 100% 对称接线；新增 Fail-Closed 打包签名脚手架 `tools/build-plugin-pkg.sh` 与参考示例 `examples/plugins/hello-ddns/`；新增架构规格 `docs/designs/v5-plugin-framework.md` 并同步 `docs/COLLABORATION_DESIGN.md` 与 `AGENTS.md`。
+- **关键文件**：`config/includes.chroot/usr/local/lib/appliance-web/{plugin_mgr.py,persistence_mgr.py,pm_boot.py,fw_rules.py,fw_nft.py}`、`config/includes.chroot/etc/appliance/persist.manifest`、`config/includes.chroot/usr/local/sbin/{appliance-web,appliance-reconcile-autostart.sh}`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,i18n.js,js/core.js,js/tab-overview.js,js/tab-plugins.js}`、`tools/build-plugin-pkg.sh`、`examples/plugins/hello-ddns/{plugin.json,README.md}`、`docs/designs/{v5-plugin-framework.md,CHANGELOG.md}`、`docs/COLLABORATION_DESIGN.md`、`AGENTS.md`、`tests/test_v4_appliance.py`。
+- **验证**：`tests/test_v4_appliance.py` 更新 `TestM5bModularFrontend` 模块链并新增 `TestV5PluginFrameworkBackend`（8 项）与 `TestV5PluginFrameworkFrontendAndTooling`（3 项，含 Node `vm` `ApplianceSDK` 冒烟与 `build-plugin-pkg.sh` -> Ed25519 签名 -> `plugin_mgr.extract_and_verify_apkg` 端到端闭环），`bash tools/verify-release.sh --pre-build` 全量 367 项单测与所有门禁通过。
+
+---
+
 ## 2026-12-25 (拆分「备份恢复」与「系统维护」独立子页，简化系统管理信息架构)
 
 - **原因**：原 `#sub-sys-maint` 将 Tier 1 本地备份、U 盘快照、远端备份、Tier 3 虚拟机镜像、主动告警推送、SSH/密码/公钥、USB U3 休眠与系统重启/恢复出厂共 8 张大卡片堆叠于同一页面，滚动过长且每次切页并发触发 6 路接口请求。

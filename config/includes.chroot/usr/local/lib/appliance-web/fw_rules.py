@@ -93,6 +93,64 @@ def build_wg_linked_rules(fw_cfg: dict):
             )
     return linked
 
+def build_plugin_linked_rules(fw_cfg: dict):
+    """Auto-linked input allow rules for v5 plugin-declared firewall ports.
+
+    Reads plugin_mgr.get_enabled_firewall_ports() (enabled plugins only):
+      - scope "lan": restricted to RFC1918 / link-local sources (same posture as
+        the anti-lockout management rules);
+      - scope "any": open to all sources, but only because the plugin manifest
+        explicitly declared it (audited via the plugin:<id> comment).
+    Fail-soft by contract: any exception from the plugin subsystem yields no
+    rules and must never break the main firewall.
+    """
+    try:
+        import plugin_mgr
+        ports = plugin_mgr.get_enabled_firewall_ports()
+    except Exception:
+        return []
+    linked = []
+    for item in ports:
+        try:
+            pid = str(item.get("plugin_id") or "").strip()
+            proto = str(item.get("proto") or "").strip().lower()
+            port = item.get("port")
+            scope = str(item.get("scope") or "lan").strip().lower() or "lan"
+            if proto not in ("tcp", "udp") or not isinstance(port, int) or not (1 <= port <= 65535):
+                continue
+            custom = re.sub(r'["\\\n\r]', "", str(item.get("comment") or "").strip())[:24]
+            tag = f"plugin:{pid}:{proto}:{port}"
+            nft_comment = f"{tag} - {custom}" if custom else tag
+            nft_comment = nft_comment[:48]
+            if scope == "any":
+                linked.append({
+                    "plugin_id": pid,
+                    "kind": "input_port",
+                    "chain": "input",
+                    "nft": f'{proto} dport {port} counter name plugin_fw accept comment "{nft_comment}"',
+                    "desc": f"Allow plugin {pid} {proto.upper()}/{port} from any source (explicit plugin declaration)",
+                })
+            else:
+                linked.append({
+                    "plugin_id": pid,
+                    "kind": "input_port",
+                    "chain": "input",
+                    "nft": (f'ip saddr {{ 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 169.254.0.0/16 }} '
+                            f'{proto} dport {port} counter name plugin_fw accept comment "{nft_comment}"'),
+                    "desc": f"Allow plugin {pid} {proto.upper()}/{port} from RFC1918/link-local sources",
+                })
+                linked.append({
+                    "plugin_id": pid,
+                    "kind": "input_port",
+                    "chain": "input",
+                    "nft": f'ip6 saddr fe80::/10 {proto} dport {port} accept comment "{nft_comment}-ll"',
+                    "desc": f"Allow plugin {pid} {proto.upper()}/{port} from IPv6 link-local sources",
+                })
+        except Exception:
+            # Per-entry paranoia: one bad plugin declaration must not sink the ruleset.
+            continue
+    return linked
+
 def _safe_iface(val: str, allow_wildcard: bool = True) -> str:
     val = str(val or "").strip()
     if not val:

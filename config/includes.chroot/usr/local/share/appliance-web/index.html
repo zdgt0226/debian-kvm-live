@@ -145,6 +145,10 @@
         <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
         <span data-i18n="nav_console">System Logs</span>
       </button>
+      <button type="button" class="nav-item" data-tab="plugins">
+        <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 2v6M15 2v6M6 8h12v3a6 6 0 0 1-6 6 6 6 0 0 1-6-6V8zM12 17v5"/></svg>
+        <span data-i18n="nav_plugins">Plugins</span>
+      </button>
       <button type="button" class="nav-item" data-tab="system">
         <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         <span data-i18n="nav_system">Backup &amp; System</span>
@@ -3577,6 +3581,68 @@
         </div>
       </div>
 
+      <!-- ==================== 5b. PLUGINS (v5 unified plugin framework) ==================== -->
+      <div id="tab-plugins" class="hidden">
+        <div class="subtabs" data-group="plugins">
+          <button type="button" class="subtab active" data-sub="plug-installed" data-i18n="sub_plug_installed">Installed</button>
+          <button type="button" class="subtab" data-sub="plug-store" data-i18n="sub_plug_store">Store</button>
+        </div>
+
+        <div id="sub-plug-installed">
+          <section class="card">
+            <div class="card-head">
+              <h2 data-i18n="plug_installed_title">Installed Plugins</h2>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <span id="plugHostBadge" class="badge mono">-</span>
+                <span id="plugRamBadge" class="badge mono">-</span>
+                <button type="button" class="btn btn-secondary btn-sm" id="btnPlugRefresh" data-i18n="btn_refresh">Refresh</button>
+              </div>
+            </div>
+            <div id="plugInstalledMsg" class="alert" role="status" aria-live="polite"></div>
+            <div id="plugInstalledList"></div>
+          </section>
+
+          <section class="card">
+            <div class="card-head">
+              <h2 data-i18n="plug_upload_title">Local .apkg Package</h2>
+            </div>
+            <div class="row" style="gap:8px; flex-wrap:wrap; align-items:center;">
+              <input type="file" id="plugUploadFile" accept=".apkg" style="flex:1; min-width:220px;">
+              <label class="check-row" style="margin:0;"><input type="checkbox" id="plugUploadEnable" checked><span data-i18n="plug_upload_enable">Enable after install</span></label>
+              <button type="button" class="btn btn-primary btn-full-xs" id="btnPlugUpload" data-i18n="plug_upload_btn">Upload &amp; Install</button>
+            </div>
+          </section>
+        </div>
+
+        <div id="sub-plug-store" class="hidden">
+          <section class="card">
+            <div class="card-head">
+              <h2 data-i18n="plug_store_title">Plugin Store</h2>
+              <div class="row" style="gap:6px; flex-wrap:wrap;">
+                <button type="button" class="btn btn-secondary btn-sm" id="btnPlugStoreRefresh" data-i18n="btn_refresh">Refresh</button>
+                <button type="button" class="btn btn-primary btn-sm" id="btnPlugStoreSave" data-i18n="plug_store_save">Save Settings</button>
+              </div>
+            </div>
+            <div class="row" style="gap:8px; flex-wrap:wrap;">
+              <div class="field" style="margin:0; flex:1; min-width:220px;">
+                <label class="lbl" data-i18n="plug_store_catalog_lbl">Catalog URL</label>
+                <input type="url" id="plugStoreCatalog" data-i18n-placeholder="plug_store_catalog_ph" placeholder="https://.../catalog.json">
+              </div>
+              <div class="field" style="margin:0; flex:1; min-width:220px;">
+                <label class="lbl" data-i18n="plug_store_mirror_lbl">Mirror Prefix</label>
+                <input type="url" id="plugStoreMirror" data-i18n-placeholder="plug_store_mirror_ph" placeholder="https://mirror.example/">
+              </div>
+            </div>
+            <div class="row" style="gap:8px; flex-wrap:wrap; margin-top:8px;">
+              <input type="search" id="plugStoreSearch" style="flex:1; min-width:200px;" data-i18n-placeholder="plug_store_search_ph" placeholder="Search plugins...">
+              <select id="plugStoreCategory" style="width:auto; min-width:160px;"></select>
+            </div>
+            <div id="plugStoreMsg" class="alert" role="status" aria-live="polite"></div>
+            <div id="plugStoreList"></div>
+          </section>
+        </div>
+      </div>
+
       <!-- ==================== 6. BACKUP & SYSTEM ==================== -->
       <div id="tab-system" class="hidden">
         <div class="subtabs" data-group="system">
@@ -4211,8 +4277,27 @@
     <button type="button" class="btn btn-secondary" data-sheet-tab="gateway" data-i18n="nav_gateway">Transparent Gateway</button>
     <button type="button" class="btn btn-secondary" id="btnMobileTerm" data-i18n="term_open_btn">Web Terminal</button>
     <button type="button" class="btn btn-secondary" data-sheet-tab="console" data-i18n="nav_console">System Logs</button>
+    <button type="button" class="btn btn-secondary" data-sheet-tab="plugins" data-i18n="nav_plugins">Plugins</button>
     <button type="button" class="btn btn-secondary" data-sheet-tab="system" data-i18n="nav_system">Backup &amp; System</button>
     <button type="button" class="btn btn-danger" id="btnLogoutMobile" data-i18n="btn_logout">Sign Out</button>
+  </div>
+</div>
+
+<!-- v5 plugin configuration modal (schema form / custom ui_script / JSON) -->
+<div id="modalPluginConfig" class="modal-backdrop hidden">
+  <div class="modal-dialog" style="max-width:560px;">
+    <div class="sb-modal-head">
+      <h2 style="margin:0; font-size:15px;"><span data-i18n="plug_cfg_title">Plugin Configuration</span> · <span id="plugConfigName" class="mono"></span></h2>
+      <button type="button" class="btn btn-secondary btn-sm" aria-label="Close" data-action="closeAllModals">✕</button>
+    </div>
+    <div class="modal-body">
+      <div id="plugConfigBody"></div>
+      <div id="plugConfigMsg" class="alert" role="status" aria-live="polite"></div>
+      <div class="row" style="gap:6px; justify-content:flex-end;">
+        <button type="button" class="btn btn-secondary btn-sm" data-action="closeAllModals" data-i18n="btn_cancel">Cancel</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btnPlugConfigSave" data-i18n="plug_cfg_save">Save Configuration</button>
+      </div>
+    </div>
   </div>
 </div>
 
@@ -4319,6 +4404,7 @@
 <script src="/static/js/tab-vms.js"></script>
 <script src="/static/js/tab-diag.js"></script>
 <script src="/static/js/tab-system.js"></script>
+<script src="/static/js/tab-plugins.js"></script>
 <script src="/static/js/bootstrap.js"></script>
 </body>
 </html>

@@ -13,7 +13,7 @@
   let appStatus = null;
   let appVersion = "";
   let activeTab = "overview";
-  let activeSub = { netsec: "net-ifaces", gateway: "gw-proxy", vms: "vm-list", console: "con-logs", system: "sys-backup" };
+  let activeSub = { netsec: "net-ifaces", gateway: "gw-proxy", vms: "vm-list", console: "con-logs", plugins: "plug-installed", system: "sys-backup" };
   let activeFwView = "input";
   let activeDiagTab = "conntrack";
   let diagCtState = null;
@@ -262,10 +262,16 @@
     });
     const navKeyMap = {
       overview: "nav_overview", netsec: "nav_netsec", gateway: "nav_gateway",
-      vms: "nav_vms", console: "nav_console", system: "nav_system"
+      vms: "nav_vms", console: "nav_console", plugins: "nav_plugins", system: "nav_system"
     };
     if ($("topTitle")) $("topTitle").textContent = t(navKeyMap[activeTab] || "nav_overview");
     renderProtocolBadge();
+    // v5 plugin framework: re-render the active plugins view so dynamic
+    // labels switch cleanly between EN and ZH (renderPluginsView lives in
+    // js/tab-plugins.js; guarded because core.js loads before it).
+    if (activeTab === "plugins" && typeof renderPluginsView === "function") {
+      try { renderPluginsView(); } catch (_) {}
+    }
   }
 
   function applyVersionChrome() {
@@ -803,7 +809,7 @@
     } catch (e) { showAlert("globalMsg", "err", e.message); }
   });
   // ==================== 2A. UNIFIED INTERFACES TABLE + MODAL OVERLAYS ====================
-  const ALL_MODAL_IDS = ["drawerBridge", "drawerVlan", "drawerPhys", "drawerWg", "modalNicEthtool", "drawerFwRule", "modalFwTable", "modalFwSet", "modalFwSubchain", "modalFwVmap", "modalFwDiff", "modalFwRecipes", "modalFwTrace", "modalFwRouting", "modalFwDeleteTable", "modalGwJsonPreview", "modalProxyBin", "modalGwSub", "modalGwGroup", "modalSbOutbound", "modalSbImport", "modalGwBatchDel", "modalSbRoute", "modalMrNode", "modalMrRoute", "modalSbRuleSet", "modalBirdRosScript", "modalExportBackup", "modalFactoryReset", "vmNicMgrCard", "vmXmlCard", "modalVmAddNic", "modalVmPickPci", "modalConfirm", "modalSrRule", "modalSsLogs", "modalDevAlias", "modalSrDevice", "modalWebTerminal", "modalLogPolicy"];
+  const ALL_MODAL_IDS = ["drawerBridge", "drawerVlan", "drawerPhys", "drawerWg", "modalNicEthtool", "drawerFwRule", "modalFwTable", "modalFwSet", "modalFwSubchain", "modalFwVmap", "modalFwDiff", "modalFwRecipes", "modalFwTrace", "modalFwRouting", "modalFwDeleteTable", "modalGwJsonPreview", "modalProxyBin", "modalGwSub", "modalGwGroup", "modalSbOutbound", "modalSbImport", "modalGwBatchDel", "modalSbRoute", "modalMrNode", "modalMrRoute", "modalSbRuleSet", "modalBirdRosScript", "modalExportBackup", "modalFactoryReset", "vmNicMgrCard", "vmXmlCard", "modalVmAddNic", "modalVmPickPci", "modalConfirm", "modalSrRule", "modalSsLogs", "modalDevAlias", "modalSrDevice", "modalWebTerminal", "modalLogPolicy", "modalPluginConfig"];
   const _FOCUSABLE_SEL = 'button:not([disabled]):not(.hidden), [href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
   let activeModalId = "";
   let lastFocusedBeforeModal = null;
@@ -814,6 +820,11 @@
 
   window._closeAllModals = () => {
     if (typeof window._closeSearchSelect === "function") window._closeSearchSelect();
+    const plugHolder = $("plugConfigCustomUi");
+    if (plugHolder && typeof plugHolder._applianceUnmount === "function") {
+      try { plugHolder._applianceUnmount(); } catch (_) {}
+      plugHolder._applianceUnmount = null;
+    }
     ALL_MODAL_IDS.forEach((id) => { const el = $(id); if (el) el.classList.add("hidden"); });
     if ($("mobileSheetBackdrop")) {
       $("mobileSheetBackdrop").classList.add("hidden");
@@ -1382,3 +1393,38 @@
       else positionPopover();
     }, true);
   })();
+
+  // ===== v5 unified plugin framework: global host SDK for plugin ui_script =====
+  // window.ApplianceSDK is the single CSP-safe contract exposed to same-origin
+  // plugin scripts served from /static/plugins/<id>/ (see
+  // docs/designs/v5-plugin-framework.md §5.2): shared helpers, action
+  // registration into the unified data-action/data-change delegation, and a
+  // plugin lifecycle registry (registerPlugin/getPlugin keyed by plugin id).
+  // Plugin scripts must stay declarative: no inline <script>, no on*=
+  // handlers — interactions ride through registerActions().
+  const AppliancePluginRegistry = new Map();
+  window.ApplianceSDK = Object.freeze({
+    api, esc, escHtml, confirmAction, promptAction, showToast, Pollers, t,
+    SearchSelect: {
+      close() { if (typeof window._closeSearchSelect === "function") window._closeSearchSelect(); },
+      refresh() { if (typeof window._refreshSearchSelect === "function") window._refreshSearchSelect(); },
+    },
+    registerActions(map) {
+      if (!map || typeof map !== "object") return;
+      for (const [name, fn] of Object.entries(map)) {
+        if (typeof fn === "function") window.__applianceRegisterAction(name, fn);
+      }
+    },
+    registerPlugin(pluginId, lifecycle) {
+      const id = String(pluginId || "").trim();
+      if (!id || !lifecycle || typeof lifecycle !== "object") return false;
+      AppliancePluginRegistry.set(id, {
+        mount: typeof lifecycle.mount === "function" ? lifecycle.mount : null,
+        unmount: typeof lifecycle.unmount === "function" ? lifecycle.unmount : null,
+      });
+      return true;
+    },
+    getPlugin(pluginId) {
+      return AppliancePluginRegistry.get(String(pluginId || "").trim()) || null;
+    },
+  });

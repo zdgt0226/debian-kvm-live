@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -159,7 +160,7 @@ def _write_preload_status(result: dict) -> None:
 
 def get_preload_status() -> dict:
     """Return last boot Tier 2/3 preload result, or an 'unknown' placeholder."""
-    default = {"tier2": "unknown", "bins": [], "images": [], "warnings": []}
+    default = {"tier2": "unknown", "bins": [], "images": [], "plugins": [], "plugins_paused": [], "warnings": []}
     try:
         if persistence_mgr.PRELOAD_STATUS_FILE.is_file():
             data = json.loads(persistence_mgr.PRELOAD_STATUS_FILE.read_text(encoding="utf-8"))
@@ -183,8 +184,9 @@ def hydrate_boot_tier2_tier3() -> dict:
     return result
 
 def _hydrate_boot_tier2_tier3_impl() -> dict:
-    """Single post-switch_root RO USB mount: hydrates Tier 2 cache.tar.gz, /v2/bin/*, and /v2/images/* -> /run/vm/."""
-    result = {"tier2": "none", "bins": [], "images": [], "warnings": []}
+    """Single post-switch_root RO USB mount: hydrates Tier 2 cache.tar.gz, /v2/bin/*,
+    /v2/images/* -> /run/vm/, and (v5 P1) /v2/plugins/*.apkg -> /run/appliance-plugins/."""
+    result = {"tier2": "none", "bins": [], "images": [], "plugins": [], "plugins_paused": [], "warnings": []}
     if not persistence_mgr.find_persistence_device():
         return result
 
@@ -304,5 +306,59 @@ def _hydrate_boot_tier2_tier3_impl() -> dict:
                             tmp_dst.unlink(missing_ok=True)
                             err_s = (cp_res.stderr or cp_res.stdout or f"exit {cp_res.returncode}").strip()
                             result["warnings"].append(f"Failed to preload VM image {base_name}: {err_s}")
+
+            # 4. v5 plugins (/v2/plugins/*.apkg -> /run/appliance-plugins/<id>/).
+            #    Zero new mounts: runs inside the read-only USB window above.
+            #    Incompatible packages are recorded as paused_incompatible without
+            #    blocking boot (fail-closed signature/hash checks still apply).
+            try:
+                import plugin_mgr
+                plug_dir = v2 / "plugins"
+                if plug_dir.is_dir():
+                    plug_state = plugin_mgr.load_plugins_state()
+                    for fp in sorted(plug_dir.iterdir()):
+                        if not fp.is_file() or not fp.name.endswith(".apkg"):
+                            continue
+                        pid = fp.name[: -len(".apkg")]
+                        if not plugin_mgr.PLUGIN_ID_RE.match(pid):
+                            result["warnings"].append(f"Plugin {fp.name} ignored: invalid plugin id")
+                            continue
+                        entry = plug_state["plugins"].get(pid)
+                        if not isinstance(entry, dict) or not entry.get("enabled"):
+                            continue
+                        if not _verify_file_sha256(fp):
+                            result["warnings"].append(f"Plugin {fp.name} failed SHA-256; skipped")
+                            continue
+                        try:
+                            raw = fp.read_bytes()
+                        except OSError as exc:
+                            result["warnings"].append(f"Plugin {fp.name} unreadable; skipped: {exc}")
+                            continue
+                        avail = _mem_available_bytes()
+                        if avail and avail < (32 * 1024 * 1024):
+                            result["warnings"].append(f"Insufficient RAM to hydrate plugin {pid}; skipped")
+                            continue
+                        staging = Path(tempfile.mkdtemp(prefix="appliance-apkg-boot-"))
+                        try:
+                            extracted = plugin_mgr.extract_and_verify_apkg(
+                                raw, staging, allow_unsigned=bool(entry.get("allow_unsigned", False))
+                            )
+                            meta = extracted["meta"]
+                            if meta["id"] != pid:
+                                raise ValueError("package plugin id does not match its filename")
+                            run_dir = plugin_mgr.PLUGINS_RUN_DIR / pid
+                            shutil.rmtree(run_dir, ignore_errors=True)
+                            run_dir.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copytree(staging, run_dir)
+                            result["plugins"].append(pid)
+                        except plugin_mgr.PluginVersionIncompatible as exc:
+                            result["plugins_paused"].append(pid)
+                            result["warnings"].append(f"Plugin {pid} paused (incompatible): {exc}")
+                        except Exception as exc:
+                            result["warnings"].append(f"Plugin {fp.name} skipped: {exc}")
+                        finally:
+                            shutil.rmtree(staging, ignore_errors=True)
+            except Exception as exc:
+                result["warnings"].append(f"Plugin hydration skipped: {exc}")
 
     return result
