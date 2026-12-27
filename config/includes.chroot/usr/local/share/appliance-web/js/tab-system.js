@@ -584,6 +584,7 @@
     loadAlertsOverview();
     loadSshKeys();
     loadUsbPmStatus();
+    loadAptMirror();
   }
   $("btnRefreshDiff").addEventListener("click", loadSystemBackupTab);
   $("btnRefreshImages").addEventListener("click", loadSystemBackupTab);
@@ -2273,4 +2274,87 @@
       }
     });
   }
+
+  // ==================== APT Software Mirror (System Maintenance) ====================
+  let aptMirrorPresets = [];
+
+  function syncAptMirrorInputs() {
+    const sel = $("aptMirrorPreset");
+    const mInp = $("aptMirrorUrl");
+    const sInp = $("aptSecurityUrl");
+    if (!sel || !mInp || !sInp) return;
+    const pid = sel.value;
+    const isCustom = pid === "custom";
+    mInp.readOnly = !isCustom;
+    sInp.readOnly = !isCustom;
+    if (!isCustom) {
+      const p = aptMirrorPresets.find((x) => x.id === pid);
+      if (p) {
+        mInp.value = p.mirror_url || "";
+        sInp.value = p.security_url || "";
+      }
+    }
+  }
+
+  function renderAptMirror(d) {
+    if (!d) return;
+    aptMirrorPresets = Array.isArray(d.presets) ? d.presets : [];
+    const cur = d.current || {};
+    const sel = $("aptMirrorPreset");
+    if (sel) {
+      sel.innerHTML = aptMirrorPresets.map((p) => {
+        const lbl = lang === "zh" ? (p.label_zh || p.id) : (p.label_en || p.id);
+        return `<option value="${esc(p.id)}">${esc(lbl)}</option>`;
+      }).join("") + `<option value="custom">${esc(t("apt_mirror_custom"))}</option>`;
+      sel.value = cur.preset || "debian-official";
+    }
+    if ($("aptMirrorUrl")) $("aptMirrorUrl").value = cur.mirror_url || "";
+    if ($("aptSecurityUrl")) $("aptSecurityUrl").value = cur.security_url || "";
+    if ($("aptMirrorBadge")) $("aptMirrorBadge").textContent = cur.preset || "debian-official";
+    if ($("aptSourcesPreview")) $("aptSourcesPreview").textContent = String(d.sources_preview || "").trim();
+    syncAptMirrorInputs();
+  }
+
+  async function loadAptMirror() {
+    if (!$("aptMirrorCard")) return;
+    hideAlert("aptMirrorMsg");
+    try {
+      const d = await api("/api/system/apt-mirror");
+      renderAptMirror(d);
+    } catch (e) {
+      showAlert("aptMirrorMsg", "err", e.message);
+    }
+  }
+
+  async function saveAptMirror() {
+    const sel = $("aptMirrorPreset");
+    const mInp = $("aptMirrorUrl");
+    const sInp = $("aptSecurityUrl");
+    if (!sel || !mInp || !sInp) return;
+    hideAlert("aptMirrorMsg");
+    const btn = $("btnAptMirrorSave");
+    if (btn) btn.disabled = true;
+    try {
+      const d = await api("/api/system/apt-mirror", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          preset: sel.value,
+          mirror_url: mInp.value.trim(),
+          security_url: sInp.value.trim(),
+        }),
+      });
+      renderAptMirror(Object.assign({ presets: aptMirrorPresets }, d));
+      showToast("ok", L("APT 软件源已更新。", "APT mirror updated."));
+      refreshOverview();
+    } catch (e) {
+      showAlert("aptMirrorMsg", "err", e.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  if ($("aptMirrorPreset")) $("aptMirrorPreset").addEventListener("change", syncAptMirrorInputs);
+  if ($("btnAptMirrorSave")) $("btnAptMirrorSave").addEventListener("click", saveAptMirror);
+
 

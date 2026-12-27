@@ -31,37 +31,37 @@ LB_ARCHIVE_AREAS="main contrib non-free non-free-firmware"
 LB_PARENT_ARCHIVE_AREAS="main contrib non-free non-free-firmware"
 
 # Set parent mirror to bootstrap from
-LB_PARENT_MIRROR_BOOTSTRAP="http://mirrors.tuna.tsinghua.edu.cn/debian/"
+LB_PARENT_MIRROR_BOOTSTRAP="http://deb.debian.org/debian/"
 
 # Set parent mirror to fetch packages from
-LB_PARENT_MIRROR_CHROOT="http://mirrors.tuna.tsinghua.edu.cn/debian/"
+LB_PARENT_MIRROR_CHROOT="http://deb.debian.org/debian/"
 
 # Set security parent mirror to fetch packages from
-LB_PARENT_MIRROR_CHROOT_SECURITY="http://mirrors.tuna.tsinghua.edu.cn/debian-security/"
+LB_PARENT_MIRROR_CHROOT_SECURITY="http://security.debian.org/debian-security/"
 
 # Set parent mirror which ends up in the image
-LB_PARENT_MIRROR_BINARY="https://mirrors.tuna.tsinghua.edu.cn/debian/"
+LB_PARENT_MIRROR_BINARY="https://deb.debian.org/debian/"
 
 # Set security parent mirror which ends up in the image
-LB_PARENT_MIRROR_BINARY_SECURITY="https://mirrors.tuna.tsinghua.edu.cn/debian-security/"
+LB_PARENT_MIRROR_BINARY_SECURITY="https://security.debian.org/debian-security/"
 
 # Set debian-installer parent mirror
 LB_PARENT_MIRROR_DEBIAN_INSTALLER="http://mirrors.tuna.tsinghua.edu.cn/debian/"
 
 # Set mirror to bootstrap from
-LB_MIRROR_BOOTSTRAP="http://mirrors.tuna.tsinghua.edu.cn/debian/"
+LB_MIRROR_BOOTSTRAP="http://deb.debian.org/debian/"
 
 # Set mirror to fetch packages from
-LB_MIRROR_CHROOT="http://mirrors.tuna.tsinghua.edu.cn/debian/"
+LB_MIRROR_CHROOT="http://deb.debian.org/debian/"
 
 # Set security mirror to fetch packages from
-LB_MIRROR_CHROOT_SECURITY="http://mirrors.tuna.tsinghua.edu.cn/debian-security/"
+LB_MIRROR_CHROOT_SECURITY="http://security.debian.org/debian-security/"
 
 # Set mirror which ends up in the image
-LB_MIRROR_BINARY="https://mirrors.tuna.tsinghua.edu.cn/debian/"
+LB_MIRROR_BINARY="https://deb.debian.org/debian/"
 
 # Set security mirror which ends up in the image
-LB_MIRROR_BINARY_SECURITY="https://mirrors.tuna.tsinghua.edu.cn/debian-security/"
+LB_MIRROR_BINARY_SECURITY="https://security.debian.org/debian-security/"
 
 # Set debian-installer mirror
 LB_MIRROR_DEBIAN_INSTALLER="http://mirrors.tuna.tsinghua.edu.cn/debian/"

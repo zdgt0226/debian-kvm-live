@@ -117,6 +117,8 @@ DEFAULT_MANIFEST = {
         "etc/appliance/alerts.json",
         "etc/appliance/plugins.json",
         "etc/appliance/plugins",
+        "etc/appliance/apt-mirror.json",
+        "etc/apt/sources.list",
         "etc/appliance/tls",
         "etc/appliance/ota-pubkey.pem",
         "etc/sysctl.d/99-appliance-forwarding.conf",

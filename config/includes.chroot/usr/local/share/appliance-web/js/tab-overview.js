@@ -539,7 +539,7 @@
     if (p.startsWith("etc/bird/")) return { id: "bird", label: () => L("BIRD 2 BGP 路由", "BIRD 2 BGP") };
     if (p.startsWith("etc/libvirt/qemu/") || p === "etc/appliance/autostart.json") return { id: "vm", label: () => L("虚拟机与自启", "VMs & Autostart") };
     if (p === "etc/appliance/plugins.json" || p.startsWith("etc/appliance/plugins/")) return { id: "plugins", label: () => L("应用插件", "Plugins") };
-    if (p === "etc/appliance/credentials.shadow" || p.startsWith("etc/ssh/") || p.startsWith("root/.ssh/") || p === "etc/hostname" || p === "etc/hosts" || p === "etc/machine-id" || p === "etc/appliance/initialized" || p.startsWith("etc/live/")) {
+    if (p === "etc/appliance/credentials.shadow" || p.startsWith("etc/ssh/") || p.startsWith("root/.ssh/") || p === "etc/hostname" || p === "etc/hosts" || p === "etc/machine-id" || p === "etc/appliance/initialized" || p.startsWith("etc/live/") || p === "etc/appliance/apt-mirror.json" || p === "etc/apt/sources.list") {
       return { id: "sys", label: () => L("系统、主机名与 SSH", "System, Hostname & SSH") };
     }
     return { id: "other", label: () => L("其他配置", "Other Config") };

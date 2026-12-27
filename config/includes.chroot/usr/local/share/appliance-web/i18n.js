@@ -1014,6 +1014,12 @@ window.I18N = {
     plug_store_empty: "No plugins in the catalog.",
     plug_store_local_note: "No catalog URL configured. Set one above and save to browse the store.",
     plug_install_btn: "Install",
+    apt_mirror_title: "APT Software Mirror",
+    apt_mirror_save: "Apply Mirror",
+    apt_mirror_preset_lbl: "Mirror Preset",
+    apt_mirror_url_lbl: "Main Archive URL",
+    apt_security_url_lbl: "Security Archive URL",
+    apt_mirror_custom: "Custom Mirror URL",
   },
   zh: {
     brand_title: "Debian KVM",
@@ -2026,6 +2032,12 @@ window.I18N = {
     plug_store_cat_all: "全部分类",
     plug_store_empty: "目录中暂无插件。",
     plug_store_local_note: "尚未配置目录地址。请在上方设置并保存后浏览商店。",
-    plug_install_btn: "安装"
+    plug_install_btn: "安装",
+    apt_mirror_title: "APT 软件源",
+    apt_mirror_save: "应用软件源",
+    apt_mirror_preset_lbl: "内置模板",
+    apt_mirror_url_lbl: "主软件源地址",
+    apt_security_url_lbl: "安全更新源地址",
+    apt_mirror_custom: "自定义软件源"
   }
 };

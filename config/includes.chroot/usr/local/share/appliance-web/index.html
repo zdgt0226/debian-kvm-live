@@ -4120,6 +4120,32 @@
           </div>
         </section>
 
+        <section class="card" id="aptMirrorCard">
+          <div class="card-head">
+            <div class="row" style="gap:8px; flex-wrap:wrap;">
+              <h2 data-i18n="apt_mirror_title">APT Software Mirror</h2>
+              <span class="badge mono" id="aptMirrorBadge">-</span>
+            </div>
+            <button type="button" class="btn btn-primary btn-sm" id="btnAptMirrorSave" data-i18n="apt_mirror_save">Apply Mirror</button>
+          </div>
+          <div class="row" style="gap:8px; flex-wrap:wrap;">
+            <div class="field" style="margin:0; flex:1; min-width:220px;">
+              <label class="lbl" for="aptMirrorPreset" data-i18n="apt_mirror_preset_lbl">Mirror Preset</label>
+              <select id="aptMirrorPreset"></select>
+            </div>
+            <div class="field" style="margin:0; flex:1; min-width:220px;">
+              <label class="lbl" for="aptMirrorUrl" data-i18n="apt_mirror_url_lbl">Main Archive URL</label>
+              <input type="url" id="aptMirrorUrl" class="mono" placeholder="https://deb.debian.org/debian">
+            </div>
+            <div class="field" style="margin:0; flex:1; min-width:220px;">
+              <label class="lbl" for="aptSecurityUrl" data-i18n="apt_security_url_lbl">Security Archive URL</label>
+              <input type="url" id="aptSecurityUrl" class="mono" placeholder="https://security.debian.org/debian-security">
+            </div>
+          </div>
+          <pre id="aptSourcesPreview" class="mono" style="margin:10px 0 0; padding:10px 12px; font-size:12px; overflow-x:auto; border-radius:var(--r-sm); background-color:var(--bg-subtle); border:1px solid var(--border);"></pre>
+          <div id="aptMirrorMsg" class="alert" role="status" aria-live="polite"></div>
+        </section>
+
         <section class="card">
           <h2 data-i18n="sys_danger_title">System Maintenance</h2>
           <div class="row" style="margin-top:12px;">

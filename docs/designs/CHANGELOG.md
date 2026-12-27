@@ -10,6 +10,18 @@
 
 ---
 
+## 2026-12-27 (默认改用 Debian 官方源修复 GitHub CI 钩子断网，并在「系统维护」新增 APT 软件源管理)
+
+- **原因**：`0090-china-apt-mirror.hook.chroot` 无条件将 chroot `/etc/apt/sources.list` 覆写为 `mirrors.tuna.tsinghua.edu.cn`，导致 GitHub Actions 云端构建在执行 `0190-ebpf-buildinfo.hook.chroot` 安装 `clang`/`libbpf-dev` 时解析清华源失败；同时用户希望镜像默认使用 Debian 官方源，并能在运行期按需通过 Web 面板切换内置国内源模板或自定义源。
+- **变更**：
+  - **构建期默认官方源**：`auto/config` 与 `config/bootstrap` 默认改用 `deb.debian.org` + `security.debian.org`（仍支持本地构建传入 `DEBIAN_MIRROR_HOST=...` 覆盖）；`0090-china-apt-mirror.hook.chroot` 默认仅将官方源升级为 HTTPS，不再硬编码覆写清华源。
+  - **运行期 APT 软件源管理**：新增纯标准库模块 `apt_mirror_mgr.py`，内置 5 套模板（Debian 官方源、清华 TUNA、中科大 USTC、阿里云、腾讯云）与严格防注入校验的自定义 URL 模式；原子写入 `/etc/apt/sources.list`（同时移除冲突的默认 `debian.sources`）与 `/etc/appliance/apt-mirror.json`，并将两路径同步纳入 Tier 1 `persist.manifest` 与 `persistence_mgr.DEFAULT_MANIFEST`。
+  - **面板接线与回归测试**：`appliance-web` 新增鉴权接口 `GET/POST /api/system/apt-mirror`；`index.html`/`js/tab-system.js`/`i18n.js`/`js/tab-overview.js` 在「系统维护」（`#sub-sys-maint`）新增 `#aptMirrorCard`（右上角应用按钮、内置模板下拉、主源/安全源输入框、实时 `sources.list` 预览，保存后自动触发顶栏「未保存」提示）；`tests/test_v4_appliance.py` 更新镜像默认源断言并新增 `TestAptMirrorManager`。
+- **关键文件**：`auto/config`、`config/bootstrap`、`config/hooks/live/0090-china-apt-mirror.hook.chroot`、`config/includes.chroot/etc/appliance/persist.manifest`、`config/includes.chroot/usr/local/lib/appliance-web/{apt_mirror_mgr.py,persistence_mgr.py}`、`config/includes.chroot/usr/local/sbin/appliance-web`、`config/includes.chroot/usr/local/share/appliance-web/{index.html,i18n.js,js/tab-system.js,js/tab-overview.js}`、`AGENTS.md`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
+- **验证**：`bash tools/verify-release.sh --pre-build` 全量 370 项单测与所有门禁通过。
+
+---
+
 ## 2026-12-27 (新增 GitHub Actions 自动化预检与统一固件镜像构建发布流水线)
 
 - **原因**：此前固件镜像完全依赖本地手工运行 `lb build`、`tools/build-disk-image.sh` 与 `tools/verify-release.sh`，每次提交后缺乏云端自动验证与自动出包能力。

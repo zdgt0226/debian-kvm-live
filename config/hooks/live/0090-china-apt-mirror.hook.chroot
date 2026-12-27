@@ -1,20 +1,30 @@
 #!/bin/bash
 set -euo pipefail
 
-# Ensure all APT sources inside the built Debian Trixie image use China HTTPS mirrors
-# (handles both legacy sources.list and Debian 13 deb822 *.sources files).
-MIRROR_HOST="${DEBIAN_MIRROR_HOST:-mirrors.tuna.tsinghua.edu.cn}"
+# Normalize chroot APT sources to HTTPS without forcing a regional mirror.
+# Defaults to official Debian HTTPS (`deb.debian.org` + `security.debian.org`)
+# so both GitHub Actions CI and local builds succeed reliably; users can switch
+# to China mirrors (TUNA/USTC/Aliyun/Tencent) or a custom mirror at runtime via
+# Web UI -> System Maintenance -> APT Mirror.
+MIRROR_HOST="${DEBIAN_MIRROR_HOST:-}"
 
 rewrite_apt_file() {
     local f="$1"
     [ -f "$f" ] || return 0
-    sed -i -E \
-        -e "s|https?://deb\.debian\.org/debian-security|https://${MIRROR_HOST}/debian-security|g" \
-        -e "s|https?://security\.debian\.org/debian-security|https://${MIRROR_HOST}/debian-security|g" \
-        -e "s|https?://security\.debian\.org/?|https://${MIRROR_HOST}/debian-security/|g" \
-        -e "s|https?://deb\.debian\.org/debian|https://${MIRROR_HOST}/debian|g" \
-        -e "s|http://${MIRROR_HOST}/debian|https://${MIRROR_HOST}/debian|g" \
-        "$f"
+    if [ -n "${MIRROR_HOST}" ] && [ "${MIRROR_HOST}" != "deb.debian.org" ]; then
+        sed -i -E \
+            -e "s|https?://deb\.debian\.org/debian-security|https://${MIRROR_HOST}/debian-security|g" \
+            -e "s|https?://security\.debian\.org/debian-security|https://${MIRROR_HOST}/debian-security|g" \
+            -e "s|https?://security\.debian\.org/?|https://${MIRROR_HOST}/debian-security/|g" \
+            -e "s|https?://deb\.debian\.org/debian|https://${MIRROR_HOST}/debian|g" \
+            -e "s|http://${MIRROR_HOST}/debian|https://${MIRROR_HOST}/debian|g" \
+            "$f"
+    else
+        sed -i -E \
+            -e "s|http://deb\.debian\.org/debian|https://deb.debian.org/debian|g" \
+            -e "s|http://security\.debian\.org/debian-security|https://security.debian.org/debian-security|g" \
+            "$f"
+    fi
 }
 
 rewrite_apt_file /etc/apt/sources.list

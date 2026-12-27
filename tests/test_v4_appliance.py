@@ -3102,16 +3102,19 @@ class TestSingboxCodecAndBinaryMgr(unittest.TestCase):
         import threading
         import remote_backup_mgr
 
-        # 1. China APT mirror config in auto/config, config/bootstrap, and hook
+        # 1. Default Debian official APT mirror in auto/config, config/bootstrap, and hook
+        #    (with DEBIAN_MIRROR_HOST override and runtime Web UI mirror switching)
         auto_cfg = (REPO_ROOT / "auto/config").read_text(encoding="utf-8")
-        self.assertIn("mirrors.tuna.tsinghua.edu.cn", auto_cfg)
+        self.assertIn("DEBIAN_MIRROR_HOST:-deb.debian.org", auto_cfg)
         self.assertIn("--mirror-binary", auto_cfg)
         boot_cfg = (REPO_ROOT / "config/bootstrap").read_text(encoding="utf-8")
-        self.assertIn("mirrors.tuna.tsinghua.edu.cn/debian/", boot_cfg)
-        self.assertNotIn("deb.debian.org", boot_cfg)
+        self.assertIn("deb.debian.org/debian/", boot_cfg)
+        self.assertIn("security.debian.org/debian-security/", boot_cfg)
         hook_path = REPO_ROOT / "config/hooks/live/0090-china-apt-mirror.hook.chroot"
         self.assertTrue(hook_path.is_file())
-        self.assertIn("debian-security", hook_path.read_text(encoding="utf-8"))
+        hook_txt = hook_path.read_text(encoding="utf-8")
+        self.assertIn("debian-security", hook_txt)
+        self.assertNotIn("MIRROR_HOST=\"${DEBIAN_MIRROR_HOST:-mirrors.tuna.tsinghua.edu.cn}\"", hook_txt)
 
         # 2. Manifest parity includes remote-backup.json and devices.json
         manifest = json.loads((REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest").read_text(encoding="utf-8"))
@@ -15787,6 +15790,74 @@ class TestGitHubActionsWorkflows(unittest.TestCase):
         sh_txt = build_sh.read_text(encoding="utf-8")
         for tok in ("lb clean --purge", "lb config", "lb build", "tools/build-disk-image.sh", "bash tools/verify-release.sh", "umount -lf"):
             self.assertIn(tok, sh_txt, f"ci-build-in-container.sh missing {tok}")
+
+
+class TestAptMirrorManager(unittest.TestCase):
+    """Runtime APT mirror presets + custom URL switching in System Maintenance (Tier 1 persisted)."""
+
+    def test_presets_custom_validation_and_atomic_write(self):
+        import apt_mirror_mgr
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            conf = root / "apt-mirror.json"
+            src_list = root / "sources.list"
+            src_dir = root / "sources.list.d"
+            src_dir.mkdir()
+            deb822 = src_dir / "debian.sources"
+            deb822.write_text("Types: deb\nURIs: http://deb.debian.org/debian\n", encoding="utf-8")
+            with mock.patch.object(apt_mirror_mgr, "APT_MIRROR_CONF", conf), \
+                 mock.patch.object(apt_mirror_mgr, "APT_SOURCES_LIST", src_list), \
+                 mock.patch.object(apt_mirror_mgr, "APT_SOURCES_DIR", src_dir):
+                # Default is Debian official
+                st0 = apt_mirror_mgr.get_apt_mirror_status()
+                self.assertEqual(st0["current"]["preset"], "debian-official")
+                self.assertIn("deb.debian.org/debian", st0["sources_preview"])
+
+                # Switch to built-in China preset (tuna)
+                res_tuna = apt_mirror_mgr.apply_apt_mirror({"preset": "tuna"})
+                self.assertTrue(res_tuna["ok"])
+                self.assertEqual(res_tuna["current"]["preset"], "tuna")
+                self.assertIn("https://mirrors.tuna.tsinghua.edu.cn/debian trixie", src_list.read_text(encoding="utf-8"))
+                self.assertFalse(deb822.exists(), "conflicting debian.sources must be removed")
+
+                # Switch to custom URL (security URL auto-derived for /debian suffix)
+                res_custom = apt_mirror_mgr.apply_apt_mirror({
+                    "preset": "custom",
+                    "mirror_url": "https://mirror.corp.local/debian",
+                })
+                self.assertEqual(res_custom["current"]["security_url"], "https://mirror.corp.local/debian-security")
+                self.assertIn("deb https://mirror.corp.local/debian trixie", src_list.read_text(encoding="utf-8"))
+
+                # Reject injection / invalid schemes
+                for bad in (
+                    {"preset": "custom", "mirror_url": "ftp://bad.example/debian"},
+                    {"preset": "custom", "mirror_url": "https://bad.example/debian\ndeb http://evil/"},
+                    {"preset": "custom", "mirror_url": "https://bad.example/debian ; rm -rf /"},
+                    {"preset": "nonexistent"},
+                ):
+                    with self.assertRaises(ValueError):
+                        apt_mirror_mgr.apply_apt_mirror(bad)
+
+    def test_apt_mirror_ui_manifest_and_routes_wired(self):
+        manifest = json.loads((REPO_ROOT / "config/includes.chroot/etc/appliance/persist.manifest").read_text(encoding="utf-8"))
+        self.assertIn("etc/appliance/apt-mirror.json", manifest["tier1_paths"])
+        self.assertIn("etc/apt/sources.list", manifest["tier1_paths"])
+        self.assertEqual(manifest, persistence_mgr.DEFAULT_MANIFEST)
+
+        web_src = (SBIN_DIR / "appliance-web").read_text(encoding="utf-8")
+        self.assertIn('"/api/system/apt-mirror"', web_src)
+
+        share = REPO_ROOT / "config/includes.chroot/usr/local/share/appliance-web"
+        html = (share / "index.html").read_text(encoding="utf-8")
+        maint_start = html.index('<div id="sub-sys-maint" class="hidden">')
+        ota_start = html.index('<div id="sub-sys-ota" class="hidden">')
+        self.assertIn('id="aptMirrorCard"', html[maint_start:ota_start])
+        js = (share / "js/tab-system.js").read_text(encoding="utf-8")
+        self.assertIn("loadAptMirror()", js)
+        self.assertIn("saveAptMirror", js)
+        i18n_src = (share / "i18n.js").read_text(encoding="utf-8")
+        for k in ("apt_mirror_title", "apt_mirror_save", "apt_mirror_preset_lbl", "apt_mirror_custom"):
+            self.assertEqual(i18n_src.count(k + ":"), 2, f"i18n EN/ZH parity broken for {k}")
 
 
 if __name__ == "__main__":

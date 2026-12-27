@@ -8,7 +8,7 @@
 
 ### 1. 底层精简只读层、统一镜像与签名 A/B OTA
 
-- **无状态 SquashFS & 中国源**：`live-build` 参数固定 `--apt-recommends false --apt-indices false --firmware-chroot false --firmware-binary false --chroot-squashfs-compression-type xz`，经 `config/rootfs/excludes` 排除重复内核/initrd，目标 `filesystem.squashfs <= 320 MiB`、`initrd <= 50 MiB`。APT 源默认清华 TUNA（`mirrors.tuna.tsinghua.edu.cn`，可用 `DEBIAN_MIRROR_HOST` 覆盖），统一由 `auto/config` 与 `0090-china-apt-mirror.hook.chroot` 管理。
+- **无状态 SquashFS & 软件源**：`live-build` 参数固定 `--apt-recommends false --apt-indices false --firmware-chroot false --firmware-binary false --chroot-squashfs-compression-type xz`，经 `config/rootfs/excludes` 排除重复内核/initrd，目标 `filesystem.squashfs <= 320 MiB`、`initrd <= 50 MiB`。构建期默认使用 Debian 官方源（`deb.debian.org` + `security.debian.org`，可用 `DEBIAN_MIRROR_HOST` 覆盖），运行时在 Web 面板「系统维护」提供 APT 软件源管理（`apt_mirror_mgr.py`：内置官方/清华 TUNA/中科大/阿里云/腾讯云模板与自定义 URL，经 Tier 1 持久化）。
 - **内核引导参数与无状态红线**：固定 `boot=live components toram rootdelay=5 intel_iommu=on amd_iommu=on iommu=pt live-config.nocomponents=hostname,openssh-server quiet`。
   - 严禁加回 `live-boot` 的 `persistence` 参数（必须全量加载进内存并释放启动介质）。
   - 首启保留 `user` 自动登录；初始化后由 `/etc/live/config.conf.d/99-appliance-noautologin.conf` 持久关闭自动登录，并用 `/var/lib/live/config/` 印记防止 `live-config` 重建 `user`/`live` 账户。

@@ -41,6 +41,7 @@ if LIB_DIR not in sys.path:
     sys.path.insert(0, LIB_DIR)
 import applog
 import alerts_mgr
+import apt_mirror_mgr
 import gw_binaries
 import gw_profile
 import gw_subs
@@ -1505,6 +1506,15 @@ def make_handler(web_port):
                     return
                 try:
                     self._send_json(200, pm_usb_pm.get_usb_pm_status())
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/system/apt-mirror":
+                if not self._require_auth():
+                    return
+                try:
+                    self._send_json(200, apt_mirror_mgr.get_apt_mirror_status())
                 except Exception as exc:
                     self._send_json(500, {"error": str(exc)})
                 return
@@ -3138,6 +3148,15 @@ def make_handler(web_port):
                     dly = int(data.get("delay_ms", 5000) or 5000)
                     res = pm_usb_pm.set_usb_pm_config(enabled=enabled, delay_ms=dly)
                     self._send_json(200, res)
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
+                except Exception as exc:
+                    self._send_json(500, {"error": str(exc)})
+                return
+
+            if path == "/api/system/apt-mirror":
+                try:
+                    self._send_json(200, apt_mirror_mgr.apply_apt_mirror(data))
                 except ValueError as exc:
                     self._send_json(400, {"error": str(exc)})
                 except Exception as exc:

@@ -1,15 +1,21 @@
 #!/bin/sh
 set -e
 
-# Default to Tsinghua TUNA Debian mirrors for China build & runtime environments.
-# Override via env vars if needed, e.g.:
-#   DEBIAN_MIRROR_HOST=mirrors.ustc.edu.cn lb config
-DEBIAN_MIRROR_HOST="${DEBIAN_MIRROR_HOST:-mirrors.tuna.tsinghua.edu.cn}"
+# Default to official Debian mirrors so both global CI (GitHub Actions) and
+# standalone builds work reliably out of the box. Override locally if desired, e.g.:
+#   DEBIAN_MIRROR_HOST=mirrors.tuna.tsinghua.edu.cn lb config
+# Runtime mirror switching (presets + custom URL) is available in Web UI -> System Maintenance.
+DEBIAN_MIRROR_HOST="${DEBIAN_MIRROR_HOST:-deb.debian.org}"
 DEBIAN_MIRROR_BOOTSTRAP="${DEBIAN_MIRROR_BOOTSTRAP:-http://${DEBIAN_MIRROR_HOST}/debian/}"
 DEBIAN_MIRROR_CHROOT="${DEBIAN_MIRROR_CHROOT:-http://${DEBIAN_MIRROR_HOST}/debian/}"
-DEBIAN_MIRROR_CHROOT_SECURITY="${DEBIAN_MIRROR_CHROOT_SECURITY:-http://${DEBIAN_MIRROR_HOST}/debian-security/}"
+if [ "${DEBIAN_MIRROR_HOST}" = "deb.debian.org" ]; then
+	DEBIAN_MIRROR_CHROOT_SECURITY="${DEBIAN_MIRROR_CHROOT_SECURITY:-http://security.debian.org/debian-security/}"
+	DEBIAN_MIRROR_BINARY_SECURITY="${DEBIAN_MIRROR_BINARY_SECURITY:-https://security.debian.org/debian-security/}"
+else
+	DEBIAN_MIRROR_CHROOT_SECURITY="${DEBIAN_MIRROR_CHROOT_SECURITY:-http://${DEBIAN_MIRROR_HOST}/debian-security/}"
+	DEBIAN_MIRROR_BINARY_SECURITY="${DEBIAN_MIRROR_BINARY_SECURITY:-https://${DEBIAN_MIRROR_HOST}/debian-security/}"
+fi
 DEBIAN_MIRROR_BINARY="${DEBIAN_MIRROR_BINARY:-https://${DEBIAN_MIRROR_HOST}/debian/}"
-DEBIAN_MIRROR_BINARY_SECURITY="${DEBIAN_MIRROR_BINARY_SECURITY:-https://${DEBIAN_MIRROR_HOST}/debian-security/}"
 
 lb config noauto \
 	--architecture amd64 \
