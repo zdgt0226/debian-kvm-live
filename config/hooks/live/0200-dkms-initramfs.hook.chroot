@@ -107,3 +107,7 @@ find /usr/share/locale -mindepth 1 -maxdepth 1 ! -name 'en*' ! -name 'C*' -exec 
 for kver in "${KDIRS[@]}"; do
     update-initramfs -u -k "${kver}"
 done
+
+# Point /etc/resolv.conf at systemd-resolved's direct upstream file now that
+# all network-dependent chroot hooks (0190-ebpf-buildinfo) have finished.
+ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
