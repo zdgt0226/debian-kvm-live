@@ -10,6 +10,18 @@
 
 ---
 
+## 2026-12-27 (新增 GitHub Actions 自动化预检与统一固件镜像构建发布流水线)
+
+- **原因**：此前固件镜像完全依赖本地手工运行 `lb build`、`tools/build-disk-image.sh` 与 `tools/verify-release.sh`，每次提交后缺乏云端自动验证与自动出包能力。
+- **变更**：
+  - 新增 `.github/workflows/ci.yml`：对全部分支推送与 PR 在 `debian:trixie` 容器中执行 `tools/verify-release.sh --pre-build`（约 1 至 2 分钟快速反馈）。
+  - 新增 `.github/workflows/build-image.yml` 与 `tools/ci-build-in-container.sh`：推送至 `main`（自动忽略纯文档改动）、推送 `v*` 标签或手动 `workflow_dispatch` 时，先跑预检门禁，再于特权 `debian:trixie` 容器内执行 `lb clean --purge && lb config && lb build`、SquashFS 版本抽检、`tools/build-disk-image.sh` 打包与全量 `tools/verify-release.sh` 门禁；构建前预校验 `secrets.OTA_SIGNING_KEY` 与镜像内置 `ota-pubkey.pem` 匹配并在结束时强制 `shred` 清理临时私钥；自动上传 `.img.gz`、`.sha256` 与构建日志产物，`v*` 标签或手动开启 `publish_release` 时仅对已签名固件自动发布 GitHub Release（`v*` 标签无私钥按 Fail-Closed 拦截）。
+  - `.gitignore` 追加 `/dist/`；`README.md` 补充 GitHub Actions 自动构建与 `OTA_SIGNING_KEY` Secret 配置说明；`tests/test_v4_appliance.py` 新增 `TestGitHubActionsWorkflows` 回归校验。
+- **关键文件**：`.github/workflows/{ci.yml,build-image.yml}`、`tools/ci-build-in-container.sh`、`.gitignore`、`README.md`、`tests/test_v4_appliance.py`、`docs/designs/CHANGELOG.md`。
+- **验证**：`tools/ci-build-in-container.sh` 通过 `bash -n` 与纯 LF 检查，YAML 语法经 Python/结构核验，`bash tools/verify-release.sh --pre-build` 全量 368 项单测与所有门禁通过。
+
+---
+
 ## 2026-12-27 (标准化 v5 插件开发文档：新建开发手册并统一架构规格与示例排版)
 
 - **原因**：v5 插件框架合入后，面向插件开发者的字段定义、systemd 沙箱约束、Unix Domain Socket 协议、`window.ApplianceSDK` 契约、签名打包与排障步骤分散在架构规格和双语示例中，缺少一份按中文技术文档规范编排的标准开发手册。

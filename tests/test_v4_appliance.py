@@ -15722,5 +15722,46 @@ console.log("SMOKE OK");
             self.assertEqual(len(res["meta"]["ui_schema"]), 6)
 
 
+class TestGitHubActionsWorkflows(unittest.TestCase):
+    """Validate GitHub Actions CI & automated unified firmware build workflows."""
+
+    def test_workflows_and_container_build_script(self):
+        ci_yml = REPO_ROOT / ".github/workflows/ci.yml"
+        build_yml = REPO_ROOT / ".github/workflows/build-image.yml"
+        build_sh = REPO_ROOT / "tools/ci-build-in-container.sh"
+
+        for p in (ci_yml, build_yml, build_sh):
+            self.assertTrue(p.is_file(), f"Missing CI file: {p}")
+            raw = p.read_bytes()
+            self.assertNotIn(b"\r", raw, f"CRLF found in {p}")
+
+        self.assertTrue(os.access(build_sh, os.X_OK), "tools/ci-build-in-container.sh must be +x")
+        r_sh = subprocess.run(["bash", "-n", str(build_sh)], capture_output=True, text=True)
+        self.assertEqual(r_sh.returncode, 0, f"bash -n failed on ci-build-in-container.sh: {r_sh.stderr}")
+
+        ci_txt = ci_yml.read_text(encoding="utf-8")
+        self.assertIn("debian:trixie", ci_txt)
+        self.assertIn("bash tools/verify-release.sh --pre-build", ci_txt)
+
+        bld_txt = build_yml.read_text(encoding="utf-8")
+        for tok in (
+            "secrets.OTA_SIGNING_KEY",
+            "ota-pubkey.pem",
+            "debian:trixie",
+            "/work/tools/ci-build-in-container.sh",
+            "shred -u",
+            "actions/upload-artifact@v4",
+            "gh release",
+            "Formal release builds are Fail-Closed",
+        ):
+            self.assertIn(tok, bld_txt, f"build-image.yml missing {tok}")
+        # Never interpolate secrets directly inside bash command lines
+        self.assertNotIn('echo "${{ secrets.', bld_txt)
+
+        sh_txt = build_sh.read_text(encoding="utf-8")
+        for tok in ("lb clean --purge", "lb config", "lb build", "tools/build-disk-image.sh", "bash tools/verify-release.sh", "umount -lf"):
+            self.assertIn(tok, sh_txt, f"ci-build-in-container.sh missing {tok}")
+
+
 if __name__ == "__main__":
     unittest.main()

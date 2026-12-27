@@ -1,0 +1,275 @@
+name: Build Unified Firmware Image
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths-ignore:
+      - "docs/**"
+      - "examples/**"
+      - ".agents/**"
+      - "README.md"
+      - "AGENTS.md"
+      - ".gitignore"
+      - "**/*.md"
+  workflow_dispatch:
+    inputs:
+      debian_mirror:
+        description: "Debian APT mirror host for live-build"
+        type: choice
+        default: "deb.debian.org"
+        options:
+          - "deb.debian.org"
+          - "mirrors.tuna.tsinghua.edu.cn"
+      publish_release:
+        description: "Publish signed firmware to GitHub Releases (rolling-latest)"
+        type: boolean
+        default: false
+      allow_unsigned:
+        description: "Allow unsigned test build if OTA_SIGNING_KEY secret is not set (never published to Releases)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: build-image-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+jobs:
+  pre-build-gate:
+    name: Pre-Build Gate
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+    timeout-minutes: 15
+
+    steps:
+      - name: Install verification dependencies
+        run: |
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends \
+            bash ca-certificates git nodejs openssl python3 python3-pyflakes
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run verify-release.sh --pre-build
+        run: bash tools/verify-release.sh --pre-build
+
+  build-firmware:
+    name: Build & Verify Unified GPT Image
+    needs: pre-build-gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+
+    steps:
+      - name: Free runner disk space for live-build
+        run: |
+          echo "=== Disk usage before cleanup ==="
+          df -h
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/lib/android \
+            /usr/local/share/boost \
+            /opt/hostedtoolcache/CodeQL
+          echo "=== Disk usage after cleanup ==="
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate signing policy and stage OTA private key
+        id: sign_gate
+        env:
+          OTA_SIGNING_KEY_PEM: ${{ secrets.OTA_SIGNING_KEY }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          WANT_RELEASE: ${{ inputs.publish_release == true }}
+          ALLOW_UNSIGNED_INPUT: ${{ inputs.allow_unsigned == true }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ -n "${OTA_SIGNING_KEY_PEM}" ]; then
+            KEY_FILE="$(mktemp "${RUNNER_TEMP}/ota-signing.XXXXXX.key")"
+            chmod 600 "${KEY_FILE}"
+            printf '%s\n' "${OTA_SIGNING_KEY_PEM}" > "${KEY_FILE}"
+            if ! openssl pkey -in "${KEY_FILE}" -noout >/dev/null 2>&1; then
+              rm -f "${KEY_FILE}"
+              echo "::error::secrets.OTA_SIGNING_KEY is not a valid PEM private key."
+              exit 1
+            fi
+            # Cross-check derived public key against embedded pubkey BEFORE running 20m lb build.
+            DERIVED_PUB="$(mktemp "${RUNNER_TEMP}/derived-pub.XXXXXX.pem")"
+            openssl pkey -in "${KEY_FILE}" -pubout -out "${DERIVED_PUB}"
+            EMBEDDED="config/includes.chroot/usr/share/appliance/ota-pubkey.pem"
+            if ! python3 -B - "${DERIVED_PUB}" "${EMBEDDED}" <<'PYEOF'
+          import re, sys
+          derived = re.sub(r"\s+", "", open(sys.argv[1], encoding="utf-8").read())
+          embedded = open(sys.argv[2], encoding="utf-8").read()
+          blocks = re.findall(r"-----BEGIN PUBLIC KEY-----.*?-----END PUBLIC KEY-----", embedded, re.S)
+          matched = any(re.sub(r"\s+", "", b) == derived for b in blocks)
+          sys.exit(0 if matched else 1)
+          PYEOF
+            then
+              rm -f "${KEY_FILE}" "${DERIVED_PUB}"
+              echo "::error::secrets.OTA_SIGNING_KEY does NOT match any public key in ${EMBEDDED}. Aborting before lb build."
+              exit 1
+            fi
+            rm -f "${DERIVED_PUB}"
+            echo "key_path=${KEY_FILE}" >> "${GITHUB_OUTPUT}"
+            echo "signed=true" >> "${GITHUB_OUTPUT}"
+            echo "allow_unsigned=0" >> "${GITHUB_OUTPUT}"
+            echo "[sign-gate] Validated Ed25519 OTA signing key against embedded pubkey."
+          else
+            if [ "${IS_TAG}" = "true" ] || [ "${WANT_RELEASE}" = "true" ]; then
+              echo "::error::Formal release builds are Fail-Closed and require secrets.OTA_SIGNING_KEY. Add your Ed25519 private key in Repository Settings -> Secrets and variables -> Actions."
+              exit 1
+            fi
+            if [ "${EVENT_NAME}" = "push" ] || [ "${ALLOW_UNSIGNED_INPUT}" = "true" ]; then
+              echo "::warning::secrets.OTA_SIGNING_KEY is not configured; producing an UNSIGNED test artifact (cannot be published to Releases and rejected by Fail-Closed appliances by default)."
+              echo "key_path=" >> "${GITHUB_OUTPUT}"
+              echo "signed=false" >> "${GITHUB_OUTPUT}"
+              echo "allow_unsigned=1" >> "${GITHUB_OUTPUT}"
+            else
+              echo "::error::secrets.OTA_SIGNING_KEY is not configured. Add the secret or enable allow_unsigned for a local test artifact."
+              exit 1
+            fi
+          fi
+
+      - name: Build unified firmware inside privileged Debian Trixie container
+        env:
+          CI_DEBIAN_MIRROR: ${{ inputs.debian_mirror || 'deb.debian.org' }}
+          CI_KEY_HOST_PATH: ${{ steps.sign_gate.outputs.key_path }}
+          CI_ALLOW_UNSIGNED: ${{ steps.sign_gate.outputs.allow_unsigned }}
+        run: |
+          set -euo pipefail
+          sudo modprobe loop || true
+          DOCKER_ARGS=(
+            --rm
+            --privileged
+            -v "${GITHUB_WORKSPACE}:/work"
+            -v "/dev:/dev"
+            -w "/work"
+            -e "WORK_DIR=/work"
+            -e "CI_DEBIAN_MIRROR=${CI_DEBIAN_MIRROR}"
+            -e "CI_ALLOW_UNSIGNED=${CI_ALLOW_UNSIGNED}"
+          )
+          if [ -n "${CI_KEY_HOST_PATH}" ]; then
+            DOCKER_ARGS+=(
+              -v "${CI_KEY_HOST_PATH}:/run/secrets/ota-signing.key:ro"
+              -e "CI_KEY_PATH=/run/secrets/ota-signing.key"
+            )
+          fi
+          docker run "${DOCKER_ARGS[@]}" debian:trixie /work/tools/ci-build-in-container.sh
+
+      - name: Scrub staged signing key
+        if: always() && steps.sign_gate.outputs.key_path != ''
+        env:
+          KEY_PATH: ${{ steps.sign_gate.outputs.key_path }}
+        run: |
+          shred -u "${KEY_PATH}" 2>/dev/null || rm -f "${KEY_PATH}"
+
+      - name: Load build summary metadata
+        id: meta
+        if: success()
+        run: |
+          set -euo pipefail
+          cat dist/ci-summary.env >> "${GITHUB_OUTPUT}"
+          {
+            echo "## Unified Firmware Build Summary"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            while IFS='=' read -r k v; do
+              echo "| \`${k}\` | \`${v}\` |"
+            done < dist/ci-summary.env
+            echo "| \`COMMIT\` | \`${GITHUB_SHA}\` |"
+            echo ""
+            if grep -q '^OTA_SIGNED=false$' dist/ci-summary.env; then
+              echo "> [!WARNING]"
+              echo "> This build is **UNSIGNED** because repository secret \`OTA_SIGNING_KEY\` is not configured."
+              echo "> Fail-Closed appliances reject unsigned firmware by default. Add your Ed25519 private key (\`/root/.config/debian-kvm-live/ota-signing.key\`) to **Settings -> Secrets and variables -> Actions -> OTA_SIGNING_KEY** to enable signed builds and automatic GitHub Releases."
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload firmware artifact
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-kvm-${{ steps.meta.outputs.APPLIANCE_VERSION }}-amd64-${{ steps.meta.outputs.OTA_SIGNED == 'true' && 'signed' || 'unsigned-test' }}-${{ github.run_number }}
+          path: |
+            dist/${{ steps.meta.outputs.IMG_NAME }}
+            dist/${{ steps.meta.outputs.IMG_NAME }}.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+      - name: Upload build log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-build-log-${{ github.run_number }}
+          path: dist/ci-build.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Publish signed GitHub Release (tag v* or manual publish_release)
+        if: success() && steps.meta.outputs.OTA_SIGNED == 'true' && (startsWith(github.ref, 'refs/tags/v') || inputs.publish_release == true)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMG_NAME: ${{ steps.meta.outputs.IMG_NAME }}
+          IMG_SHA256: ${{ steps.meta.outputs.IMG_SHA256 }}
+          APPLIANCE_VERSION: ${{ steps.meta.outputs.APPLIANCE_VERSION }}
+          SQUASHFS_MIB: ${{ steps.meta.outputs.SQUASHFS_MIB }}
+          INITRD_MIB: ${{ steps.meta.outputs.INITRD_MIB }}
+          IMG_MIB: ${{ steps.meta.outputs.IMG_MIB }}
+          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/v') }}
+        run: |
+          set -euo pipefail
+          if [ "${IS_TAG}" = "true" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            PRERELEASE_FLAG=""
+            TITLE="Debian KVM Live Appliance ${TAG}"
+          else
+            TAG="rolling-latest"
+            PRERELEASE_FLAG="--prerelease"
+            TITLE="Debian KVM Live Appliance (${APPLIANCE_VERSION} rolling)"
+          fi
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          ## Unified GPT A/B Firmware (${APPLIANCE_VERSION})
+
+          - **Signed**: Ed25519 verified (\`signed: true\`)
+          - **Commit**: \`${GITHUB_SHA}\`
+          - **Artifact**: \`${IMG_NAME}\` (${IMG_MIB} MiB)
+          - **SquashFS**: ${SQUASHFS_MIB} MiB (limit 320 MiB)
+          - **initrd**: ${INITRD_MIB} MiB (limit 50 MiB)
+          - **SHA-256**: \`${IMG_SHA256}\`
+
+          Flash to USB/SATA/NVMe/eMMC or install via Web UI A/B OTA.
+          EOF
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/${IMG_NAME}" \
+              "dist/${IMG_NAME}.sha256" \
+              --clobber
+            gh release edit "${TAG}" \
+              --title "${TITLE}" \
+              --notes-file "${NOTES_FILE}"
+          else
+            # shellcheck disable=SC2086
+            gh release create "${TAG}" \
+              "dist/${IMG_NAME}" \
+              "dist/${IMG_NAME}.sha256" \
+              --title "${TITLE}" \
+              --notes-file "${NOTES_FILE}" \
+              ${PRERELEASE_FLAG}
+          fi

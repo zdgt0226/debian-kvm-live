@@ -3,6 +3,7 @@
 /binary/
 /cache/
 /chroot/
+/dist/
 /local/
 /binary.modified_timestamps
 /chroot.files

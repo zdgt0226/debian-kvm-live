@@ -151,6 +151,19 @@ tools/verify-release.sh               # 发布前全量门禁（含产物新鲜�
 
 单独运行单元测试：`python3 -m unittest -v tests/test_v4_appliance.py`。
 
+### 4. GitHub Actions 自动构建与发布
+
+仓库已配置两条自动化工作流，推送代码后即可在云端完成校验与统一固件镜像构建：
+
+- **[.github/workflows/ci.yml](.github/workflows/ci.yml)**：所有分支推送与 PR 自动运行 `tools/verify-release.sh --pre-build`（约 1 至 2 分钟）。
+- **[.github/workflows/build-image.yml](.github/workflows/build-image.yml)**：推送至 `main`（自动忽略纯文档改动）、推送 `v*` 标签或手动触发（`workflow_dispatch`）时，先通过预检门禁，再在特权 `debian:trixie` 容器中调用 [tools/ci-build-in-container.sh](tools/ci-build-in-container.sh) 执行完整 `lb build` → 统一 GPT A/B 固件打包 → 全量 `tools/verify-release.sh` 门禁，并将 `debian-kvm-<ver>-amd64.img.gz` 与 `.sha256` 上传为 Actions 产物；推送 `v*` 标签或手动勾选 `publish_release` 时自动发布至 GitHub Releases。
+
+**配置云端 Ed25519 签名（推荐）**：
+
+1. 在 GitHub 仓库打开 **Settings → Secrets and variables → Actions → New repository secret**。
+2. 新建名为 `OTA_SIGNING_KEY` 的 Secret，粘贴本机 `/root/.config/debian-kvm-live/ota-signing.key` 的完整 PEM 内容（切勿提交私钥至仓库）。
+3. 构建启动前会自动核对 `OTA_SIGNING_KEY` 与镜像内置公钥 `config/includes.chroot/usr/share/appliance/ota-pubkey.pem` 是否成对匹配；未配置该 Secret 时，`main` 分支仅产出标注 `unsigned-test` 的测试产物（不可用于正式发布），`v*` 标签发布将按 Fail-Closed 策略直接拒绝。
+
 ---
 
 ## 目录结构
