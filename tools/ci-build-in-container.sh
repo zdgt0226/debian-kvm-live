@@ -36,8 +36,9 @@ export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y --no-install-recommends \
     bash ca-certificates coreutils cpio debootstrap dosfstools e2fsprogs \
-    gdisk git grub-common grub-efi-amd64-bin grub-pc-bin live-build \
-    nodejs openssl pigz python3 python3-pyflakes squashfs-tools util-linux xorriso
+    ethtool gdisk git grub-common grub-efi-amd64-bin grub-pc-bin iproute2 \
+    live-build nftables nodejs openssl pigz python3 python3-pyflakes \
+    squashfs-tools systemd util-linux xorriso
 
 echo "[ci-build] Cleaning previous live-build state..."
 rm -rf "${OUT_DIR}"

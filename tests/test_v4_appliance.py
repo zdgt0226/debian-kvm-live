@@ -11605,8 +11605,33 @@ class TestAuditImmediateFixes(unittest.TestCase):
         for tok in ("bpf_htons(22)", "bpf_htons(179)", "bpf_htons(8080)"):
             self.assertNotIn(tok, src_c)
         bpf_o = REPO_ROOT / "config/includes.chroot/usr/local/lib/appliance-ebpf/sb_tproxy.bpf.o"
+        bpf_c = REPO_ROOT / "src/ebpf/sb_tproxy.bpf.c"
         self.assertTrue(bpf_o.is_file() and bpf_o.stat().st_size > 1024)
-        self.assertGreaterEqual(bpf_o.stat().st_mtime, (REPO_ROOT / "src/ebpf/sb_tproxy.bpf.c").stat().st_mtime)
+        # Fresh git checkouts write files in alphabetical order ('config/' before 'src/'),
+        # so compare git commit timestamps when both files are clean in the working tree,
+        # and fall back to filesystem mtime when either file has local edits.
+        git_dirty = True
+        try:
+            st = subprocess.run(
+                ["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--", str(bpf_c), str(bpf_o)],
+                capture_output=True, text=True, timeout=10,
+            )
+            if st.returncode == 0 and not st.stdout.strip():
+                ct_o = subprocess.run(
+                    ["git", "-C", str(REPO_ROOT), "log", "-1", "--format=%ct", "--", str(bpf_o)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                ct_c = subprocess.run(
+                    ["git", "-C", str(REPO_ROOT), "log", "-1", "--format=%ct", "--", str(bpf_c)],
+                    capture_output=True, text=True, timeout=10,
+                )
+                if ct_o.returncode == 0 and ct_c.returncode == 0 and ct_o.stdout.strip() and ct_c.stdout.strip():
+                    self.assertGreaterEqual(int(ct_o.stdout.strip()), int(ct_c.stdout.strip()))
+                    git_dirty = False
+        except OSError:
+            pass
+        if git_dirty:
+            self.assertGreaterEqual(bpf_o.stat().st_mtime, bpf_c.stat().st_mtime)
 
         tproxy = (SBIN_DIR / "appliance-proxy-tproxy").read_text(encoding="utf-8")
         m = re.search(r"chain prerouting \{.*?\n    \}", tproxy, re.S)
