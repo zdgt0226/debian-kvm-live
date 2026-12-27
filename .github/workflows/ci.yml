@@ -37,4 +37,6 @@ jobs:
           fetch-depth: 2
 
       - name: Run verify-release.sh --pre-build
-        run: bash tools/verify-release.sh --pre-build
+        run: |
+          git config --global --add safe.directory '*'
+          bash tools/verify-release.sh --pre-build

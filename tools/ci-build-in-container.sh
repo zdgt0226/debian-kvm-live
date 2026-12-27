@@ -41,6 +41,7 @@ apt-get install -y --no-install-recommends \
     squashfs-tools systemd util-linux xorriso
 
 echo "[ci-build] Cleaning previous live-build state..."
+git config --global --add safe.directory '*'
 rm -rf "${OUT_DIR}"
 mkdir -p "${OUT_DIR}"
 lb clean --purge

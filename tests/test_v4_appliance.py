@@ -11612,17 +11612,18 @@ class TestAuditImmediateFixes(unittest.TestCase):
         # and fall back to filesystem mtime when either file has local edits.
         git_dirty = True
         try:
+            git_base = ["git", "-c", "safe.directory=*", "-C", str(REPO_ROOT)]
             st = subprocess.run(
-                ["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--", str(bpf_c), str(bpf_o)],
+                git_base + ["status", "--porcelain", "--", str(bpf_c), str(bpf_o)],
                 capture_output=True, text=True, timeout=10,
             )
             if st.returncode == 0 and not st.stdout.strip():
                 ct_o = subprocess.run(
-                    ["git", "-C", str(REPO_ROOT), "log", "-1", "--format=%ct", "--", str(bpf_o)],
+                    git_base + ["log", "-1", "--format=%ct", "--", str(bpf_o)],
                     capture_output=True, text=True, timeout=10,
                 )
                 ct_c = subprocess.run(
-                    ["git", "-C", str(REPO_ROOT), "log", "-1", "--format=%ct", "--", str(bpf_c)],
+                    git_base + ["log", "-1", "--format=%ct", "--", str(bpf_c)],
                     capture_output=True, text=True, timeout=10,
                 )
                 if ct_o.returncode == 0 and ct_c.returncode == 0 and ct_o.stdout.strip() and ct_c.stdout.strip():
