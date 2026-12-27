@@ -14,7 +14,7 @@ Debian 13 (Trixie) 的只读 live 固件，一张盘同时充当 KVM 宿主机�
 | :--- | :--- | :--- |
 | Tier 1 | 黄金配置 `/v2/state.tar.gz` | SHA-256 校验、原子写入 + `.prev` 回退、8 份历史快照、WebDAV / R2 / HTTP / rsync 远程备份 |
 | Tier 2 | 可再生缓存 `/v2/cache.tar.gz` | 确定性打包，每周比对哈希，无变更零写入 |
-| Tier 3 | VM 镜像与二进制 `/v2/images/`、`/v2/bin/` | 开机预加载到 `/run/vm/` 内存盘，`commit-vm` 脱离进程原子写回 |
+| Tier 3 | VM 镜像、二进制与插件 `/v2/images/`、`/v2/bin/`、`/v2/plugins/` | 开机预加载到内存盘，运行时不常驻挂载引导介质；VM 经 `commit-vm` 脱离进程原子写回 |
 
 恢复出厂只需写入 `/v2/.factory-reset` 标记，由 initramfs 在下次启动早期清理，不碰运行中的系统。
 
@@ -23,6 +23,8 @@ Debian 13 (Trixie) 的只读 live 固件，一张盘同时充当 KVM 宿主机�
 **透明网关与代理引擎** — KVM 里跑 RouterOS CHR 当主路由，宿主机通过 `br-transit`（`10.254.0.1/30 <-> 10.254.0.2/30`）与它建立 BIRD 2 eBGP 会话，动态宣告非中国 IPv4 路由；代理不可用时撤销宣告，流量改走 RouterOS 直连（Fail-Open）。三个透明引擎可在线切换：`sing-box`（nftables TPROXY）、`sing-box-ebpf`（内核 TC eBPF）、`mirage-rs`（Rust eBPF），另有跨引擎的 Shadowsocks 共享、内核级 IP 黑名单和 WireGuard 远程管理客户端。
 
 **硬件兼容与 USB 节能** — Intel / AMD x86_64，USB、SATA、NVMe、eMMC 均可引导，UEFI 与 Legacy BIOS 双支持；构建期编入 Realtek `r8168` / `r8125` 驱动。USB 引导盘支持 U3 空闲挂起，需先在 Web 面板通过兼容性自检。
+
+**按需插件框架与商店（v5）** — 可选功能以 `.apkg` 归档按需安装，不膨胀只读 SquashFS，支持纯声明式 `ui_schema` 配置或 Rust / Go 单二进制后台服务（经 Unix Domain Socket `/run/appliance-plugins/<id>/api.sock` 与面板鉴权反向代理通信，强制 Ed25519 Fail-Closed 签名校验、systemd 白名单沙箱与严格 CSP `window.ApplianceSDK`）。详见[《v5 统一插件开发框架架构规格》](docs/designs/v5-plugin-framework.md)与[《v5 插件开发手册》](docs/PLUGIN_DEVELOPMENT.md)。
 
 **安全边界** — 防火墙默认拒绝，只向局域网开放 SSH / Web / 发现端口；面板有跨源校验、登录退避、双超时会话和自签名 HTTPS；改网络或防火墙会先进入安全模式等待确认，超时自动回滚。首启阶段（`/etc/appliance/initialized` 不存在，含出厂重置后）按无显示器即插即用设计，`restore` / `OTA` / `reboot` 接口有意不校验凭据，只依赖局域网边界保护；初始化完成后所有接口改成强制会话认证。
 
@@ -169,16 +171,20 @@ tools/verify-release.sh               # 发布前全量门禁（含产物新鲜�
 │       ├── usr/local/lib/appliance-web/   # 后端模块（OTA、持久化、网络、网关、VM…）
 │       └── usr/local/share/appliance-web/ # 双语 Web 前端
 ├── src/ebpf/                          # TC TPROXY eBPF 源码与编译规则
+├── examples/plugins/hello-ddns/       # v5 插件开发参考示例（plugin.json + 打包说明）
 ├── tools/
 │   ├── build-disk-image.sh            # 统一 GPT A/B 固件打包（默认强制 Ed25519 签名）
+│   ├── build-plugin-pkg.sh            # v5 插件 .apkg 打包与 Ed25519 签名工具
 │   ├── ota-keygen.sh                  # Ed25519 OTA 签名密钥对生成（私钥拒绝入仓库）
 │   ├── verify-release.sh              # 发布门禁检查
 │   └── discover-appliance.py          # 跨平台局域网发现工具
 ├── tests/test_v4_appliance.py         # 单元与回归测试
 └── docs/
     ├── COLLABORATION_DESIGN.md              # 协同开发指南与合入门禁
+    ├── PLUGIN_DEVELOPMENT.md                # v5 插件开发手册（清单、SDK、打包与排障）
     └── designs/
         ├── v4-slim-manifest-gateway.md      # 完整架构设计基线
+        ├── v5-plugin-framework.md           # v5 统一插件框架与商店架构规格
         └── CHANGELOG.md                     # 设计与实现变更记录
 ```
 
@@ -187,6 +193,8 @@ tools/verify-release.sh               # 发布前全量门禁（含产物新鲜�
 ## 文档导航
 
 - **[docs/COLLABORATION_DESIGN.md](docs/COLLABORATION_DESIGN.md)** — 模块所有权矩阵、API 鉴权矩阵、开发手册与合入验收门禁。
+- **[docs/PLUGIN_DEVELOPMENT.md](docs/PLUGIN_DEVELOPMENT.md)** — v5 插件开发手册（`.apkg` 格式、`plugin.json` 字段、Unix Domain Socket 协议、`window.ApplianceSDK`、签名打包与故障排查）。
 - **[docs/designs/v4-slim-manifest-gateway.md](docs/designs/v4-slim-manifest-gateway.md)** — 内存与体积预算、持久化数据模型、OTA 协议与网关拓扑。
+- **[docs/designs/v5-plugin-framework.md](docs/designs/v5-plugin-framework.md)** — v5 统一插件框架与按需插件商店架构规格。
 - **[docs/designs/CHANGELOG.md](docs/designs/CHANGELOG.md)** — 每次架构/功能/安全/UX 变更的记录。
 - **[AGENTS.md](AGENTS.md)** — 开发维护必须遵守的架构不变量与高危操作禁令。

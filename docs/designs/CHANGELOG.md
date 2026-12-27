@@ -10,6 +10,17 @@
 
 ---
 
+## 2026-12-27 (标准化 v5 插件开发文档：新建开发手册并统一架构规格与示例排版)
+
+- **原因**：v5 插件框架合入后，面向插件开发者的字段定义、systemd 沙箱约束、Unix Domain Socket 协议、`window.ApplianceSDK` 契约、签名打包与排障步骤分散在架构规格和双语示例中，缺少一份按中文技术文档规范编排的标准开发手册。
+- **变更**：
+  - 新建 `docs/PLUGIN_DEVELOPMENT.md`：按中文技术文档规范完整沉淀运行模式、持久化边界、`.apkg` 安全限制、`plugin.json`（`api_version: 1`）全量字段表、systemd 沙箱与 Rust/Go Unix Domain Socket 接入骨架、`window.ApplianceSDK` 接口表、受控操作步骤（打包/签名/安装/商店目录发布）、管理接口状态码表与故障排查指南。
+  - 标准化改写 `docs/designs/v5-plugin-framework.md`（更新已完成状态、清除空泛黑话、统一标点与留白并关联开发手册）与 `examples/plugins/hello-ddns/README.md`（转为统一中文示例步骤并去除冗余双语重复）；同步更新根目录 `README.md` 的目录结构与文档导航。
+- **关键文件**：`docs/PLUGIN_DEVELOPMENT.md`、`docs/designs/v5-plugin-framework.md`、`examples/plugins/hello-ddns/README.md`、`README.md`、`docs/designs/CHANGELOG.md`。
+- **验证**：`tech-doc-style-chinese` 排版检查脚本 `lint_copy_rules.py --typography` 全部 3 份插件文档 0 条告警；纯 LF 与 `tools/verify-release.sh --pre-build` 回归通过。
+
+---
+
 ## 2026-12-25 (v5 统一插件开发框架与按需插件商店 P1+P2：语言无关宿主、Fail-Closed `.apkg`、`ApplianceSDK` 与打包工具)
 
 - **原因**：用户希望在不膨胀只读 SquashFS、不重写 Python 3 标准库控制面的前提下，提供类似 iStoreOS 的按需插件商店与统一开发框架，使新插件可使用 Rust/Go 单二进制或纯声明式配置接入。
