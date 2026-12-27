@@ -337,16 +337,11 @@ if [ "${OTA_SIGNED}" = "1" ]; then
     fi
 fi
 
-# 9. Sync & cleanly unmount P2/P3 before installing Legacy BIOS GRUB into MBR + P1 (BIOSBOOT)
-sync
-umount "${MNT_P2}"
-umount "${MNT_P3}"
-losetup -d "${LOOP_P2}"
-losetup -d "${LOOP_P3}"
-LOOP_P2=""
-LOOP_P3=""
-
-BIOS_DIR="${WORK_DIR}/i386-pc"
+# 9. Install Legacy BIOS GRUB into MBR + P1 (BIOSBOOT), then cleanly unmount P2/P3.
+#    Stage boot.img/core.img briefly on loop-mounted P2 (/dev/loopN) instead of /tmp so
+#    grub-bios-setup never fails with "failed to get canonical path of `overlay'" inside
+#    Docker/CI containers whose rootfs/tmp is overlayfs or tmpfs.
+BIOS_DIR="${MNT_P2}/boot/grub/.bios-stage"
 mkdir -p "${BIOS_DIR}"
 cp /usr/lib/grub/i386-pc/boot.img "${BIOS_DIR}/boot.img"
 grub-mkimage \
@@ -355,12 +350,22 @@ grub-mkimage \
     -p /boot/grub \
     -c "${EARLY_CFG}" \
     biosdisk part_gpt part_msdos fat ext2 search search_label search_fs_uuid normal configfile linux loadenv echo test true ls cat boot
+sync
 
 LOOP_WHOLE="$(losetup --find --show "${RAW_IMG}")"
 "${GRUB_BIOS_SETUP}" --directory="${BIOS_DIR}" --device-map=/dev/null "${LOOP_WHOLE}"
 sync
 losetup -d "${LOOP_WHOLE}"
 LOOP_WHOLE=""
+
+rm -rf "${BIOS_DIR}"
+sync
+umount "${MNT_P2}"
+umount "${MNT_P3}"
+losetup -d "${LOOP_P2}"
+losetup -d "${LOOP_P3}"
+LOOP_P2=""
+LOOP_P3=""
 
 # 10. Compress into single unified firmware file (.img.gz) + .sha256
 OUT_GZ="${OUT_DIR}/debian-kvm-${VERSION}-amd64.img.gz"
